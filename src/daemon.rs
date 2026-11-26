@@ -66,6 +66,7 @@ use crate::{
     tunnel,
 };
 
+mod edge;
 mod pairing;
 mod runtime_control;
 mod trust_admission;
@@ -3628,6 +3629,20 @@ async fn serve(state: Arc<DaemonState>) -> Result<()> {
     // The existing policy drain owns its shutdown barrier.
     let _pairing_expiry = tokio::spawn(pairing::expire_loop(state.clone()));
     let _admission_joins = tokio::spawn(trust_admission::join_loop(state.clone()));
+    let edge_config = FabricConfig::load(&state.home)?.edge().clone();
+    let _edge = match edge::bind(&edge_config).await {
+        Ok(Some(listener)) => Some(tokio::spawn(edge::serve(
+            listener,
+            edge_config,
+            state.clone(),
+        ))),
+        Ok(None) => None,
+        Err(error) => {
+            // A busy port or a bad route must not keep the mesh down.
+            warn!(%error, "fabric edge is not running");
+            None
+        }
+    };
     let _runtime_peer_expiry =
         tokio::spawn(runtime_control::runtime_peer_expiry_loop(state.clone()));
     let _retired_keys = tokio::spawn(crate::identity::retired_key_cleanup(

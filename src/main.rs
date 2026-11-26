@@ -107,6 +107,12 @@ enum Commands {
         #[command(subcommand)]
         command: TrustCommands,
     },
+    /// An HTTP ingress on this machine that forwards to services on peers.
+    /// Loopback only; put cloudflared or Tailscale Funnel in front of it.
+    Edge {
+        #[command(subcommand)]
+        command: EdgeCommands,
+    },
     /// Share Git repositories with exact per-peer read and write grants.
     Git {
         #[command(subcommand)]
@@ -582,6 +588,28 @@ enum TrustCommands {
 }
 
 #[derive(Debug, Subcommand)]
+enum EdgeCommands {
+    /// Listen for edge HTTP on this loopback address, e.g. 127.0.0.1:8790.
+    Listen { addr: std::net::SocketAddr },
+    /// Add a route to SERVICE on PEER, with a new secret, and print its path.
+    Add {
+        name: String,
+        #[arg(long)]
+        peer: String,
+        #[arg(long)]
+        service: String,
+    },
+    /// Remove a route. Its URL stops working at the next restart.
+    Rm { name: String },
+    /// List routes. Paths contain their secrets, so they are only shown with
+    /// --show-paths.
+    List {
+        #[arg(long)]
+        show_paths: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum TrustKeyCommands {
     /// Make a new admission key, hold it, accept it with these grants, and
     /// print its ticket.
@@ -937,6 +965,9 @@ async fn run(cli: Cli) -> Result<()> {
                 }
                 Commands::Trust { command } => {
                     run_trust(&home, command, json).await?;
+                }
+                Commands::Edge { command } => {
+                    run_edge(&home, command)?;
                 }
                 Commands::Peers => {
                     let book = PeerBook::load(&home)?;
@@ -2639,6 +2670,68 @@ fn parse_include(value: Option<&str>) -> Option<Vec<String>> {
 }
 
 /// One JSON object on stdout, and nothing else.
+fn run_edge(home: &FabricHome, command: EdgeCommands) -> Result<()> {
+    use fabric::edge::{EdgeRoute, new_secret};
+    let mut config = fabric::config::FabricConfig::load(home)?;
+    let restart = "restart the daemon (fabric restart) for this to take effect";
+    match command {
+        EdgeCommands::Listen { addr } => {
+            config.edge_mut().listen = Some(addr);
+            config.save(home)?;
+            println!("edge will listen on {addr}; {restart}");
+        }
+        EdgeCommands::Add {
+            name,
+            peer,
+            service,
+        } => {
+            config.edge_mut().routes.retain(|route| route.name != name);
+            let route = EdgeRoute {
+                name,
+                peer,
+                service,
+                secret: new_secret(),
+            };
+            let path = route.path();
+            config.edge_mut().routes.push(route);
+            config.save(home)?;
+            if config.edge().listen.is_none() {
+                eprintln!("note: no listen address yet; run fabric edge listen 127.0.0.1:8790");
+            }
+            eprintln!("{restart}. The path below contains the route's secret:");
+            println!("{path}");
+        }
+        EdgeCommands::Rm { name } => {
+            let before = config.edge().routes.len();
+            config.edge_mut().routes.retain(|route| route.name != name);
+            if config.edge().routes.len() == before {
+                println!("no route named {name:?}");
+            } else {
+                config.save(home)?;
+                println!("removed {name:?}; {restart}");
+            }
+        }
+        EdgeCommands::List { show_paths } => {
+            match config.edge().listen {
+                Some(addr) => println!("listen {addr}"),
+                None => println!("not listening (fabric edge listen ADDR)"),
+            }
+            for route in &config.edge().routes {
+                let path = if show_paths {
+                    route.path()
+                } else {
+                    format!("/s/<secret>/{}", route.name)
+                };
+                println!(
+                    "{}  -> {} on {}  {}",
+                    route.name, route.service, route.peer, path
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn run_trust(home: &FabricHome, command: TrustCommands, json: bool) -> Result<()> {
     use fabric::trust::cli;
     let reload = |home: FabricHome| async move {

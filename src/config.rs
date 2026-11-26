@@ -1821,6 +1821,9 @@ pub struct FabricConfig {
         skip_serializing_if = "crate::network::NetworkConfig::is_default"
     )]
     network: crate::network::NetworkConfig,
+    /// The HTTP ingress. See `crate::edge`.
+    #[serde(default, skip_serializing_if = "crate::edge::EdgeConfig::is_default")]
+    edge: crate::edge::EdgeConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1875,7 +1878,23 @@ impl FabricConfig {
         home.prepare()?;
         self.validate()?;
         let raw = toml::to_string_pretty(self)?;
-        write_atomic(&home.config_path(), raw.as_bytes())?;
+        let path = home.config_path();
+        if !self.edge.routes.is_empty() {
+            // Edge routes carry secrets. Restrict the file before writing, so
+            // the atomic write keeps these permissions and there is no window
+            // in which the secrets are readable by other users.
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            if path.exists() {
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+            } else {
+                fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&path)?;
+            }
+        }
+        write_atomic(&path, raw.as_bytes())?;
         Ok(())
     }
 
@@ -1906,6 +1925,14 @@ impl FabricConfig {
 
     pub fn set_macos_signing_identity(&mut self, identity: Option<String>) {
         self.macos_signing_identity = identity;
+    }
+
+    pub fn edge(&self) -> &crate::edge::EdgeConfig {
+        &self.edge
+    }
+
+    pub fn edge_mut(&mut self) -> &mut crate::edge::EdgeConfig {
+        &mut self.edge
     }
 
     pub fn network(&self) -> &crate::network::NetworkConfig {
@@ -1954,6 +1981,7 @@ impl FabricConfig {
 
     fn validate(&self) -> Result<()> {
         self.network.validate()?;
+        self.edge.validate()?;
         PeerBook {
             peers: self.peers.clone(),
             ..PeerBook::default()
