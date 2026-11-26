@@ -68,6 +68,7 @@ use crate::{
 
 mod pairing;
 mod runtime_control;
+mod trust_admission;
 
 #[cfg(test)]
 mod duplicate_attach_tests;
@@ -410,6 +411,12 @@ struct AllowListHook {
 impl EndpointHooks for AllowListHook {
     async fn after_handshake(&self, conn: &Connection) -> AfterHandshakeOutcome {
         if conn.side() == Side::Client {
+            return AfterHandshakeOutcome::Accept;
+        }
+        // Anyone may try to prove an admission key; the handshake decides.
+        // Like pairing, this is scoped to the negotiated ALPN and grants
+        // nothing by itself.
+        if conn.alpn() == crate::trust::admit::ADMIT_ALPN {
             return AfterHandshakeOutcome::Accept;
         }
         // This exception is negotiated-ALPN scoped, never a standing peer grant.
@@ -3618,6 +3625,7 @@ async fn serve(state: Arc<DaemonState>) -> Result<()> {
     // Cancellation stops future sweeps but never drops an in-flight durable commit.
     // The existing policy drain owns its shutdown barrier.
     let _pairing_expiry = tokio::spawn(pairing::expire_loop(state.clone()));
+    let _admission_joins = tokio::spawn(trust_admission::join_loop(state.clone()));
     let _runtime_peer_expiry =
         tokio::spawn(runtime_control::runtime_peer_expiry_loop(state.clone()));
     let _retired_keys = tokio::spawn(crate::identity::retired_key_cleanup(
@@ -5118,6 +5126,16 @@ async fn process_incoming_iroh(
     let mut accepting = incoming.accept()?;
     let alpn = accepting.alpn().await?;
     identity.alpn = Some(String::from_utf8_lossy(&alpn).to_string());
+    if alpn == crate::trust::admit::ADMIT_ALPN {
+        let connection = tokio::time::timeout(
+            crate::trust::admit::DEADLINE,
+            handshake_and_identify(accepting, identity),
+        )
+        .await
+        .context("admission handshake timed out")??;
+        drop(handshake_permit);
+        return trust_admission::serve(connection, state).await;
+    }
     if alpn == crate::runtime_peers::pairing::PAIR_ALPN {
         // Accepting exposes no transport setters. Its incoming 0.5-RTT handle
         // does: restrict it immediately after ALPN selection, before awaiting
@@ -5736,6 +5754,7 @@ fn accepted_alpns(
     if pairing_enabled {
         alpns.push(crate::runtime_peers::pairing::PAIR_ALPN.to_vec());
     }
+    alpns.push(crate::trust::admit::ADMIT_ALPN.to_vec());
     if mux::MUX_ENABLED {
         alpns.push(mux::MUX_ALPN.to_vec());
     }
@@ -5749,6 +5768,7 @@ fn accepted_alpns(
 /// A protocol nobody may expose: the base network's own, or a service's.
 fn matches_reserved_alpn(services: &Services, alpn: &[u8]) -> bool {
     alpn == crate::runtime_peers::pairing::PAIR_ALPN
+        || alpn == crate::trust::admit::ADMIT_ALPN
         || is_base_network_alpn(alpn)
         || services.find(alpn).is_some()
 }
