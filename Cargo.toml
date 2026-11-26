@@ -22,6 +22,7 @@ fabric-config = { path = "crates/fabric-config" }
 fabric-service-api = { path = "crates/fabric-service-api" }
 anyhow = "1"
 blake3 = "1"
+data-encoding = "2"
 clap = { version = "4", features = ["derive"] }
 crossterm = "0.29.0"
 iroh = "1.0.2"

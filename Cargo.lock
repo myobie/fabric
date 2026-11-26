@@ -975,6 +975,7 @@ dependencies = [
  "blake3",
  "clap",
  "crossterm",
+ "data-encoding",
  "fabric-config",
  "fabric-service-api",
  "flate2",

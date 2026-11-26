@@ -17,8 +17,8 @@ mod dial_queue;
 pub mod doctor;
 /// Stable error codes (docs/errors.md), shared with the sync companion.
 pub use fabric_config::error;
-pub mod join;
 pub mod identity;
+pub mod join;
 pub mod macos_app;
 pub mod mux;
 pub mod pathwatch;
@@ -30,6 +30,7 @@ pub mod stall;
 /// to live so every `fabric::sync` path still resolves.
 pub use fabric_config::sync;
 pub mod telemetry;
+pub mod trust;
 mod tunnel;
 pub mod update;
 
