@@ -2,6 +2,7 @@
 name = "fabric-service-api"
 version = "0.9.4"
 edition = "2024"
+license = "MIT"
 description = "What a fabric service needs from the base network: an authenticated stream from one peer for one service"
 repository = "https://github.com/compoundingtech/fabric"
 

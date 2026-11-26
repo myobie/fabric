@@ -2,6 +2,7 @@
 name = "fabric-config"
 version = "0.9.4"
 edition = "2024"
+license = "MIT"
 description = "The files and local contracts the fabric daemon and its sync companion share"
 repository = "https://github.com/compoundingtech/fabric"
 
