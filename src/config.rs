@@ -13,6 +13,8 @@ use iroh::{EndpointAddr, EndpointId, SecretKey};
 use serde::{Deserialize, Serialize};
 use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, Value};
 
+use crate::trust::{Decision, MemberStore, Members, TrustRule, TrustRules};
+
 pub const DEFAULT_EXEC_MAX_CHILDREN: usize = 32;
 pub const DEFAULT_SERVER_SESSION_MAX_TOTAL: usize = 64;
 pub const DEFAULT_SERVER_SESSION_MAX_PER_PEER: usize = 16;
@@ -277,6 +279,11 @@ pub struct PeerBook {
     peers: Vec<Peer>,
     git_remotes: Vec<GitRemote>,
     expiry: Option<std::sync::Arc<TimedPeers>>,
+    /// `[[trust]]` rules from the same file. See docs/trust.md.
+    trust: TrustRules,
+    /// Nodes admitted by proving an admission key. Runtime state, loaded from
+    /// the member store, never written to this file.
+    members: std::sync::Arc<Members>,
 }
 
 #[derive(Debug)]
@@ -353,6 +360,8 @@ struct StoredPeerBook {
     peers: Vec<Peer>,
     #[serde(default)]
     git_remotes: Vec<GitRemote>,
+    #[serde(default)]
+    trust: Vec<TrustRule>,
 }
 
 #[derive(Serialize)]
@@ -369,6 +378,8 @@ struct StoredPeerBookRef<'a> {
     peers: &'a [Peer],
     #[serde(skip_serializing_if = "slice_is_empty")]
     git_remotes: &'a [GitRemote],
+    #[serde(skip_serializing_if = "slice_is_empty")]
+    trust: &'a [TrustRule],
 }
 
 fn slice_is_empty<T>(values: &&[T]) -> bool {
@@ -381,6 +392,8 @@ impl Default for PeerBook {
             peers: Vec::new(),
             git_remotes: Vec::new(),
             expiry: None,
+            trust: TrustRules::default(),
+            members: Default::default(),
         }
     }
 }
@@ -423,12 +436,25 @@ impl PeerBook {
             peers,
             git_remotes: self.git_remotes.clone(),
             expiry: None,
+            trust: self.trust.clone(),
+            members: self.members.clone(),
         };
         book.validate()?;
         Ok(book)
     }
 
     pub fn load(home: &FabricHome) -> Result<Self> {
+        let mut book = Self::load_policy(home)?;
+        book.members = std::sync::Arc::new(Self::member_store(home).load()?);
+        Ok(book)
+    }
+
+    /// Where this machine keeps the members it admitted by admission key.
+    pub fn member_store(home: &FabricHome) -> MemberStore {
+        MemberStore::new(home.trust_members_path())
+    }
+
+    fn load_policy(home: &FabricHome) -> Result<Self> {
         if let Some((path, book, migrated, removed_grants)) = Self::load_existing(home)? {
             if migrated || path != home.peers_path() {
                 book.write_peer_file(home)?;
@@ -459,6 +485,7 @@ impl PeerBook {
             allow_exec: config.allow_exec(),
             peers: std::mem::take(&mut config.peers),
             git_remotes: Vec::new(),
+            trust: Vec::new(),
         };
         let (book, _, removed_grants) = Self::from_stored(stored)?;
         book.validate()?;
@@ -531,6 +558,8 @@ impl PeerBook {
                 peers: stored.peers,
                 git_remotes: stored.git_remotes,
                 expiry: None,
+                trust: TrustRules::new(stored.trust)?,
+                members: Default::default(),
             },
             migrated,
             removed_grants,
@@ -544,6 +573,7 @@ impl PeerBook {
             allow_exec: self.grants_service("exec"),
             peers: &self.peers,
             git_remotes: &self.git_remotes,
+            trust: self.trust.rules(),
         }
     }
 
@@ -638,6 +668,8 @@ impl PeerBook {
             peers: before.peers.clone(),
             git_remotes: before.git_remotes.clone(),
             expiry: None,
+            trust: TrustRules::new(before.trust.clone())?,
+            members: Default::default(),
         };
         before_book.validate()?;
         let mut document: DocumentMut = existing
@@ -665,6 +697,11 @@ impl PeerBook {
         ensure_rollback_mirror_comment(root);
         let appended_peers = upsert_peer_tables(root, desired_root, &before.peers, &self.peers)?;
         upsert_git_remote_tables(root, desired_root, &before.git_remotes, &self.git_remotes)?;
+        // Rules are replaced as a whole when they change. Comments inside a
+        // `[[trust]]` table do not survive a rule edit made by a command.
+        if before.trust.as_slice() != self.trust.rules() {
+            upsert_table_field(root, desired_root, "trust")?;
+        }
 
         let mut updated = document.to_string();
         // A peer address contains nested tables. Append each complete record so
@@ -868,8 +905,25 @@ impl PeerBook {
     ///
     /// This peer grant is the complete policy for the service.
     pub fn may(&self, id: &EndpointId, service: &str) -> Result<(), Denied> {
+        // `[[trust]]` rules first: a deny there wins over everything, and a
+        // grant there needs no `[[peers]]` entry.
+        let ruled = self.trust_decision(id, service);
+        match &ruled {
+            Decision::Denied { .. } => {
+                return Err(Denied::NotPermitted {
+                    service: service.to_string(),
+                });
+            }
+            Decision::Permitted => return Ok(()),
+            Decision::NotPermitted | Decision::NotTrusted => {}
+        }
         let Some(peer) = self.peers().iter().find(|peer| peer.id == *id) else {
-            return Err(Denied::NotTrusted);
+            return Err(match ruled {
+                Decision::NotPermitted => Denied::NotPermitted {
+                    service: service.to_string(),
+                },
+                _ => Denied::NotTrusted,
+            });
         };
         // Before the allow list is read, so nothing written there matters.
         if peer.dial_only {
@@ -891,18 +945,75 @@ impl PeerBook {
     /// The peers let in as inbound connections: every peer but a dial-only one,
     /// which this machine dials and which never gets to dial it.
     pub fn trusted_ids(&self) -> HashSet<EndpointId> {
+        let now = time::OffsetDateTime::now_utc();
         self.peers()
             .iter()
             .filter(|peer| !peer.dial_only)
             .map(|peer| peer.id)
+            .chain(self.members.all().iter().map(|member| member.node))
+            .chain(self.trust.rules().iter().filter_map(|rule| match rule.who {
+                crate::trust::Subject::Node(node) => Some(node),
+                crate::trust::Subject::Key(_) => None,
+            }))
+            .filter(|id| self.accepts_inbound_at(id, now))
             .collect()
     }
 
     /// Is `id` a peer that may connect to this machine at all?
     pub fn accepts_inbound(&self, id: &EndpointId) -> bool {
-        self.peers()
-            .iter()
-            .any(|peer| peer.id == *id && !peer.dial_only)
+        self.accepts_inbound_at(id, time::OffsetDateTime::now_utc())
+    }
+
+    fn accepts_inbound_at(&self, id: &EndpointId, now: time::OffsetDateTime) -> bool {
+        let admitted_by = self.members.key_of(id);
+        let denied_everything = self
+            .trust
+            .rule_for(&crate::trust::Subject::Node(*id))
+            .is_some_and(|rule| {
+                rule.deny
+                    .iter()
+                    .any(|s| s == crate::trust::rules::EVERYTHING)
+            });
+        if denied_everything {
+            return false;
+        }
+        self.trust.trusts(id, admitted_by, now)
+            || self
+                .peers()
+                .iter()
+                .any(|peer| peer.id == *id && !peer.dial_only)
+    }
+
+    /// What the `[[trust]]` rules alone say about `id` reaching `service` now.
+    pub fn trust_decision(&self, id: &EndpointId, service: &str) -> Decision {
+        self.trust.decide(
+            id,
+            self.members.key_of(id),
+            service,
+            time::OffsetDateTime::now_utc(),
+        )
+    }
+
+    /// The `[[trust]]` rules in this book.
+    pub fn trust(&self) -> &TrustRules {
+        &self.trust
+    }
+
+    /// Replace the `[[trust]]` rules, validated, keeping everything else.
+    pub fn set_trust(&mut self, trust: TrustRules) {
+        self.trust = trust;
+    }
+
+    /// The members admitted by admission key, as last loaded.
+    pub fn members(&self) -> &Members {
+        &self.members
+    }
+
+    /// This book with a new member list, as installed after an admission.
+    pub fn with_members(&self, members: Members) -> Self {
+        let mut book = self.clone();
+        book.members = std::sync::Arc::new(members);
+        book
     }
 
     /// Is `id` a peer this machine dials and never lets in?
@@ -1830,8 +1941,7 @@ impl FabricConfig {
     fn validate(&self) -> Result<()> {
         PeerBook {
             peers: self.peers.clone(),
-            git_remotes: Vec::new(),
-            expiry: None,
+            ..PeerBook::default()
         }
         .validate()?;
 

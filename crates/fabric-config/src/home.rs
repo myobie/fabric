@@ -120,6 +120,18 @@ impl FabricHome {
         self.peer_config_path.with_file_name("syncs.toml")
     }
 
+    /// Members admitted by admission key. Runtime state, so under the state
+    /// root.
+    pub fn trust_members_path(&self) -> PathBuf {
+        self.root.join("trust-members.toml")
+    }
+
+    /// Admission keys this machine holds, one `<name>.key` file each. Beside
+    /// `peers.toml`, so provisioning a machine can be just writing files.
+    pub fn keys_dir(&self) -> PathBuf {
+        self.peer_config_path.with_file_name("keys")
+    }
+
     pub fn config_path(&self) -> PathBuf {
         self.root.join("config.toml")
     }
