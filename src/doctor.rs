@@ -419,8 +419,8 @@ fn version_findings(facts: &Facts) -> Vec<Finding> {
                 "versions",
                 Verdict::Problem,
                 format!(
-                    "{} is on a different build from this machine ({}). A mixed fleet \
-                     falls back to sending whole manifests, which is slow and silent",
+                    "{} is on a different build from this machine ({}). Fabric speaks \
+                     one wire version, so a mixed fleet may not talk to itself",
                     names.join(", "),
                     facts.own_version
                 ),
@@ -454,15 +454,14 @@ fn version_findings(facts: &Facts) -> Vec<Finding> {
                 .unwrap_or("it did not answer");
             let detail = if peer.roaming {
                 format!(
-                    "{} build is unknown, roaming: {reason}. A peer on an older build makes \
-                     the whole fleet send whole manifests, and nothing else reports that",
+                    "{} build is unknown, roaming: {reason}. Fabric speaks one wire \
+                     version, so a peer on another build may not talk to this one",
                     peer.label
                 )
             } else {
                 format!(
-                    "could not ask {} which build it is on: {reason}. A peer on an \
-                     older build makes the whole fleet send whole manifests, and \
-                     nothing else reports that",
+                    "could not ask {} which build it is on: {reason}. Fabric speaks one \
+                     wire version, so a peer on another build may not talk to this one",
                     peer.label
                 )
             };
@@ -478,8 +477,7 @@ fn version_findings(facts: &Facts) -> Vec<Finding> {
                 "versions",
                 Verdict::Informational,
                 format!(
-                    "cannot check {} build because it does not serve exec: {reason}. If it runs an \
-                     older build, the fleet sends whole manifests",
+                    "cannot check {} build because it does not serve exec: {reason}",
                     peer.label
                 ),
             ));
@@ -1256,11 +1254,6 @@ mod tests {
             "the reason was not given: {}",
             versions[0].detail
         );
-        assert!(
-            versions[0].detail.contains("whole manifests"),
-            "the fallback risk was not given: {}",
-            versions[0].detail
-        );
         assert!(versions[0].action.is_none());
         assert!(!versions[0].verdict.needs_attention());
         assert_eq!(exit_code(&findings), 0);
@@ -1384,7 +1377,7 @@ mod tests {
         let versions = find(&findings, "versions");
         assert_eq!(versions[0].verdict, Verdict::Problem);
         assert!(
-            versions[0].detail.contains("whole manifests"),
+            versions[0].detail.contains("one wire version"),
             "it did not say what a mixed fleet costs: {}",
             versions[0].detail
         );

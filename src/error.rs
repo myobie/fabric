@@ -16,8 +16,7 @@ use serde_json::json;
 /// The token that starts a coded reason: `fabric:<code> <text>`.
 pub const TOKEN_PREFIX: &str = "fabric:";
 
-/// Exit status of a failure that has no specific code yet; fabric's status
-/// for every failure before codes existed.
+/// Exit status of a failure that has no specific code yet.
 pub const EXIT_INTERNAL: i32 = 1;
 /// Exit status of arguments fabric rejected, the same status clap uses.
 pub const EXIT_USAGE: i32 = 2;
@@ -256,21 +255,11 @@ fn tokens(text: &str) -> Vec<(usize, usize, &str)> {
 }
 
 /// The code a text carries: the first `fabric:<code> ` token in it that this
-/// build knows, else one of the refusal texts peers sent before codes existed.
-/// `None` for text that carries neither.
+/// build knows. `None` for text that carries none.
 pub fn code_in_text(text: &str) -> Option<ErrorCode> {
     tokens(text)
         .into_iter()
         .find_map(|(_, _, name)| name.parse().ok())
-        .or_else(|| {
-            if text.contains("not permitted for service") {
-                Some(ErrorCode::PeerNotPermittedForService)
-            } else if text.contains("node is not in fabric allow-list") {
-                Some(ErrorCode::PeerNotInAllowList)
-            } else {
-                None
-            }
-        })
 }
 
 /// The text for people: `text` without the tokens that came with it from
@@ -478,15 +467,12 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_token_does_not_hide_a_known_one_or_the_old_text() {
+    fn an_unknown_token_does_not_hide_a_known_one() {
         assert_eq!(
             code_in_text("fabric:peer_gone it left: fabric:timeout late"),
             Some(ErrorCode::Timeout)
         );
-        assert_eq!(
-            code_in_text("fabric:grant_expired peer not permitted for service \"web\""),
-            Some(ErrorCode::PeerNotPermittedForService)
-        );
+        assert_eq!(code_in_text("peer not permitted for service \"web\""), None);
     }
 
     #[test]
@@ -536,24 +522,6 @@ mod tests {
     }
 
     #[test]
-    fn a_reply_from_a_daemon_before_codes_still_classifies_refusals() {
-        let old: ErrorFields = serde_json::from_value(json!({})).unwrap();
-        let refused = old.clone().into_error(
-            "connection lost: closed by peer: node is not in fabric allow-list (code 403)".into(),
-        );
-        assert_eq!(code_of(&refused), ErrorCode::PeerNotInAllowList);
-        let other = old.into_error("disk full".into());
-        assert_eq!(code_of(&other), ErrorCode::Internal);
-        // A code a newer daemon knows and this build does not.
-        let newer = ErrorFields {
-            code: Some("grant_expired".into()),
-            ..ErrorFields::default()
-        }
-        .into_error("expired".into());
-        assert_eq!(code_of(&newer), ErrorCode::Internal);
-    }
-
-    #[test]
     fn a_code_given_as_context_is_found_under_more_context() {
         let error = anyhow::anyhow!("connection refused")
             .context(FabricError::new(ErrorCode::Unreachable, "peer is offline"))
@@ -563,19 +531,6 @@ mod tests {
             render(&error, false).stderr,
             "Error: fabric:unreachable dial web on box: peer is offline: connection refused"
         );
-    }
-
-    #[test]
-    fn the_texts_older_peers_send_still_classify() {
-        assert_eq!(
-            code_in_text("closed by peer: peer not permitted for service \"web\" (code 403)"),
-            Some(ErrorCode::PeerNotPermittedForService)
-        );
-        assert_eq!(
-            code_in_text("closed by peer: node is not in fabric allow-list (code 403)"),
-            Some(ErrorCode::PeerNotInAllowList)
-        );
-        assert_eq!(code_in_text("connection timed out"), None);
     }
 
     #[test]

@@ -198,8 +198,8 @@ pub enum ControlResponse {
         round_trip_micros: Option<u64>,
         transport: Option<String>,
         error: Option<String>,
-        /// The code of a failed probe, when the daemon knows it; absent from
-        /// daemons before codes and for answers the command classifies itself.
+        /// The code of a failed probe, when the daemon knows it; absent for
+        /// answers the command classifies itself.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         code: Option<String>,
     },
@@ -239,7 +239,7 @@ pub struct PeerReachability {
     pub inbound_only: bool,
     /// The peer is up and trusts this machine, but refused the echo stream
     /// because it has not granted `echo`. `reachable` is then true and there is
-    /// no round trip to report. An older daemon never sets it.
+    /// no round trip to report.
     #[serde(default)]
     pub echo_denied: bool,
     pub reachable: bool,

@@ -177,11 +177,7 @@ pub struct PeerTelemetry {
 /// The context needed to read every cumulative telemetry counter.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TelemetryWindow {
-    /// The start of this counter window as Unix seconds.
-    ///
-    /// This is optional because version 1 snapshots written before this field
-    /// existed contain valid counters but no honest start time.
-    #[serde(default)]
+    /// The start of this counter window as Unix seconds, when known.
     pub started_unix_seconds: Option<u64>,
     /// Why the current window started over, or why its start is unknown.
     #[serde(default)]
@@ -195,24 +191,13 @@ impl TelemetryWindow {
             reset_reason,
         }
     }
-
-    fn legacy_unknown() -> Self {
-        Self {
-            started_unix_seconds: None,
-            reset_reason: Some(
-                "window start unknown: snapshot predates window tracking".to_string(),
-            ),
-        }
-    }
 }
 
 /// The persisted form. Versioned so a later shape change can be detected rather
 /// than silently misread.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TelemetrySnapshot {
-    #[serde(default)]
     pub version: u32,
-    #[serde(default)]
     pub window: TelemetryWindow,
     #[serde(default)]
     pub peers: BTreeMap<String, PeerTelemetry>,
@@ -267,14 +252,7 @@ impl TelemetryStore {
         let (peers, window) = match std::fs::read(&path) {
             Ok(bytes) => match serde_json::from_slice::<TelemetrySnapshot>(&bytes) {
                 Ok(snapshot) if snapshot.version == SNAPSHOT_VERSION => {
-                    let window = if snapshot.window.started_unix_seconds.is_none()
-                        && snapshot.window.reset_reason.is_none()
-                    {
-                        TelemetryWindow::legacy_unknown()
-                    } else {
-                        snapshot.window
-                    };
-                    (snapshot.peers, window)
+                    (snapshot.peers, snapshot.window)
                 }
                 Ok(snapshot) => {
                     eprintln!(
@@ -951,30 +929,6 @@ mod tests {
         store.record_loss("desktop", Some("direct"), 1, Instant::now());
         assert_eq!(store.peer("desktop").unwrap().losses, 1);
         store.flush_for_test();
-    }
-
-    #[test]
-    fn a_legacy_snapshot_keeps_its_counts_and_admits_its_window_is_unknown() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("telemetry.json");
-        let store = TelemetryStore::load(&path);
-        store.record_loss("desktop", Some("direct"), 1, Instant::now());
-
-        let mut encoded = serde_json::to_value(store.snapshot()).expect("snapshot serializes");
-        encoded
-            .as_object_mut()
-            .expect("snapshot is an object")
-            .remove("window");
-        store.flush_for_test();
-        std::fs::write(&path, serde_json::to_vec(&encoded).unwrap()).unwrap();
-
-        let reloaded = TelemetryStore::load(&path);
-        assert_eq!(reloaded.peer("desktop").map(|peer| peer.losses), Some(1));
-        assert_eq!(
-            reloaded.snapshot().window,
-            TelemetryWindow::legacy_unknown(),
-            "fabric must not invent a start time for existing totals"
-        );
     }
 
     #[test]

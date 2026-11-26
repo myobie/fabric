@@ -9988,8 +9988,7 @@ mod tests {
     }
 
     /// Both refusals on the direct wire close with 403 and a reason that
-    /// starts with its code's token, followed by the sentence older clients
-    /// match (docs/errors.md).
+    /// starts with its code's token, followed by its sentence (docs/errors.md).
     #[tokio::test]
     async fn direct_wire_refusals_carry_their_code_before_the_old_text() -> Result<()> {
         const PROTOCOL: &str = "test/wire/refusals";

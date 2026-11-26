@@ -1932,20 +1932,6 @@ mod connection_telemetry_tests {
     }
 
     #[test]
-    fn an_unknown_legacy_window_says_why_it_is_unknown() {
-        let line = telemetry_window_line(&TelemetryWindow {
-            started_unix_seconds: None,
-            reset_reason: Some(
-                "window start unknown: snapshot predates window tracking".to_string(),
-            ),
-        });
-        assert_eq!(
-            line,
-            "session history (lifetime totals)\twindow start unknown: snapshot predates window tracking"
-        );
-    }
-
-    #[test]
     fn current_connection_health_names_its_replacement_scope() {
         let lines = current_connection_health_lines(&BTreeMap::from([(
             "laptop".to_string(),
