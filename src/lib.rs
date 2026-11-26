@@ -18,12 +18,10 @@ pub mod edge;
 /// Stable error codes (docs/errors.md), shared with the sync companion.
 pub use fabric_config::error;
 pub mod identity;
-pub mod join;
 pub mod macos_app;
 pub mod mux;
 pub mod network;
 pub mod pathwatch;
-pub mod runtime_peers;
 pub mod service;
 pub mod services;
 pub mod stall;

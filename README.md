@@ -26,8 +26,7 @@ the rules every 1.x release follows.
   - file sync;
   - `fabric-stdio`;
   - `fabric expose --peer-header`;
-  - the conveniences around the core: `shell`, `join`, `service`, and
-    `restart`.
+  - the conveniences around the core: `shell`, `service`, and `restart`.
 - **Internal**, which may change in any release:
   - the daemon-to-daemon framing (`fabric/mux/2`);
   - the control socket;
@@ -212,8 +211,7 @@ on one side and `fabric dial PEER NAME --tcp 127.0.0.1:PORT` on the other.
 Adding a new machine — say a travel laptop — to a mesh that already has peers
 (say your desktop and a server) is the same mutual-trust step as above, done once
 per existing peer. There is **no auto-pairing/discovery of trust**: you exchange
-**NodeIDs by hand**, or let `fabric join` exchange them over an ssh connection
-you already have (next section). Trust is symmetric, so the new machine AND each
+**NodeIDs by hand** (or use an admission key, above). Trust is symmetric, so the new machine AND each
 existing peer must each `fabric add` the other. Nothing is copied between machines except NodeID
 strings — they are public keys, safe to paste anywhere. The new machine generates
 its own identity on first start; you do **not** copy any file (identity, peers,
@@ -239,12 +237,11 @@ fabric identity prepare --json
 Preparation durably stores a private 0600 key inside Fabric's home. Repeating it
 returns the same `next`; the running daemon is unchanged. Over the still-working
 old connection, arrange for every peer to trust `next` with the exact existing
-grants and set the old runtime record's immutable expiry (at most ten minutes)
-in one [atomic runtime-peer batch](docs/runtime-peer-api.md).
+grants.
 Preparation removes failed scratch-key writes and sweeps abandoned scratch keys
 under the identity lock. A malformed pending key can be replaced; other pending
 key read failures are errors and leave the key unchanged.
-Only after peers have installed that batch:
+Only after peers trust `next`:
 
 ```sh
 fabric identity activate --expect-current <old> --expect-next <new> --json
@@ -278,8 +275,7 @@ or `active` (the rename completed). `restart_failed` is non-zero and includes
 retry only daemon reconciliation; do not restore the old key. The old daemon
 has already stopped before a post-rename restart can fail.
 
-Static and runtime peer policy, exposure declarations, retained transaction and
-revocation receipts, and the audit log remain in the same home. Tunnel sessions,
+Peer policy, exposure declarations, and the audit log remain in the same home. Tunnel sessions,
 mux connections, queued dials, and persisted dial declarations bound to the old
 local NodeID are retired; consumers explicitly establish new dials. Persisted and
 ephemeral exposures are carried across this restart without making ephemeral ones
@@ -291,9 +287,8 @@ activation is retried or the daemon is restarted. Sync author identity is the
 NodeID byte-for-byte: the companion stops its old-author engine and starts a
 new-author engine over the existing sync history and files.
 
-The old private key is retained only in a non-serving retired file. Because this
-machine cannot observe other machines' expiry records, it uses the conservative
-upper bound: ten minutes after activation. The daemon removes expired retired
+The old private key is retained only in a non-serving retired file for ten
+minutes after activation. The daemon removes expired retired
 keys while running; identity commands also perform cleanup, and an offline home
 is cleaned on its next daemon start. Retired keys are never loaded for serving.
 
@@ -335,50 +330,6 @@ one echo and resets only a connection that does not answer. What is still open i
 the endpoint's own network-change notice and a real laptop sleep/wake run. A future remote
 st2 PTY attachment composes with this boundary: Fabric transports the stream,
 while st2/PTY owns the PTY child, terminal policy, and lifecycle/expiry.
-
-### One command, if you can already ssh to the other machine
-
-```sh
-fabric join server            # an alias from ~/.ssh/config, or user@host
-fabric join --all             # every named Host in ~/.ssh/config
-fabric join server laptop desk  # several at once
-```
-
-`fabric join` uses the ssh you already have, with your own config, agent and
-prompts, to run `fabric id` on the far machine, trust that id here under the
-host's name, and run `fabric add` plus `fabric reload-peers` there for this
-machine. Nothing is copied but two public keys, and what it writes is exactly
-what the manual steps below write; `fabric remove` on each side undoes it.
-
-What each side grants is separate, because ssh access is one-directional:
-
-- `--allow shell,exec` (the default) is what the far machine lets **this**
-  machine use, which is what an ssh login already amounts to. Add `sync` or an
-  exposed name deliberately. The default does not include `echo`, so `fabric
-  ping` and `fabric status` cannot reach that machine until you add it:
-  `--allow shell,exec,echo`.
-- `--grant` is what this machine lets the **far** machine use; the default is
-  nothing, because being able to ssh somewhere never let it reach you. The far
-  machine's own `fabric ping` and `fabric status` need `--grant echo`.
-
-A join is safe to repeat: without `--allow` or `--grant`, a peer either side
-already knows keeps the grants it has. `--name` sets the name the far side
-records for this machine (default: this host's short name). `--local-only`
-writes trust here and leaves the far side alone. `--dry-run` prints the plan.
-
-`--all` reads the named `Host` entries in `~/.ssh/config` (patterns such as
-`Host *` and negations are skipped; `Include` files are not followed). That
-file is the list of machines a person has already named for themselves, with
-the user, port and key each one needs; `known_hosts` is not used, because it
-is a record of every host ever contacted, including services that will never
-run fabric, and is often hashed. In `--all` mode, or with more than one host,
-ssh runs without prompts, so a host that would ask for a passphrase or a new
-host key is reported as not joined rather than stalling the rest. The exit
-code is 1 if any host was not joined; the ones that were are trusted on both
-sides.
-
-If the far machine has no fabric yet, the join says so and prints the install
-command; run it there, then join again.
 
 ### 1. On the NEW machine — install, start the managed daemon, print its NodeID
 
@@ -630,7 +581,7 @@ reaches it, and a stream it opens back on the connection this machine
 dialled is answered with an immediate refusal that uses none of the daemon's
 shared slots. It overrides `allow`: whatever that list says, even a hand edit that lists `shell` and `exec` beside the flag, the peer is granted
 nothing, and `fabric doctor` reports the contradiction. `fabric add --allow`
-and `fabric join --grant` for a dial-only peer are refused.
+for a dial-only peer is refused.
 To undo it, run `fabric remove ci`. An empty `allow` list is not the same
 thing: nothing stops a later edit from filling it, and the host is still let in
 as a connection.
@@ -660,8 +611,7 @@ a message that says why, and a sync entry for `peers = "*"` skips it. Its
 build is not checked, because that needs an exec to the peer.
 
 It is the opposite direction from `--dial-only`, and the two cannot be combined
-(`fabric add` refuses the second flag). A later `fabric add` or `fabric join`
-keeps the flag; to undo it, run `fabric remove phone` and add the peer again.
+(`fabric add` refuses the second flag). A later `fabric add` keeps the flag; to undo it, run `fabric remove phone` and add the peer again.
 
 ### Enabling remote shell and exec
 
@@ -2308,10 +2258,3 @@ terminal stays as that program left it: nothing reaches the client to act on,
 and the reset belongs to the program that set the modes; `reset` at the remote
 prompt, or leaving the shell, puts it back.
 
-### Runtime peers and exact grants (provisional)
-
-`fabric up --runtime-peers` enables daemon-owned, owner-scoped peer and exact
-grant mutations on the control socket. Static peer input remains read-only;
-mutation replies report any access still granted by static or other-owner
-records. See the [runtime peer API](docs/runtime-peer-api.md) for transactions,
-revisions, durable request replay and cancellation completion.

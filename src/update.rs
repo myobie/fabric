@@ -1706,7 +1706,6 @@ pub async fn run(home: &crate::config::FabricHome, options: UpdateOptions) -> Re
         return Ok(0);
     }
 
-
     // Advance the generation before any installed path changes. This invalidates
     // every older supervisor, including one whose job survived its own cleanup.
     let generation = new_update_generation();

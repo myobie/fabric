@@ -496,27 +496,6 @@ pub fn finish_startup_snapshot(home: &FabricHome) -> Result<()> {
     }
 }
 
-/// Persist the actual launch mode, not the mere presence of an old policy file.
-pub fn record_runtime_mode(home: &FabricHome, enabled: bool) -> Result<()> {
-    let path = home.root().join("identity.runtime-peers");
-    if enabled {
-        let file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)?;
-        file.sync_all()?;
-    } else {
-        match fs::remove_file(path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
-    }
-    sync_home(home)
-}
-
 pub async fn retired_key_cleanup(home: FabricHome, cancel: tokio_util::sync::CancellationToken) {
     loop {
         if cancel.is_cancelled() {
@@ -1051,25 +1030,6 @@ mod tests {
         .unwrap_err();
         assert_eq!(crate::error::code_of(&error), ErrorCode::IdentityMismatch);
         assert_eq!(status(&home)?.current, prepared.current);
-        Ok(())
-    }
-    #[tokio::test]
-    async fn failed_runtime_launch_does_not_enable_retained_runtime_policy() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let home = FabricHome::new(dir.path());
-        prepare(&home)?;
-        record_runtime_mode(&home, false)?;
-        fs::write(home.config_path(), "invalid = [")?;
-        let result = crate::daemon::FabricNode::start_with_daemon_options(
-            home.clone(),
-            crate::daemon::DaemonOptions {
-                runtime_peers: true,
-                ..Default::default()
-            },
-        )
-        .await;
-        assert!(result.is_err());
-        assert!(!home.root().join("identity.runtime-peers").exists());
         Ok(())
     }
 }

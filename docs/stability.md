@@ -32,7 +32,7 @@ Anything this page does not name is internal.
 | `fabric-stdio` | The way to write an exec service. New, and its API may still change. |
 | `fabric expose --socket --peer-header` | The line it writes before a stream's first byte (`{"peer","name"}`), and the `peer_header` setting that persists it. New, and no consumer has exercised it yet. |
 | `fabric shell` | Interactive use is supported. The resumption window and status lines may change. |
-| `fabric join`, `fabric service`, `fabric restart` | Supported conveniences whose flags and output may still change. |
+| `fabric service`, `fabric restart` | Supported conveniences whose flags and output may still change. |
 | `fabric doctor` and `fabric status` exit statuses | Their meanings may still be refined. |
 
 ## What is internal

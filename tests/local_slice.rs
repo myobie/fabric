@@ -38,7 +38,6 @@ const LOCAL_SLICE_SETTLE: Duration = Duration::from_millis(500);
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn identity_activation_retires_old_transport_and_dials_preserving_policy_and_exposures()
 -> Result<()> {
-    use fabric::runtime_peers::{Operation, Request, Transaction};
     let _guard = local_slice_guard().await;
     let server_dir = TempDir::new()?;
     let client_dir = TempDir::new()?;
@@ -54,11 +53,7 @@ async fn identity_activation_retires_old_transport_and_dials_preserving_policy_a
     let mut historical_line = fabric::audit::encode(&historical_audit)?;
     historical_line.push(b'\n');
     fs::write(server_home.root().join("audit.jsonl"), historical_line)?;
-    let options = DaemonOptions {
-        runtime_peers: true,
-        ..DaemonOptions::default()
-    };
-    let server = FabricNode::start_with_daemon_options(server_home.clone(), options).await?;
+    let server = FabricNode::start(server_home.clone()).await?;
     let client = FabricNode::start_with_daemon_options(
         client_home.clone(),
         DaemonOptions {
@@ -93,77 +88,6 @@ async fn identity_activation_retires_old_transport_and_dials_preserving_policy_a
         .expose_tcp_ephemeral("ephemeral-echo", backend)
         .await?;
     let static_before = fs::read(server_home.peers_path())?;
-    let runtime_peer = iroh::SecretKey::generate().public();
-    let revoked_peer = iroh::SecretKey::generate().public();
-    let ControlResponse::RuntimePeers { reply } = send_control(
-        &server_home,
-        ControlRequest::RuntimePeers {
-            request: Request::List { cursor: None },
-        },
-    )
-    .await?
-    else {
-        bail!("expected policy revision")
-    };
-    let revision = reply.snapshot.context("initial policy")?.policy_revision;
-    let transaction = Transaction {
-        owner: "identity-proof".into(),
-        request_id: "preserved-receipt".into(),
-        expected_revision: revision,
-        operations: vec![
-            Operation::AddPeer {
-                node_id: runtime_peer,
-                name: Some("runtime".into()),
-                direction: None,
-                addr: None,
-            },
-            Operation::SetGrants {
-                node_id: runtime_peer,
-                grants: vec!["echo".into()],
-            },
-            Operation::AddPeer {
-                node_id: revoked_peer,
-                name: None,
-                direction: None,
-                addr: None,
-            },
-        ],
-    };
-    let response = send_control(
-        &server_home,
-        ControlRequest::RuntimePeers {
-            request: Request::Batch {
-                transaction: transaction.clone(),
-            },
-        },
-    )
-    .await?;
-    let ControlResponse::RuntimePeers { reply } = response else {
-        bail!("expected runtime reply")
-    };
-    assert!(reply.error.is_none(), "{:?}", reply.error);
-    let revoke = Transaction {
-        owner: "identity-proof".into(),
-        request_id: "preserved-revocation".into(),
-        expected_revision: revision + 1,
-        operations: vec![Operation::RemovePeer {
-            node_id: revoked_peer,
-        }],
-    };
-    let ControlResponse::RuntimePeers { reply } = send_control(
-        &server_home,
-        ControlRequest::RuntimePeers {
-            request: Request::Batch {
-                transaction: revoke.clone(),
-            },
-        },
-    )
-    .await?
-    else {
-        bail!("expected revoke reply")
-    };
-    assert!(reply.error.is_none(), "{:?}", reply.error);
-    let receipt_before = serde_json::to_value(&reply.mutation)?;
     let prepared = fabric::identity::prepare(&server_home)?;
     // Peers publish the new public identity before activation; old stays live.
     trust_peer_allowing(
@@ -241,55 +165,11 @@ async fn identity_activation_retires_old_transport_and_dials_preserving_policy_a
         );
     }
     // Start through the same fresh-construction path as the restart helper.
-    let server = FabricNode::start_with_daemon_options(
-        server_home.clone(),
-        DaemonOptions {
-            runtime_peers: true,
-            ..DaemonOptions::default()
-        },
-    )
-    .await?;
+    let server = FabricNode::start(server_home.clone()).await?;
     assert_eq!(server.id(), prepared.next);
     wait_for_status(&server_home).await?;
     assert!(FabricConfig::load(&server_home)?.dials().is_empty());
     assert_eq!(fs::read(server_home.peers_path())?, static_before);
-    let response = send_control(
-        &server_home,
-        ControlRequest::RuntimePeers {
-            request: Request::Batch {
-                transaction: revoke,
-            },
-        },
-    )
-    .await?;
-    let ControlResponse::RuntimePeers { reply } = response else {
-        bail!("expected replay reply")
-    };
-    assert!(reply.error.is_none(), "{:?}", reply.error);
-    assert_eq!(serde_json::to_value(reply.mutation)?, receipt_before);
-    let ControlResponse::RuntimePeers { reply } = send_control(
-        &server_home,
-        ControlRequest::RuntimePeers {
-            request: Request::List { cursor: None },
-        },
-    )
-    .await?
-    else {
-        bail!("expected policy snapshot")
-    };
-    let snapshot = reply.snapshot.context("effective policy")?;
-    assert!(
-        snapshot
-            .peers
-            .iter()
-            .any(|peer| peer.node_id == runtime_peer && peer.services.contains_key("echo"))
-    );
-    assert!(
-        !snapshot
-            .peers
-            .iter()
-            .any(|peer| peer.node_id == revoked_peer)
-    );
     let ControlResponse::Status {
         exposed_protocols, ..
     } = send_control(&server_home, ControlRequest::Status).await?
@@ -348,14 +228,7 @@ async fn identity_activation_retires_old_transport_and_dials_preserving_policy_a
     assert_eq!(&after, b"after");
     drop(activation);
     server.shutdown().await?;
-    let server = FabricNode::start_with_daemon_options(
-        server_home.clone(),
-        DaemonOptions {
-            runtime_peers: true,
-            ..DaemonOptions::default()
-        },
-    )
-    .await?;
+    let server = FabricNode::start(server_home.clone()).await?;
     let ControlResponse::Status {
         exposed_protocols, ..
     } = wait_for_status(&server_home).await?
@@ -4416,91 +4289,5 @@ async fn down_then_up_is_a_barrier_for_idle_and_live_exec_cycles() -> Result<()>
         started.elapsed()
     );
     client.shutdown().await?;
-    Ok(())
-}
-
-/// The detached restart helper must carry the explicit runtime-mode choice;
-/// otherwise a healthy restart quietly replaces effective runtime policy with
-/// the static-only book.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn runtime_peer_mode_and_grants_survive_the_real_restart_helper() -> Result<()> {
-    use fabric::runtime_peers::{Direction, Operation, Request, Transaction};
-    let _serial = local_slice_guard().await;
-    let dir = TempDir::new()?;
-    let home = FabricHome::new(dir.path());
-    struct Cleanup(FabricHome);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = run_fabric(&self.0, &["down"]);
-        }
-    }
-    let _cleanup = Cleanup(home.clone());
-    run_fabric(&home, &["up", "--runtime-peers"])?;
-    let list = || ControlRequest::RuntimePeers {
-        request: Request::List { cursor: None },
-    };
-    let before = match send_control(&home, list()).await? {
-        ControlResponse::RuntimePeers { reply } => {
-            reply.snapshot.context("missing runtime snapshot")?
-        }
-        other => bail!("unexpected runtime response {other:?}"),
-    };
-    let node_id = iroh::SecretKey::from_bytes(&[93; 32]).public();
-    let request = ControlRequest::RuntimePeers {
-        request: Request::Batch {
-            transaction: Transaction {
-                owner: "controller-a".into(),
-                request_id: "install".into(),
-                expected_revision: 0,
-                operations: vec![
-                    Operation::AddPeer {
-                        node_id,
-                        name: Some("phone".into()),
-                        direction: Some(Direction::InboundOnly),
-                        addr: None,
-                    },
-                    Operation::SetGrants {
-                        node_id,
-                        grants: vec!["work/0".into()],
-                    },
-                ],
-            },
-        },
-    };
-    match send_control(&home, request).await? {
-        ControlResponse::RuntimePeers { reply } => {
-            assert!(reply.error.is_none(), "{:?}", reply.error);
-            assert_eq!(reply.mutation.unwrap().committed_revision, 1);
-        }
-        other => bail!("unexpected runtime response {other:?}"),
-    }
-    assert!(matches!(
-        send_control(&home, ControlRequest::Restart { allow_shell: None }).await?,
-        ControlResponse::Restarting { .. }
-    ));
-    let after = tokio::time::timeout(Duration::from_secs(15), async {
-        loop {
-            if let Ok(ControlResponse::RuntimePeers { reply }) = send_control(&home, list()).await {
-                if let Some(snapshot) = reply.snapshot {
-                    if snapshot.instance != before.instance {
-                        break snapshot;
-                    }
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .context("restart helper did not restore runtime mode")?;
-    assert_eq!(after.policy_revision, 1);
-    assert_eq!(after.peers.len(), 1);
-    assert_eq!(after.peers[0].node_id, node_id);
-    assert!(after.peers[0].services.contains_key("work/0"));
-    assert!(!after.peers[0].services.contains_key("echo"));
-    assert!(
-        !home.peers_path().exists(),
-        "runtime operations created static peer input"
-    );
-    run_fabric(&home, &["down"])?;
     Ok(())
 }

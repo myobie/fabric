@@ -10,8 +10,8 @@ use anyhow::{Context, Result, bail};
 use clap::{CommandFactory, Parser, Subcommand};
 use fabric::{
     config::{
-        DEFAULT_EXEC_MAX_CHILDREN, DialOptions, FabricHome, PeerBook,
-        generate_identity_file, load_or_create_identity, parse_addr_json, parse_node_id,
+        DEFAULT_EXEC_MAX_CHILDREN, DialOptions, FabricHome, PeerBook, generate_identity_file,
+        load_or_create_identity, parse_addr_json, parse_node_id,
     },
     control::{ControlRequest, ControlResponse, PeerReachability, SyncRuntimeStatus},
     daemon::{
@@ -116,8 +116,8 @@ enum Commands {
         /// runner.
         ///
         /// Whatever `allow` says, it grants such a peer nothing, and it is not
-        /// let in as an inbound connection at all. A later `fabric add` or
-        /// `fabric join` cannot lift it; remove the peer to undo it.
+        /// let in as an inbound connection at all. A later `fabric add` cannot
+        /// lift it; remove the peer to undo it.
         #[arg(long = "dial-only", conflicts_with = "allow")]
         dial_only: bool,
         /// The peer only ever connects to this machine, such as a phone. It is
@@ -129,40 +129,6 @@ enum Commands {
         /// undo it.
         #[arg(long = "inbound-only", conflicts_with = "dial_only")]
         inbound_only: bool,
-    },
-    /// Pair with a machine you can already ssh to: one command, both directions.
-    ///
-    /// Runs `fabric id` there over your own ssh (config, agent and prompts
-    /// included), trusts that id here under the host's name, then runs
-    /// `fabric add` and `fabric reload-peers` there for this machine. Nothing is
-    /// copied but two public keys. What it writes is exactly what the manual
-    /// `fabric add` steps write; `fabric remove` on each side undoes it.
-    Join {
-        /// ssh destinations: aliases from ~/.ssh/config or user@host.
-        hosts: Vec<String>,
-        /// Join every named Host in ~/.ssh/config (patterns like `*` are skipped).
-        /// ssh runs without prompts in this mode, so a host that would ask for a
-        /// passphrase or a new host key is reported, not joined.
-        #[arg(long)]
-        all: bool,
-        /// Services that machine lets THIS machine use. Default: shell,exec, which
-        /// is what an ssh login already amounts to. Add sync or an exposed name
-        /// deliberately.
-        #[arg(long = "allow", value_delimiter = ',')]
-        allow: Option<Vec<String>>,
-        /// Services THIS machine lets that machine use. Default: none, because
-        /// being able to ssh somewhere never let it reach you.
-        #[arg(long = "grant", value_delimiter = ',')]
-        grant: Option<Vec<String>>,
-        /// The name that machine records for this one. Default: this host's name.
-        #[arg(long)]
-        name: Option<String>,
-        /// Only write trust here; leave the far side's peers.toml alone.
-        #[arg(long)]
-        local_only: bool,
-        /// Print what would be joined and change nothing.
-        #[arg(long)]
-        dry_run: bool,
     },
     /// Remove a trusted peer by NodeID or name.
     Remove { peer: String },
@@ -198,9 +164,6 @@ enum Commands {
         /// `[network] extra_ca_roots`.
         #[arg(long = "ca-root")]
         ca_roots: Vec<PathBuf>,
-        /// Keep owner-scoped runtime peers and grants in daemon-owned state.
-        #[arg(long)]
-        runtime_peers: bool,
         /// Run in the foreground instead of spawning a background daemon.
         #[arg(long)]
         foreground: bool,
@@ -419,8 +382,6 @@ enum Commands {
     #[command(hide = true)]
     Daemon {
         #[arg(long)]
-        runtime_peers: bool,
-        #[arg(long)]
         allow_shell: bool,
         #[arg(long)]
         allow_exec: bool,
@@ -435,15 +396,11 @@ enum Commands {
     #[command(hide = true)]
     RestartDetacher {
         #[arg(long)]
-        runtime_peers: bool,
-        #[arg(long)]
         allow_shell: bool,
     },
     /// Internal restart worker.
     #[command(hide = true)]
     RestartHelper {
-        #[arg(long)]
-        runtime_peers: bool,
         #[arg(long)]
         allow_shell: bool,
     },
@@ -937,19 +894,6 @@ async fn run(cli: Cli) -> Result<()> {
                     book.save(&home)?;
                     let _ = send_control(&home, ControlRequest::ReloadPeers).await;
                 }
-                Commands::Join {
-                    hosts,
-                    all,
-                    allow,
-                    grant,
-                    name,
-                    local_only,
-                    dry_run,
-                } => {
-                    let code = run_join(&home, hosts, all, allow, grant, name, local_only, dry_run)
-                        .await?;
-                    std::process::exit(code);
-                }
                 Commands::SendFile { peer, path, r#as } => {
                     let name = match r#as {
                         Some(name) => name,
@@ -990,7 +934,6 @@ async fn run(cli: Cli) -> Result<()> {
                     relays,
                     proxy,
                     ca_roots,
-                    runtime_peers,
                     foreground,
                     allow_shell,
                     allow_exec,
@@ -1029,7 +972,6 @@ async fn run(cli: Cli) -> Result<()> {
                         server_session_max_total,
                         server_session_max_per_peer,
                         server_session_detached_ttl_secs,
-                        runtime_peers,
                     );
                     if foreground {
                         let _lease = fabric::daemon::DaemonLease::acquire(&home)?;
@@ -1492,7 +1434,6 @@ async fn run(cli: Cli) -> Result<()> {
                     }
                 },
                 Commands::Daemon {
-                    runtime_peers,
                     allow_shell,
                     allow_exec,
                     server_session_max_total,
@@ -1507,7 +1448,6 @@ async fn run(cli: Cli) -> Result<()> {
                             server_session_max_total,
                             server_session_max_per_peer,
                             server_session_detached_ttl_secs,
-                            runtime_peers,
                         ),
                     )
                     .await
@@ -1516,17 +1456,11 @@ async fn run(cli: Cli) -> Result<()> {
                         std::process::exit(1);
                     }
                 }
-                Commands::RestartDetacher {
-                    allow_shell,
-                    runtime_peers,
-                } => {
-                    run_restart_detacher(&home, allow_shell, runtime_peers)?;
+                Commands::RestartDetacher { allow_shell } => {
+                    run_restart_detacher(&home, allow_shell)?;
                 }
-                Commands::RestartHelper {
-                    allow_shell,
-                    runtime_peers,
-                } => {
-                    run_restart_helper(&home, allow_shell, runtime_peers).await?;
+                Commands::RestartHelper { allow_shell } => {
+                    run_restart_helper(&home, allow_shell).await?;
                 }
             }
         }
@@ -3086,10 +3020,8 @@ fn daemon_options(
     server_session_max_total: Option<usize>,
     server_session_max_per_peer: Option<usize>,
     server_session_detached_ttl_secs: Option<u64>,
-    runtime_peers: bool,
 ) -> DaemonOptions {
     DaemonOptions {
-        runtime_peers,
         allow_shell,
         allow_exec,
         server_session_max_total,
@@ -3098,7 +3030,7 @@ fn daemon_options(
     }
 }
 
-fn run_restart_detacher(home: &FabricHome, _allow_shell: bool, runtime_peers: bool) -> Result<()> {
+fn run_restart_detacher(home: &FabricHome, _allow_shell: bool) -> Result<()> {
     println!(
         "restart detacher started: version={}",
         fabric::version_string()
@@ -3106,9 +3038,6 @@ fn run_restart_detacher(home: &FabricHome, _allow_shell: bool, runtime_peers: bo
     let exe = std::env::current_exe()?;
     let mut command = ProcessCommand::new(exe);
     command.arg("--home").arg(home.root()).arg("restart-helper");
-    if runtime_peers {
-        command.arg("--runtime-peers");
-    }
     let child = command
         .stdin(Stdio::null())
         .stdout(Stdio::inherit())
@@ -3228,10 +3157,9 @@ async fn activate_identity(
             snapshot_attempted.set(true);
             let response =
                 identity_control(home, ControlRequest::IdentitySnapshot { current, next }).await?;
-            let ControlResponse::IdentitySnapshot { runtime_peers } = response else {
+            let ControlResponse::IdentitySnapshot = response else {
                 bail!("unexpected identity snapshot response: {response:?}");
             };
-            fabric::identity::record_runtime_mode(home, runtime_peers)?;
             stop_attempted.set(true);
             identity_control(home, ControlRequest::Shutdown).await?;
             identity_stop_lease(home).await
@@ -3324,18 +3252,9 @@ async fn reconcile_identity_daemon(home: &FabricHome, expected: iroh::EndpointId
         // The native supervisor owns the replacement, including companion state.
     } else {
         // A crash after rename may leave no daemon to accept a Restart request.
-        // Preserve the daemon's opt-in runtime policy mode recorded before swap.
-        let runtime_peers = home.root().join("identity.runtime-peers").exists();
         tokio::time::timeout(
             Duration::from_secs(15),
-            spawn_daemon_with_output(
-                home,
-                DaemonOptions {
-                    runtime_peers,
-                    ..DaemonOptions::default()
-                },
-                false,
-            ),
+            spawn_daemon_with_output(home, DaemonOptions::default(), false),
         )
         .await
         .map_err(|_| {
@@ -3356,11 +3275,7 @@ async fn reconcile_identity_daemon(home: &FabricHome, expected: iroh::EndpointId
     Ok(())
 }
 
-async fn run_restart_helper(
-    home: &FabricHome,
-    _allow_shell: bool,
-    runtime_peers: bool,
-) -> Result<()> {
+async fn run_restart_helper(home: &FabricHome, _allow_shell: bool) -> Result<()> {
     println!(
         "restart helper started: version={}",
         fabric::version_string()
@@ -3376,14 +3291,7 @@ async fn run_restart_helper(
         println!("daemon did not report down before restart; continuing: {error:#}");
     }
 
-    let start_result = spawn_daemon(
-        home,
-        DaemonOptions {
-            runtime_peers,
-            ..DaemonOptions::default()
-        },
-    )
-    .await;
+    let start_result = spawn_daemon(home, DaemonOptions::default()).await;
     if let Err(error) = &start_result {
         println!("daemon start failed; checking final state: {error:#}");
     }
@@ -3516,255 +3424,6 @@ async fn wait_for_daemon_ready(home: &FabricHome, timeout: Duration) -> Result<(
     }
 }
 
-/// One joined host, or why it was not.
-struct JoinOutcome {
-    host: String,
-    result: Result<String>,
-}
-
-/// `fabric join`: see the command's help. Returns the process exit code: 0 when
-/// every host joined, 1 when any did not.
-#[allow(clippy::too_many_arguments)]
-async fn run_join(
-    home: &FabricHome,
-    hosts: Vec<String>,
-    all: bool,
-    allow: Option<Vec<String>>,
-    grant: Option<Vec<String>>,
-    name: Option<String>,
-    local_only: bool,
-    dry_run: bool,
-) -> Result<i32> {
-    use fabric::join;
-
-    let allow = match allow {
-        Some(services) => join::AllowPolicy::Explicit(services),
-        None => join::AllowPolicy::DefaultIfNew(
-            join::DEFAULT_ALLOW
-                .iter()
-                .map(|service| service.to_string())
-                .collect(),
-        ),
-    };
-    let allow_services = match &allow {
-        join::AllowPolicy::Explicit(services) | join::AllowPolicy::DefaultIfNew(services) => {
-            services.clone()
-        }
-    };
-    for service in allow_services.iter().chain(grant.iter().flatten()) {
-        join::validate_token("service", service)?;
-    }
-    let local_name = match name {
-        Some(name) => name,
-        // The short name: `hostname` may answer with a domain suffix the far
-        // side has no use for.
-        None => local_hostname()
-            .split('.')
-            .next()
-            .unwrap_or("this machine")
-            .to_string(),
-    };
-    join::validate_token("name", &local_name)?;
-
-    let mut targets = hosts;
-    if all {
-        let home_dir = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .context("HOME is not set; pass hosts explicitly instead of --all")?;
-        let path = join::ssh_config_path(&home_dir);
-        let config = match fs::read_to_string(&path) {
-            Ok(config) => config,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(error) => {
-                return Err(error).with_context(|| format!("failed to read {}", path.display()));
-            }
-        };
-        let found = join::ssh_config_hosts(&config);
-        if found.is_empty() && targets.is_empty() {
-            bail!(
-                "no named Host entries in {}; add one per machine there, or pass hosts on the \
-                 command line",
-                path.display()
-            );
-        }
-        for host in found {
-            if !targets.contains(&host) {
-                targets.push(host);
-            }
-        }
-    }
-    if targets.is_empty() {
-        bail!("nothing to join: pass one or more ssh hosts, or --all");
-    }
-    for host in &targets {
-        join::validate_token("host", host)?;
-    }
-
-    let local_id = load_or_create_identity(home)?.public();
-    let grant_text = match &grant {
-        Some(services) if !services.is_empty() => services.join(","),
-        Some(_) => "-".to_string(),
-        None => "- (a known peer keeps its grants)".to_string(),
-    };
-    let allow_text = match &allow {
-        join::AllowPolicy::Explicit(services) if services.is_empty() => "-".to_string(),
-        join::AllowPolicy::Explicit(services) => services.join(","),
-        join::AllowPolicy::DefaultIfNew(services) => {
-            format!("{} (a known peer keeps its grants)", services.join(","))
-        }
-    };
-    if dry_run {
-        for host in &targets {
-            println!(
-                "would join\t{host}\tallow there={allow_text}\tgrant here={grant_text}\tas={local_name}"
-            );
-        }
-        return Ok(0);
-    }
-
-    let batch = all || targets.len() > 1;
-    let mut outcomes = Vec::new();
-    for host in &targets {
-        let result = join_one(
-            home,
-            host,
-            local_id,
-            &local_name,
-            &allow,
-            grant.as_deref(),
-            local_only,
-            batch,
-        )
-        .await;
-        outcomes.push(JoinOutcome {
-            host: host.clone(),
-            result,
-        });
-    }
-
-    let mut failed = 0;
-    for outcome in &outcomes {
-        match &outcome.result {
-            Ok(summary) => println!("joined\t{}\t{summary}", outcome.host),
-            Err(error) => {
-                failed += 1;
-                eprintln!("fabric: {} was not joined: {error:#}", outcome.host);
-            }
-        }
-    }
-    if failed == 0 {
-        Ok(0)
-    } else {
-        eprintln!(
-            "fabric: {failed} of {} host(s) not joined; the ones that were are trusted on both sides",
-            outcomes.len()
-        );
-        Ok(1)
-    }
-}
-
-/// Join a single host. Trust is written here first, so a far side that then
-/// fails leaves this machine able to see the peer once someone adds it there.
-#[allow(clippy::too_many_arguments)]
-async fn join_one(
-    home: &FabricHome,
-    host: &str,
-    local_id: iroh::EndpointId,
-    local_name: &str,
-    allow: &fabric::join::AllowPolicy,
-    grant: Option<&[String]>,
-    local_only: bool,
-    batch: bool,
-) -> Result<String> {
-    use fabric::join;
-
-    let output = join::ssh_run(host, &join::remote_id_command(), batch)?;
-    let stdout = join::classify(&output).map_err(anyhow::Error::from)?;
-    let remote_id = join::parse_remote_id(&stdout)?;
-    if remote_id == local_id {
-        bail!("that is this machine (same fabric id); nothing to join");
-    }
-
-    let mut book = PeerBook::load(home)?;
-    let previous = book
-        .peers()
-        .iter()
-        .find(|peer| peer.id == remote_id)
-        .map(|peer| peer.allow.clone());
-    // No --grant: a peer already here keeps what it has (add_with_allow
-    // preserves an existing entry's allow when given None); a new one gets
-    // nothing, which is what an omitted --allow means everywhere in fabric.
-    let effective_grant = grant
-        .map(<[String]>::to_vec)
-        .or_else(|| previous.clone())
-        .unwrap_or_default();
-    if let Some(grant) = grant {
-        book.refuse_grants_for_dial_only(&remote_id.to_string(), grant)?;
-    }
-    warn_if_permissions_would_stop_a_sync(home, &Some(effective_grant.clone()))?;
-    book.add_with_allow(
-        remote_id,
-        Some(host.to_string()),
-        None,
-        grant.map(<[String]>::to_vec),
-    );
-    SyncBook::load(home)?.validate_against(&book)?;
-    book.save(home)?;
-    let local_daemon = send_control(home, ControlRequest::ReloadPeers)
-        .await
-        .is_ok();
-
-    let mut summary = format!(
-        "id={remote_id}\tgrant here={}",
-        if effective_grant.is_empty() {
-            "-".to_string()
-        } else {
-            effective_grant.join(",")
-        }
-    );
-    if let Some(previous) = previous
-        && previous != effective_grant
-    {
-        summary.push_str(&format!(
-            " (was {})",
-            if previous.is_empty() {
-                "-".to_string()
-            } else {
-                previous.join(",")
-            }
-        ));
-    }
-    if !local_daemon {
-        summary.push_str("\tlocal daemon not running; trust applies when it starts");
-    }
-
-    if local_only {
-        summary.push_str("\tfar side untouched (--local-only)");
-        return Ok(summary);
-    }
-
-    let output = join::ssh_run(
-        host,
-        &join::remote_add_command(local_id, local_name, allow),
-        batch,
-    )?;
-    let far = join::classify(&output).map_err(anyhow::Error::from)?;
-    summary.push_str(&format!(
-        "\tallow there={}\tas={local_name}",
-        match allow {
-            join::AllowPolicy::Explicit(services) if services.is_empty() => "-".to_string(),
-            join::AllowPolicy::Explicit(services) => services.join(","),
-            join::AllowPolicy::DefaultIfNew(services) => {
-                format!("{} if new, kept if known", services.join(","))
-            }
-        }
-    ));
-    if !far.contains("reloaded") {
-        summary.push_str("\tits daemon did not reload; trust applies when it starts");
-    }
-    Ok(summary)
-}
-
 /// When a mutating command (down/restart) can't reach a daemon at the target
 /// home, warn if a daemon IS running on the DEFAULT (prod) home — the common dev
 /// footgun of forgetting --home/FABRIC_HOME (or the dev daemon being down). The
@@ -3887,9 +3546,6 @@ async fn spawn_daemon_with_output(
     let exe = std::env::current_exe()?;
     let mut command = ProcessCommand::new(exe);
     command.arg("--home").arg(home.root()).arg("daemon");
-    if options.runtime_peers {
-        command.arg("--runtime-peers");
-    }
     if let Some(max_total) = options.server_session_max_total {
         command
             .arg("--server-session-max-total")
@@ -4023,9 +3679,7 @@ mod identity_review_tests {
                             audit: None,
                         }
                     }
-                    ControlRequest::IdentitySnapshot { .. } => ControlResponse::IdentitySnapshot {
-                        runtime_peers: false,
-                    },
+                    ControlRequest::IdentitySnapshot { .. } => ControlResponse::IdentitySnapshot,
                     ControlRequest::Shutdown => {
                         assert_eq!(
                             load_or_create_identity(&server_home)?.public(),
@@ -4172,14 +3826,4 @@ mod identity_review_tests {
         node.shutdown().await?;
         Ok(())
     }
-}
-
-fn local_hostname() -> String {
-    std::process::Command::new("hostname")
-        .output()
-        .ok()
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "this machine".to_string())
 }

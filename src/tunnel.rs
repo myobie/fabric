@@ -348,10 +348,7 @@ pub struct TunnelSession {
     grant: std::sync::OnceLock<Grant>,
     local_write: Mutex<Option<LocalWrite>>,
     cleanup: Mutex<Option<SessionCleanup>>,
-    cleanup_kill: CancellationToken,
     cleanup_done: CancellationToken,
-    local_reader_done: CancellationToken,
-    children: fabric_service_api::child_tracking::Children,
     state: Mutex<TunnelState>,
     notify: Notify,
     done: CancellationToken,
@@ -442,16 +439,12 @@ impl TunnelSession {
         write: LocalWrite,
         cleanup: Option<SessionCleanup>,
     ) -> (Arc<Self>, LocalRead) {
-        let cleanup_kill = cleanup.as_ref().map(|c| c.kill.clone()).unwrap_or_default();
         let cleanup_done = cleanup
             .as_ref()
             .map(|c| c.done.clone())
             .unwrap_or_else(completed_token);
         let session = Arc::new(Self {
-            cleanup_kill,
             cleanup_done,
-            local_reader_done: CancellationToken::new(),
-            children: fabric_service_api::child_tracking::Children::current().unwrap_or_default(),
             id,
             peer_id,
             grant: std::sync::OnceLock::new(),
@@ -588,7 +581,6 @@ impl TunnelSession {
     }
 
     pub async fn run_local_reader(self: Arc<Self>, mut read: LocalRead) -> Result<()> {
-        let _completed = self.local_reader_done.clone().drop_guard();
         let mut buf = [0; LOCAL_READ_BUF];
         loop {
             // A closed session closes its socket. Closing shuts down only the
@@ -2102,71 +2094,6 @@ fn completed_token() -> CancellationToken {
     let token = CancellationToken::new();
     token.cancel();
     token
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct SessionRevocation {
-    pub id: String,
-    session: Arc<TunnelSession>,
-    closed: CancellationToken,
-}
-impl SessionRevocation {
-    pub fn peer(&self) -> EndpointId {
-        self.session.peer_id
-    }
-    pub async fn complete(&self) -> bool {
-        self.closed.is_cancelled()
-            && self.session.local_reader_done.is_cancelled()
-            && self.session.cleanup_done.is_cancelled()
-            && self.session.children.complete()
-            && self.session.state.lock().await.active_attaches == 0
-    }
-}
-impl ServerSessionStore {
-    pub(crate) async fn select_withdrawn(
-        &self,
-        book: &crate::config::PeerBook,
-    ) -> Vec<SessionRevocation> {
-        self.inner
-            .lock()
-            .await
-            .values()
-            .filter(|session| {
-                session
-                    .grant
-                    .get()
-                    .is_some_and(|grant| !grant.permitted(book, &session.peer_id))
-            })
-            .map(|session| SessionRevocation {
-                id: session.id().to_string(),
-                session: session.clone(),
-                closed: CancellationToken::new(),
-            })
-            .collect()
-    }
-    pub(crate) async fn revoke_selected(&self, selected: &[SessionRevocation]) {
-        {
-            let mut sessions = self.inner.lock().await;
-            for selected in selected {
-                if sessions
-                    .get(&selected.session.id())
-                    .is_some_and(|session| Arc::ptr_eq(session, &selected.session))
-                {
-                    sessions.remove(&selected.session.id());
-                }
-                selected.session.done.cancel();
-                selected.session.cleanup_kill.cancel();
-            }
-        }
-        for selected in selected {
-            let session = selected.session.clone();
-            let closed = selected.closed.clone();
-            tokio::spawn(async move {
-                session.close_for_eviction().await;
-                closed.cancel();
-            });
-        }
-    }
 }
 
 pub fn spawn_server_session_reaper(sessions: ServerSessionStore, cancel: CancellationToken) {

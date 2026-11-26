@@ -48,22 +48,6 @@ measure a permitted service: use `fabric probe PEER SERVICE --json` and read its
 `protocol`, `outcome`, `transport`, and `round_trip_micros`. That probe describes
 one protocol sample, not the route of every application session.
 
-## Provisional runtime-peer control replies
-
-`--runtime-peers` adds the `runtime_peers` request/reply family on the daemon's
-existing JSON-lines control socket. It does not change `fabric peers --json`,
-which continues to read static file policy. Runtime clients use the effective
-snapshot and per-source mutation results described in
-[runtime-peer-api.md](runtime-peer-api.md). Replies expose explicit `snapshot`,
-`mutation`, `affected`, and coded `error` fields. A cancellation fault can
-accompany a committed mutation receipt; clients must inspect both. Protocol
-fixtures are pinned in `tests/golden/json/runtime_peer_control.json`.
-Unconfirmed receipts after restart retain remaining IDs and return
-`cancellation_timeout` with `restart_evidence` naming the changed daemon instance
-and the absence of observed child exit. Restart alone is not completion proof.
-A pure no-op returns the current revision in `mutation` without retaining a
-receipt; its request ID cannot be queried later through `cancellation`.
-
 ## Audit records
 
 The additive `audit` field in `status --json` and `audit --json` counts dropped

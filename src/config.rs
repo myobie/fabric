@@ -254,74 +254,11 @@ const ROLLBACK_MIRROR_COMMENT: &str = "\
 #[derive(Debug, Clone)]
 pub struct PeerBook {
     peers: Vec<Peer>,
-    expiry: Option<std::sync::Arc<TimedPeers>>,
     /// `[[trust]]` rules from the same file. See docs/trust.md.
     trust: TrustRules,
     /// Nodes admitted by proving an admission key. Runtime state, loaded from
     /// the member store, never written to this file.
     members: std::sync::Arc<Members>,
-}
-
-#[derive(Debug)]
-struct TimedPeers {
-    clock: std::sync::Arc<ExpiryClock>,
-    generations: Vec<(u64, Vec<Peer>)>,
-}
-
-/// A forward observation establishes a new progressing monotonic floor, not a
-/// frozen high-water mark. Shared by authorization, cleanup and reconciliation.
-#[derive(Debug)]
-pub(crate) struct ExpiryClock {
-    anchor: std::sync::Mutex<(std::time::Duration, std::time::Instant)>,
-}
-
-impl ExpiryClock {
-    pub(crate) fn new(anchor: (u64, std::time::Instant)) -> Self {
-        Self {
-            anchor: std::sync::Mutex::new((std::time::Duration::from_secs(anchor.0), anchor.1)),
-        }
-    }
-
-    fn observe_at(
-        &self,
-        wall: std::time::Duration,
-        instant: std::time::Instant,
-    ) -> std::time::Duration {
-        let mut anchor = self
-            .anchor
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        let floor = anchor
-            .0
-            .saturating_add(instant.saturating_duration_since(anchor.1));
-        if wall > floor {
-            *anchor = (wall, instant);
-            wall
-        } else {
-            floor
-        }
-    }
-
-    fn observed(&self, floor: u64) -> std::time::Duration {
-        let wall = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .max(std::time::Duration::from_secs(floor));
-        self.observe_at(wall, std::time::Instant::now())
-    }
-
-    pub(crate) fn timestamp(&self, floor: u64) -> u64 {
-        self.observed(floor).as_secs()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn elapse_for_test(&self, elapsed: std::time::Duration) {
-        let timestamp = self.observed(0).saturating_add(elapsed);
-        *self
-            .anchor
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = (timestamp, std::time::Instant::now());
-    }
 }
 
 #[derive(Debug, Default, Clone, Deserialize)]
@@ -362,7 +299,6 @@ impl Default for PeerBook {
     fn default() -> Self {
         Self {
             peers: Vec::new(),
-            expiry: None,
             trust: TrustRules::default(),
             members: Default::default(),
         }
@@ -391,28 +327,6 @@ impl<'de> Deserialize<'de> for PeerBook {
 }
 
 impl PeerBook {
-    /// Runtime mode never runs write-on-load migrations or replaces static symlinks.
-    pub(crate) fn parse_read_only(raw: &str) -> Result<Self> {
-        let stored: StoredPeerBook = toml::from_str(raw)?;
-        if stored.format != Some(PEER_FILE_FORMAT) {
-            bail!("migrate static peers.toml to format 2 before enabling --runtime-peers");
-        }
-        let (book, _, _) = Self::from_stored(stored)?;
-        book.validate()?;
-        Ok(book)
-    }
-
-    pub(crate) fn with_effective_peers(&self, peers: Vec<Peer>) -> Result<Self> {
-        let book = Self {
-            peers,
-            expiry: None,
-            trust: self.trust.clone(),
-            members: self.members.clone(),
-        };
-        book.validate()?;
-        Ok(book)
-    }
-
     pub fn load(home: &FabricHome) -> Result<Self> {
         let mut book = Self::load_policy(home)?;
         book.members = std::sync::Arc::new(Self::member_store(home).load()?);
@@ -525,7 +439,6 @@ impl PeerBook {
         Ok((
             Self {
                 peers: stored.peers,
-                expiry: None,
                 trust: TrustRules::new(stored.trust)?,
                 members: Default::default(),
             },
@@ -630,7 +543,6 @@ impl PeerBook {
             .with_context(|| format!("failed to parse {}", path.display()))?;
         let before_book = Self {
             peers: before.peers.clone(),
-            expiry: None,
             trust: TrustRules::new(before.trust.clone())?,
             members: Default::default(),
         };
@@ -698,62 +610,7 @@ impl PeerBook {
         config.save(home)
     }
 
-    pub(crate) fn into_effective_peers(self) -> Vec<Peer> {
-        self.peers
-    }
-
-    /// Prevalidated immutable generations keep expiry checks allocation-free
-    /// and independent of the policy writer and filesystem.
-    pub(crate) fn with_expiry_generations(
-        mut self,
-        clock: std::sync::Arc<ExpiryClock>,
-        generations: Vec<(u64, Vec<Peer>)>,
-    ) -> Self {
-        if !generations.is_empty() {
-            self.expiry = Some(std::sync::Arc::new(TimedPeers { clock, generations }));
-        }
-        self
-    }
-
-    pub(crate) fn expiry_lateness(&self, deadline: u64) -> std::time::Duration {
-        self.expiry
-            .as_ref()
-            .map_or(std::time::Duration::ZERO, |expiry| {
-                expiry
-                    .clock
-                    .observed(0)
-                    .saturating_sub(std::time::Duration::from_secs(deadline))
-            })
-    }
-
-    fn expiry_index(&self) -> usize {
-        let Some(expiry) = &self.expiry else {
-            return 0;
-        };
-        let timestamp = expiry.clock.timestamp(0);
-        expiry
-            .generations
-            .partition_point(|(deadline, _)| *deadline <= timestamp)
-    }
-
-    pub(crate) fn expired_generation(&self) -> Option<u64> {
-        let index = self.expiry_index();
-        (index > 0).then(|| self.expiry.as_ref().unwrap().generations[index - 1].0)
-    }
-
-    pub(crate) fn same_expiry_policy(&self, other: &Self) -> bool {
-        match (&self.expiry, &other.expiry) {
-            (Some(left), Some(right)) => std::sync::Arc::ptr_eq(left, right),
-            (None, None) => true,
-            _ => false,
-        }
-    }
-
     pub fn peers(&self) -> &[Peer] {
-        let index = self.expiry_index();
-        if index > 0 {
-            return &self.expiry.as_ref().unwrap().generations[index - 1].1;
-        }
         &self.peers
     }
 
@@ -1903,30 +1760,6 @@ fn invalid_argument(message: String) -> anyhow::Error {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn expiry_clock_reanchors_forward_steps_before_wall_rollback() {
-        use std::time::{Duration, Instant};
-        let origin = Instant::now();
-        let clock = super::ExpiryClock::new((1_000, origin));
-        assert_eq!(
-            clock.observe_at(Duration::from_secs(4_610), origin + Duration::from_secs(10)),
-            Duration::from_secs(4_610),
-        );
-        assert_eq!(
-            clock.observe_at(
-                Duration::from_secs(1_610),
-                origin + Duration::from_secs(610)
-            ),
-            Duration::from_secs(5_210),
-        );
-        assert_eq!(
-            clock.observe_at(
-                Duration::from_secs(1_611),
-                origin + Duration::from_secs(611)
-            ),
-            Duration::from_secs(5_211),
-        );
-    }
 
     #[test]
     fn dial_queue_timeout_is_additive_and_rejects_invalid_deadlines() -> anyhow::Result<()> {

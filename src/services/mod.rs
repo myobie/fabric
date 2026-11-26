@@ -17,11 +17,7 @@ pub mod exec;
 pub mod send_file;
 pub mod shell;
 
-use std::{
-    fmt,
-    path::Path,
-    sync::Arc,
-};
+use std::{fmt, path::Path, sync::Arc};
 
 use anyhow::Result;
 use fabric_service_api::{Denial, Grants};
@@ -115,29 +111,11 @@ pub fn builtin(home: &FabricHome) -> Services {
 pub(crate) struct BookGrants {
     book: PeerBook,
     peer: EndpointId,
-    service: &'static str,
-    live: Option<(
-        Arc<tokio::sync::RwLock<PeerBook>>,
-        crate::admission::Requirements,
-    )>,
 }
 
 impl BookGrants {
-    pub(crate) fn new(book: PeerBook, peer: EndpointId, service: &'static str) -> Self {
-        Self {
-            book,
-            peer,
-            service,
-            live: None,
-        }
-    }
-    pub(crate) fn with_live(
-        mut self,
-        book: Arc<tokio::sync::RwLock<PeerBook>>,
-        requirements: crate::admission::Requirements,
-    ) -> Self {
-        self.live = Some((book, requirements));
-        self
+    pub(crate) fn new(book: PeerBook, peer: EndpointId) -> Self {
+        Self { book, peer }
     }
 }
 
@@ -151,21 +129,6 @@ impl Grants for BookGrants {
     }
 
     fn may(&self, permission: &str) -> Result<(), Denial> {
-        if let Some((book, requirements)) = &self.live {
-            // This synchronous service API must not block a runtime worker on
-            // the durable writer. Refuse transiently while publication is held.
-            let book = book.try_read().map_err(|_| Denial {
-                no_grants: false,
-                reason: crate::error::ErrorCode::RuntimeStateUnavailable
-                    .reason("policy commit in progress; retry this request"),
-            })?;
-            book.may(&self.peer, permission).map_err(|denied| Denial {
-                no_grants: matches!(denied, Denied::NoGrants { .. }),
-                reason: denied.reason(),
-            })?;
-            requirements.record(permission);
-            return Ok(());
-        }
         self.book
             .may(&self.peer, permission)
             .map_err(|denied| Denial {
@@ -204,55 +167,6 @@ mod tests {
         fn serve(&self, _stream: PeerStream) -> BoxFuture<'static, Result<()>> {
             Box::pin(async { Ok(()) })
         }
-    }
-
-    #[tokio::test]
-    async fn live_narrow_grants_track_the_exact_operation_and_fail_closed_during_commit() {
-        let id = iroh::SecretKey::from_bytes(&[91; 32]).public();
-        let mut book = PeerBook::default();
-        book.add_with_allow(
-            id,
-            Some("client".into()),
-            None,
-            Some(vec!["one".into(), "two".into()]),
-        );
-        let policy = Arc::new(tokio::sync::RwLock::new(book.clone()));
-        let admissions = Arc::new(crate::admission::Admissions::default());
-        let one = admissions.admit(id, crate::admission::Grant::Trust);
-        let two = admissions.admit(id, crate::admission::Grant::Trust);
-        let first =
-            BookGrants::new(book.clone(), id, "exec").with_live(policy.clone(), one.requirements());
-        let second =
-            BookGrants::new(book.clone(), id, "exec").with_live(policy.clone(), two.requirements());
-        assert!(first.may("one").is_ok());
-        assert!(second.may("two").is_ok());
-        assert!(second.may("denied").is_err());
-        assert_eq!(
-            admissions.revoke(&book),
-            0,
-            "a denied operation must not become an admission requirement"
-        );
-        let guard = policy.write().await;
-        assert!(
-            first
-                .may("one")
-                .unwrap_err()
-                .reason
-                .contains("fabric:runtime_state_unavailable")
-        );
-        drop(guard);
-        book.add_with_allow(
-            id,
-            Some("client".into()),
-            None,
-            Some(vec!["two".into()]),
-        );
-        assert_eq!(admissions.revoke(&book), 1);
-        assert!(one.revoked().is_cancelled());
-        assert!(!two.revoked().is_cancelled());
-        *policy.write().await = book;
-        assert!(first.may("one").is_err());
-        assert!(second.may("two").is_ok());
     }
 
     const ONE: &[Protocol] = &[Protocol {

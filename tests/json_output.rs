@@ -179,7 +179,7 @@ async fn identity_cli_prepare_activate_retry_crash_recovery_and_status_have_stab
     let busy_error: Value = serde_json::from_str(&busy.stdout)?;
     assert_eq!(busy_error["error"]["code"], "identity_busy");
     drop(lock);
-    ok(&fabric(&home, &["up", "--runtime-peers"]).await?)?;
+    ok(&fabric(&home, &["up"]).await?)?;
     struct Stop(FabricHome);
     impl Drop for Stop {
         fn drop(&mut self) {
@@ -258,23 +258,11 @@ async fn identity_cli_prepare_activate_retry_crash_recovery_and_status_have_stab
     assert_eq!(result["outcome"], "already_active");
     let live: Value = serde_json::from_str(ok(&fabric(&home, &["addr", "--json"]).await?)?)?;
     assert_eq!(live["id"], second_next);
-    let response = fabric::daemon::send_control(
-        &home,
-        fabric::control::ControlRequest::RuntimePeers {
-            request: fabric::runtime_peers::Request::List { cursor: None },
-        },
-    )
-    .await?;
-    let fabric::control::ControlResponse::RuntimePeers { reply } = response else {
-        bail!("runtime mode lost across identity recovery")
-    };
-    assert!(reply.error.is_none(), "{:?}", reply.error);
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn identity_foreground_activation_failed_swap_and_stale_socket_recovery_keep_runtime_off()
--> Result<()> {
+async fn identity_foreground_activation_failed_swap_and_stale_socket_recovery() -> Result<()> {
     use fabric::{
         control::{ControlRequest, ControlResponse},
         daemon::send_control,
@@ -313,8 +301,6 @@ async fn identity_foreground_activation_failed_swap_and_stale_socket_recovery_ke
             !fabric::daemon::daemon_lock_available(&home)?,
             "foreground must retain its lifetime lease through teardown"
         );
-        // A stale ON marker must not override the live daemon's OFF choice.
-        fs::write(home.root().join("identity.runtime-peers"), b"stale")?;
         let mut blocked_retired_paths = Vec::new();
         if fail_before_rename {
             // Fail retaining the old secret, without also making the old
@@ -368,21 +354,6 @@ async fn identity_foreground_activation_failed_swap_and_stale_socket_recovery_ke
         }
         let live = send_control(&home, ControlRequest::Status).await?;
         assert!(matches!(live, ControlResponse::Status { node_id, .. } if node_id == next));
-        let runtime = send_control(
-            &home,
-            ControlRequest::RuntimePeers {
-                request: fabric::runtime_peers::Request::List { cursor: None },
-            },
-        )
-        .await?;
-        let ControlResponse::RuntimePeers { reply } = runtime else {
-            bail!("missing runtime reply")
-        };
-        assert!(
-            reply.error.is_some(),
-            "activation enabled runtime policy on an OFF daemon"
-        );
-        assert!(!home.root().join("identity.runtime-peers").exists());
         ok(&fabric(&home, &["down"]).await?)?;
         let prepared = fabric::identity::prepare(&home)?;
         // A crashed process can leave a socket inode but no listener or lease.
@@ -500,12 +471,7 @@ async fn identity_snapshot_abort_removes_handoff_and_unfences_exposures() -> Res
         },
     )
     .await?;
-    assert!(matches!(
-        reply,
-        ControlResponse::IdentitySnapshot {
-            runtime_peers: false
-        }
-    ));
+    assert!(matches!(reply, ControlResponse::IdentitySnapshot));
     let blocked = node
         .expose_tcp_ephemeral("handoff-check", "127.0.0.1:1".into())
         .await

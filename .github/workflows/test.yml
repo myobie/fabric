@@ -157,9 +157,6 @@ jobs:
       - name: Installer release lookup
         run: timeout 5m cargo test --locked -p fabric --test install_script -- --test-threads=1
 
-      - name: Join over ssh contract
-        run: timeout 5m cargo test --locked -p fabric --test join -- --test-threads=1
-
       - name: Fabric sync diagnostic contract
         run: timeout 5m cargo test --locked -p fabric-sync --test fabric_sync -- --test-threads=1
 

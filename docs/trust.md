@@ -2,9 +2,9 @@
 
 Status: implemented on the `trust` branch (rules, keys, members, the
 admission handshake, the daemon join loop and `fabric trust …`). Not yet:
-admission in `--runtime-peers` mode, and folding `[[peers]]` into `[[trust]]`. Replaces joining over
-ssh and hand-editing node IDs as the default way machines join a mesh. Old
-formats and the ssh `fabric join` path are being dropped, not migrated.
+folding `[[peers]]` into `[[trust]]`. Replaces joining over ssh and
+hand-editing node IDs as the default way machines join a mesh. Old formats and
+the ssh `fabric join` path were dropped, not migrated.
 
 ## The idea in one paragraph
 
@@ -119,7 +119,7 @@ A cloud session holds the cloud key without accepting cloud-key holders itself.
 ## The admission handshake
 
 It runs on its own ALPN, `fabric/admit/1`. That is the one protocol a node with
-no trust at all may connect with, the same way pairing is today. iroh has
+no trust at all may connect with. iroh has
 already authenticated both node IDs when the stream opens.
 
 Each side proves the keys it holds to the other, so a fleet member that joins
@@ -171,10 +171,15 @@ last_seen = "2026-11-26T12:30:00Z"
 
 ## What this replaces
 
+These are gone:
+
 - `fabric join` over ssh.
-- Hand-editing node IDs into `peers.toml` as the normal way to join. It stays
-  as `node:` rules, for exceptions and machines that should accept nobody new.
-- Most of runtime-peers pairing, once admission covers its uses.
+- `--runtime-peers` mode, its control-socket API and daemon pairing codes
+  (the `fabric/pair/1` ALPN).
+
+Hand-editing node IDs into `peers.toml` is no longer the normal way to join.
+It stays as `[[peers]]` entries and `fabric add`/`fabric remove`, for
+exceptions and machines that should accept nobody new.
 
 ## Testing
 

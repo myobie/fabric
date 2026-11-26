@@ -23,6 +23,12 @@ Deprecated, Fixed or Security.
   `git-remote-fabric` helper, the Git service and its ALPN, and
   `[[git_remotes]]` in `peers.toml` (an existing table is ignored).
 - The local certificate authority: `fabric ca` and `fabric cert`.
+- The old ways of joining: `fabric join` over ssh, `--runtime-peers` mode
+  with its control-socket API and expiring runtime grants, and daemon pairing
+  (the `fabric/pair/1` ALPN). Admission keys (`fabric up --key`,
+  `fabric trust`) replace them; `[[peers]]`, `fabric add` and `fabric remove`
+  stay. The runtime-peer and pairing error codes are gone from
+  docs/errors.md.
 
 ## [0.9.4] - 2026-11-03
 
