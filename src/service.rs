@@ -15,13 +15,7 @@ use crate::config::{FabricConfig, FabricHome};
 /// machine down.
 #[cfg(any(target_os = "linux", test))]
 const SERVICE_NAME: &str = "fabric.service";
-/// The file-sync companion's service, from releases that shipped one. Install
-/// and uninstall remove it if it is still there.
-#[cfg(target_os = "linux")]
-const LEGACY_SYNC_SERVICE_NAME: &str = "fabric-sync.service";
 const LAUNCHD_LABEL: &str = "com.compoundingtech.fabric";
-#[cfg(target_os = "macos")]
-const LEGACY_LAUNCHD_SYNC_LABEL: &str = "com.compoundingtech.fabric-sync";
 #[cfg(any(target_os = "macos", test))]
 /// How long to wait for launchd to fully unload a booted-out service before
 /// bootstrapping the same label again — bootout is async, and bootstrapping a
@@ -209,7 +203,6 @@ fn install_at_with_verification(
             }
             let app_dir = prepare_macos_app(&spec, macos_signing_identity.as_deref())?;
             let spec = spec.running_app(app_dir);
-            remove_legacy_launchd_sync();
             install_launchd_user(home, &spec)?;
         }
     }
@@ -728,7 +721,6 @@ impl ServiceManager {
 #[cfg(target_os = "linux")]
 fn install_systemd_user(spec: &ServiceSpec) -> Result<()> {
     let unit_path = systemd_user_unit_path()?;
-    remove_legacy_systemd_sync();
     if let Some(parent) = unit_path.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("failed to create {}", parent.display()))?;
@@ -748,27 +740,6 @@ fn install_systemd_user(spec: &ServiceSpec) -> Result<()> {
     Ok(())
 }
 
-/// Stop and remove the file-sync companion's unit left by an older release.
-/// Best effort: a leftover unit must not block installing the daemon.
-#[cfg(target_os = "linux")]
-fn remove_legacy_systemd_sync() {
-    let Ok(unit_path) =
-        systemd_user_unit_path().map(|path| path.with_file_name(LEGACY_SYNC_SERVICE_NAME))
-    else {
-        return;
-    };
-    if !unit_path.exists() {
-        return;
-    }
-    let _ = Command::new("systemctl")
-        .args(["--user", "disable", "--now", LEGACY_SYNC_SERVICE_NAME])
-        .status();
-    let _ = fs::remove_file(&unit_path);
-    let _ = Command::new("systemctl")
-        .args(["--user", "daemon-reload"])
-        .status();
-}
-
 #[cfg(target_os = "linux")]
 fn restore_systemd_after_update_rollback(spec: &ServiceSpec) -> Result<()> {
     let unit_path = systemd_user_unit_path()?;
@@ -785,7 +756,6 @@ fn restore_systemd_after_update_rollback(spec: &ServiceSpec) -> Result<()> {
 
 #[cfg(target_os = "linux")]
 fn uninstall_systemd_user() -> Result<()> {
-    remove_legacy_systemd_sync();
     let _ = Command::new("systemctl")
         .args(["--user", "disable", "--now", SERVICE_NAME])
         .status();
@@ -839,27 +809,6 @@ fn install_launchd_user(home: &FabricHome, spec: &ServiceSpec) -> Result<()> {
 
     println!("plist\t{}", plist_path.display());
     Ok(())
-}
-
-/// Unload and remove the file-sync companion's agent left by an older release.
-/// Best effort: a leftover agent must not block installing the daemon.
-#[cfg(target_os = "macos")]
-fn remove_legacy_launchd_sync() {
-    let Ok(plist_path) = home_dir().map(|home| {
-        home.join("Library/LaunchAgents")
-            .join(format!("{LEGACY_LAUNCHD_SYNC_LABEL}.plist"))
-    }) else {
-        return;
-    };
-    let target = format!("{}/{}", launchd_domain(), LEGACY_LAUNCHD_SYNC_LABEL);
-    if !plist_path.exists() && !launchd_service_loaded(&target) {
-        return;
-    }
-    let _ = Command::new("launchctl")
-        .args(["bootout", &target])
-        .output();
-    wait_for_launchd_unloaded(&target, LAUNCHD_UNLOAD_TIMEOUT);
-    let _ = fs::remove_file(&plist_path);
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -1067,7 +1016,6 @@ fn bootstrap_launchd_with_retry(domain: &str, plist: &str, target: &str) -> Resu
 
 #[cfg(target_os = "macos")]
 fn uninstall_launchd_user() -> Result<()> {
-    remove_legacy_launchd_sync();
     let plist_path = launch_agent_path()?;
     let target = launchd_service_target();
     let _ = Command::new("launchctl")

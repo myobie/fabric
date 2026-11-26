@@ -249,11 +249,9 @@ pub fn verify_sha256(bytes: &[u8], expected: &str) -> Result<()> {
 
 /// Take the `fabric` binary out of a release archive.
 ///
-/// A release archive holds literal `fabric`. Archives from releases that
-/// shipped the file-sync companion also hold literal `fabric-sync`, which is
-/// accepted and ignored. It holds no dot-prefixed paths, directories,
-/// duplicate members, or extra files. Anything else is not a release we
-/// published.
+/// A release archive holds exactly one member, literal `fabric`: no
+/// dot-prefixed path, directory or extra file. Anything else is not a release
+/// we published.
 pub fn extract_release_binary(archive: &[u8]) -> Result<Vec<u8>> {
     use std::io::Read;
     let decoder = flate2::read::GzDecoder::new(archive);
@@ -278,16 +276,10 @@ pub fn extract_release_binary(archive: &[u8]) -> Result<Vec<u8>> {
             fabric = Some(bytes);
         }
     }
-    let legacy_companion = names.iter().any(|name| name == "fabric-sync");
-    let valid_members =
-        fabric.is_some() && ((names.len() == 1) || (names.len() == 2 && legacy_companion));
-    let Some(fabric) = fabric.filter(|_| valid_members) else {
-        bail!(
-            "the archive is not a fabric release: expected `fabric` (and, from older \
-             releases, `fabric-sync`), found {names:?}"
-        );
-    };
-    Ok(fabric)
+    match fabric {
+        Some(fabric) if names.len() == 1 => Ok(fabric),
+        _ => bail!("the archive is not a fabric release: expected `fabric` alone, found {names:?}"),
+    }
 }
 
 /// The version a release tag promises. Tags are `v<version>`; the binary reports
@@ -1549,10 +1541,6 @@ pub async fn run(home: &crate::config::FabricHome, options: UpdateOptions) -> Re
     if rollback.exists() {
         println!("rollback\t{}", rollback.display());
     }
-    // Releases before this one shipped a file-sync companion beside `fabric`.
-    // Nothing runs it any more; `fabric service install` removes its service.
-    let _ = std::fs::remove_file(installed_path.with_file_name("fabric-sync"));
-
     let running = binary_version(&installed_path)?;
     finish(home, &options, &rollback, &generation, &running)?;
     Ok(0)
@@ -2341,12 +2329,12 @@ mod tests {
     }
 
     #[test]
-    fn an_older_paired_release_archive_yields_only_fabric() {
+    fn a_paired_archive_is_refused() {
         let archive = make_archive(&[
             ("fabric", b"daemon ELF-ish"),
             ("fabric-sync", b"companion ELF-ish"),
         ]);
-        assert_eq!(extract_release_binary(&archive).unwrap(), b"daemon ELF-ish");
+        assert!(extract_release_binary(&archive).is_err());
     }
 
     #[test]
@@ -2421,14 +2409,10 @@ mod tests {
 
     #[test]
     fn an_archive_with_an_extra_member_is_refused() {
-        let archive = make_archive(&[
-            ("fabric", b"ELF-ish"),
-            ("fabric-sync", b"also ELF-ish"),
-            ("install.sh", b"rm -rf /"),
-        ]);
+        let archive = make_archive(&[("fabric", b"ELF-ish"), ("install.sh", b"rm -rf /")]);
         assert!(
             extract_release_binary(&archive).is_err(),
-            "an older release holds two members; a third one is somebody else's archive"
+            "a release holds one member; a second one is somebody else's archive"
         );
     }
 

@@ -697,12 +697,8 @@ restart can sever the only path back to the box. Follow this order.
 Download a release asset directly, verify it against that asset's published
 `.sha256`, and stage both the old and new binaries with same-directory
 renames. A release archive contains exactly one member named literal `fabric`
-(not a dot-prefixed path). Verify that shape before extracting.
-
-Archives from older releases also hold a `fabric-sync` companion. The updater
-and installer accept that shape too, take only `fabric` from it, and reject
-every other member set. Updating removes a leftover `fabric-sync` binary beside
-`fabric`, and `fabric service install` removes its service.
+(not a dot-prefixed path). Verify that shape before extracting; the updater and
+installer reject every other member set.
 
 `fabric update` arms a detached verifier before it replaces the binary. On
 macOS, launchd owns a transient one-shot job across terminal loss and system
@@ -1406,8 +1402,7 @@ fabric service uninstall
 ```
 
 Install, inspect, or remove the OS user service. `install` starts/restarts the
-daemon and enables the service for future user sessions. It also removes a
-`fabric-sync` companion service left by an older release.
+daemon and enables the service for future user sessions.
 
 `status` reports `fabric.service` on Linux and `com.compoundingtech.fabric` on
 macOS. `uninstall` stops the daemon. It removes only the

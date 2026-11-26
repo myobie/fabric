@@ -302,14 +302,13 @@ install_prebuilt() {
     return 1
   fi
   verify_checksum "$archive" "$checksum"
-  # Older releases also shipped a file-sync companion; only fabric is used.
   members=$(tar -tzf "$archive")
-  if [ "$members" != "fabric" ] && [ "$members" != "$(printf 'fabric\nfabric-sync')" ]; then
+  if [ "$members" != "fabric" ]; then
     warn "release archive $url did not contain exactly fabric"
     rm -rf "$tmp"
     return 1
   fi
-  if ! tar -xzf "$archive" -C "$tmp" fabric; then
+  if ! tar -xzf "$archive" -C "$tmp"; then
     warn "failed to extract $url"
     rm -rf "$tmp"
     return 1

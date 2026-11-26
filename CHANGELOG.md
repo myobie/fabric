@@ -21,10 +21,9 @@ Deprecated, Fixed or Security.
 - File sync: `fabric sync`, `syncs.toml`, the `fabric-sync` companion
   binary and crate, its services, the `fabric/sync/1` ALPN and the
   daemon-to-companion bridge, and the `sync_runtime` field of
-  `fabric status --json`. Releases ship `fabric` alone; the updater and
-  installer still read an older paired archive and take only `fabric`.
-  `fabric service install` and `fabric update` remove a leftover companion
-  service and binary.
+  `fabric status --json`. Releases ship `fabric` alone, and the updater and
+  installer accept only that one-member archive. Nothing cleans up an
+  installed companion binary or service: remove them by hand.
 - Git over fabric: `fabric git` (`share`, `unshare`, `grant`, `revoke`,
   `install-helper`, `ls`, `status`), `fabric://` URLs and the
   `git-remote-fabric` helper, the Git service and its ALPN, and
