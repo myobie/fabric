@@ -494,8 +494,10 @@ enum EdgeCommands {
         #[arg(long)]
         service: String,
     },
-    /// Remove a route. Its URL stops working at the next restart.
+    /// Remove a route. Its URL stops working at once.
     Rm { name: String },
+    /// Apply a hand edit of config.toml's `[edge]` to the running daemon.
+    Reload,
     /// List routes. Paths contain their secrets, so they are only shown with
     /// --show-paths.
     List {
@@ -804,7 +806,7 @@ async fn run(cli: Cli) -> Result<()> {
                     run_trust(&home, command, json).await?;
                 }
                 Commands::Edge { command } => {
-                    run_edge(&home, command)?;
+                    run_edge(&home, command).await?;
                 }
                 Commands::Peers => {
                     let book = PeerBook::load(&home)?;
@@ -2167,15 +2169,25 @@ mod connection_telemetry_tests {
 }
 
 /// One JSON object on stdout, and nothing else.
-fn run_edge(home: &FabricHome, command: EdgeCommands) -> Result<()> {
+async fn run_edge(home: &FabricHome, command: EdgeCommands) -> Result<()> {
     use fabric::edge::{EdgeRoute, new_secret};
     let mut config = fabric::config::FabricConfig::load(home)?;
-    let restart = "restart the daemon (fabric restart) for this to take effect";
+    // A running daemon applies the change at once; one that is not running
+    // reads it when it starts.
+    let apply = || async {
+        match send_control(home, ControlRequest::ReloadEdge).await {
+            Ok(_) => "applied to the running daemon".to_string(),
+            Err(error) if fabric::error::code_of(&error) == ErrorCode::DaemonNotRunning => {
+                "the daemon will use it when it starts".to_string()
+            }
+            Err(error) => format!("saved, but the running daemon refused it: {error:#}"),
+        }
+    };
     match command {
         EdgeCommands::Listen { addr } => {
             config.edge_mut().listen = Some(addr);
             config.save(home)?;
-            println!("edge will listen on {addr}; {restart}");
+            println!("edge listens on {addr}; {}", apply().await);
         }
         EdgeCommands::Add {
             name,
@@ -2195,7 +2207,10 @@ fn run_edge(home: &FabricHome, command: EdgeCommands) -> Result<()> {
             if config.edge().listen.is_none() {
                 eprintln!("note: no listen address yet; run fabric edge listen 127.0.0.1:8790");
             }
-            eprintln!("{restart}. The path below contains the route's secret:");
+            eprintln!(
+                "{}. The path below contains the route's secret:",
+                apply().await
+            );
             println!("{path}");
         }
         EdgeCommands::Rm { name } => {
@@ -2205,8 +2220,12 @@ fn run_edge(home: &FabricHome, command: EdgeCommands) -> Result<()> {
                 println!("no route named {name:?}");
             } else {
                 config.save(home)?;
-                println!("removed {name:?}; {restart}");
+                println!("removed {name:?}; {}", apply().await);
             }
+        }
+        EdgeCommands::Reload => {
+            send_control(home, ControlRequest::ReloadEdge).await?;
+            println!("edge configuration applied");
         }
         EdgeCommands::List { show_paths } => {
             match config.edge().listen {

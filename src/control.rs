@@ -16,6 +16,8 @@ pub enum ControlRequest {
     Status,
     ReachabilityStatus,
     ReloadPeers,
+    /// Read config.toml's `[edge]` again and apply it without a restart.
+    ReloadEdge,
     IdentitySnapshot {
         current: iroh::EndpointId,
         next: iroh::EndpointId,

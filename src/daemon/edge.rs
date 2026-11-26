@@ -5,6 +5,11 @@
 //! Requests and responses stream in both directions without buffering, so
 //! server-sent events and long requests (MCP uses both) work. The request
 //! path, which holds the route's secret, is never logged.
+//!
+//! The configuration is live. `fabric edge add | rm | listen`, and `fabric edge
+//! reload` after a hand edit, hand the daemon a new `EdgeConfig`: each request
+//! is matched against the routes in force when it arrives, so a removed route
+//! answers 404 at once, and a changed listen address is rebound.
 
 use std::{
     collections::HashMap,
@@ -22,6 +27,7 @@ use tokio::{
     net::{TcpListener, TcpStream},
     sync::Mutex,
 };
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use super::DaemonState;
@@ -30,31 +36,56 @@ use crate::{
     edge::{EdgeConfig, EdgeRoute},
 };
 
+/// What a route dials: changing any of it is a different dial.
+type RouteKey = (String, String, String);
+
+fn route_key(route: &EdgeRoute) -> RouteKey {
+    (
+        route.name.clone(),
+        route.peer.clone(),
+        route.service.clone(),
+    )
+}
+
 /// One private dial listener per route, made on first use and never saved to
 /// config: the same tunnel client `fabric dial` uses, so reconnects and
-/// backpressure behave the same.
+/// backpressure behave the same. A route that is removed or changed has its
+/// listener stopped.
 #[derive(Default)]
 struct Dials {
-    by_route: Mutex<HashMap<String, SocketAddr>>,
+    by_route: Mutex<HashMap<RouteKey, (SocketAddr, CancellationToken)>>,
 }
 
 impl Dials {
+    /// Stop the listeners of routes `config` no longer has.
+    async fn retain(&self, config: &EdgeConfig) {
+        let keep: Vec<RouteKey> = config.routes.iter().map(route_key).collect();
+        self.by_route.lock().await.retain(|key, (_, cancel)| {
+            let kept = keep.contains(key);
+            if !kept {
+                cancel.cancel();
+            }
+            kept
+        });
+    }
+
     async fn local_addr(&self, route: &EdgeRoute, state: &Arc<DaemonState>) -> Result<SocketAddr> {
         let mut dials = self.by_route.lock().await;
-        if let Some(addr) = dials.get(&route.name) {
+        if let Some((addr, _)) = dials.get(&route_key(route)) {
             return Ok(*addr);
         }
         let peer = state.peer_book.read().await.resolve(&route.peer)?;
         let alpn = validate_protocol(&route.service)?;
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let addr = listener.local_addr()?;
+        let cancel = state.cancel.child_token();
         tokio::spawn(super::run_dial_tcp_listener(
             listener,
             state.endpoint_rx(),
             state.home.clone(),
             peer.id.to_string(),
             alpn,
-            state.cancel.child_token(),
+            cancel.clone(),
             state.tunnel_drop_rx(),
             state.dial_failures.clone(),
             state.dial_slots.clone(),
@@ -63,7 +94,7 @@ impl Dials {
             state.connection_recorder(),
             Arc::new(AtomicU64::new(DialOptions::default().queue_timeout_ms)),
         ));
-        dials.insert(route.name.clone(), addr);
+        dials.insert(route_key(route), (addr, cancel));
         Ok(addr)
     }
 }
@@ -82,9 +113,51 @@ fn plain(status: StatusCode, json: &'static str) -> Response<Body> {
         .expect("static response")
 }
 
-/// Run the edge until the daemon stops. Binding happens before this returns
-/// its future's first poll result, so a bad address fails loudly.
-pub(super) async fn bind(config: &EdgeConfig) -> Result<Option<TcpListener>> {
+/// Run the edge until the daemon stops, following its configuration: a new
+/// listen address is bound (the old listener closed), no address stops
+/// listening, and routes take effect on the next request.
+pub(super) async fn run(state: Arc<DaemonState>) {
+    let mut updates = state.edge_config.subscribe();
+    let dials = Arc::new(Dials::default());
+    let mut bound: Option<(SocketAddr, CancellationToken)> = None;
+    loop {
+        let config = updates.borrow_and_update().clone();
+        dials.retain(&config).await;
+        let wanted = config.listen;
+        if bound.as_ref().map(|(addr, _)| *addr) != wanted {
+            if let Some((_, cancel)) = bound.take() {
+                cancel.cancel();
+            }
+            if let Some(listen) = wanted {
+                match bind(&config).await {
+                    Ok(Some(listener)) => {
+                        let cancel = state.cancel.child_token();
+                        tokio::spawn(serve(
+                            listener,
+                            state.clone(),
+                            dials.clone(),
+                            cancel.clone(),
+                        ));
+                        bound = Some((listen, cancel));
+                    }
+                    Ok(None) => {}
+                    // A busy port or a bad route must not keep the mesh down.
+                    Err(error) => warn!(%error, "fabric edge is not running"),
+                }
+            }
+        }
+        tokio::select! {
+            _ = state.cancel.cancelled() => return,
+            changed = updates.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+async fn bind(config: &EdgeConfig) -> Result<Option<TcpListener>> {
     let Some(listen) = config.listen else {
         return Ok(None);
     };
@@ -96,12 +169,15 @@ pub(super) async fn bind(config: &EdgeConfig) -> Result<Option<TcpListener>> {
     Ok(Some(listener))
 }
 
-pub(super) async fn serve(listener: TcpListener, config: EdgeConfig, state: Arc<DaemonState>) {
-    let config = Arc::new(config);
-    let dials = Arc::new(Dials::default());
+async fn serve(
+    listener: TcpListener,
+    state: Arc<DaemonState>,
+    dials: Arc<Dials>,
+    stop: CancellationToken,
+) {
     loop {
         let accepted = tokio::select! {
-            _ = state.cancel.cancelled() => return,
+            _ = stop.cancelled() => return,
             accepted = listener.accept() => accepted,
         };
         let (stream, remote) = match accepted {
@@ -111,11 +187,13 @@ pub(super) async fn serve(listener: TcpListener, config: EdgeConfig, state: Arc<
                 continue;
             }
         };
-        let (config, state, dials) = (config.clone(), state.clone(), dials.clone());
+        let (state, dials) = (state.clone(), dials.clone());
         tokio::spawn(async move {
             let service = service_fn(move |request| {
-                let (config, state, dials) = (config.clone(), state.clone(), dials.clone());
+                let (state, dials) = (state.clone(), dials.clone());
                 async move {
+                    // The routes in force now, not when the connection opened.
+                    let config = state.edge_config.borrow().clone();
                     Ok::<_, Infallible>(handle(request, &config, &state, &dials, remote).await)
                 }
             });

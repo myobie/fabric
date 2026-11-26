@@ -419,6 +419,8 @@ pub struct DaemonState {
     mux_stream_slots: Arc<Semaphore>,
     peer_connections: Arc<mux::PeerConnections>,
     opened_mux_connections: Mutex<Option<mpsc::UnboundedReceiver<Connection>>>,
+    /// The `[edge]` section in force. `fabric edge reload` replaces it.
+    edge_config: watch::Sender<Arc<crate::edge::EdgeConfig>>,
     cancel: CancellationToken,
     /// Durable loss/resume counters. Survives a restart, unlike the log lines
     /// that were previously the only record.
@@ -1241,6 +1243,7 @@ impl DaemonState {
             mux_stream_slots: Arc::new(Semaphore::new(MAX_INCOMING_HANDLERS)),
             peer_connections,
             opened_mux_connections: Mutex::new(Some(opened_mux_rx)),
+            edge_config: watch::Sender::new(Arc::new(config.edge().clone())),
             cancel,
             telemetry,
             audit,
@@ -3236,20 +3239,7 @@ async fn serve(state: Arc<DaemonState>) -> Result<()> {
     // commit. A failed launch must not select stale runtime grants on recovery.
     crate::identity::finish_startup_snapshot(&state.home)?;
     let _admission_joins = tokio::spawn(trust_admission::join_loop(state.clone()));
-    let edge_config = FabricConfig::load(&state.home)?.edge().clone();
-    let _edge = match edge::bind(&edge_config).await {
-        Ok(Some(listener)) => Some(tokio::spawn(edge::serve(
-            listener,
-            edge_config,
-            state.clone(),
-        ))),
-        Ok(None) => None,
-        Err(error) => {
-            // A busy port or a bad route must not keep the mesh down.
-            warn!(%error, "fabric edge is not running");
-            None
-        }
-    };
+    let _edge = tokio::spawn(edge::run(state.clone()));
     let _retired_keys = tokio::spawn(crate::identity::retired_key_cleanup(
         state.home.clone(),
         state.cancel.clone(),
@@ -4376,6 +4366,17 @@ async fn process_control_request(
         }
         ControlRequest::ReloadPeers => {
             state.reload_peers().await?;
+            ControlResponse::Ok
+        }
+        ControlRequest::ReloadEdge => {
+            let home = state.home.clone();
+            let edge = tokio::task::spawn_blocking(move || -> Result<_> {
+                let edge = FabricConfig::load(&home)?.edge().clone();
+                edge.validate()?;
+                Ok(edge)
+            })
+            .await??;
+            state.edge_config.send_replace(Arc::new(edge));
             ControlResponse::Ok
         }
         ControlRequest::Expose {
