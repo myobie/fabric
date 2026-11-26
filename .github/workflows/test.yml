@@ -135,6 +135,15 @@ jobs:
       - name: A service built on the base network's public interface
         run: timeout 5m cargo test --locked -p fabric --test services -- --test-threads=1
 
+      - name: Admission keys between real daemons
+        run: timeout 5m cargo test --locked -p fabric --test trust_admission -- --test-threads=1
+
+      - name: Relay and proxy network settings
+        run: timeout 5m cargo test --locked -p fabric --test network_relay -- --test-threads=1
+
+      - name: Edge HTTP ingress
+        run: timeout 5m cargo test --locked -p fabric --test edge -- --test-threads=1
+
       # A NEW FILE IN tests/ DOES NOT RUN HERE UNLESS SOMEBODY ADDS A STEP FOR
       # IT, and forgetting is silent: the suite goes green while the new tests
       # never execute. That has happened before, for the binary's own tests.
