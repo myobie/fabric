@@ -316,6 +316,12 @@ enum Commands {
     },
     /// Remove durable Unix and TCP listeners for this peer and protocol.
     Undial { peer: String, protocol: String },
+    /// Connect this process's stdin and stdout to SERVICE on PEER.
+    ///
+    /// For stdio programs such as MCP clients: list
+    /// `fabric connect <peer> <service>` as the server command, where the
+    /// peer runs `fabric expose <service> --exec -- <stdio MCP server>`.
+    Connect { peer: String, service: String },
     /// Stream cached peer transitions as newline JSON; performs no network probes.
     PeerEvents {
         #[arg(long)]
@@ -1408,6 +1414,22 @@ async fn run(cli: Cli) -> Result<()> {
                             response => bail!("unexpected daemon response: {response:?}"),
                         }
                     }
+                }
+                Commands::Connect { peer, service } => {
+                    let socket = match send_control(
+                        &home,
+                        ControlRequest::Dial {
+                            peer,
+                            protocol: service,
+                            options: DialOptions::default(),
+                        },
+                    )
+                    .await?
+                    {
+                        ControlResponse::Dial { socket } => socket,
+                        response => bail!("unexpected daemon response: {response:?}"),
+                    };
+                    run_debug_unix_cat(socket).await?;
                 }
                 Commands::Undial { peer, protocol } => {
                     send_control(&home, ControlRequest::Undial { peer, protocol }).await?;
