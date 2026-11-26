@@ -32,8 +32,10 @@ Use the same Fabric release on both machines.
 
 1. Run `fabric id` on each machine.
 2. Exchange the two stable NodeIDs over a trusted channel.
-3. Write each remote NodeID to the local authoritative `peers.toml` as an
-   `[[peers]]` entry with required `id` and optional unique `name`.
+3. Write each remote NodeID to the local authoritative `peers.toml` as a
+   `[[trust]]` node rule (`who = "node:<id>"`, optional unique `name`,
+   `allow = [...]`), or use an admission key (`fabric trust key new`, then
+   `fabric up --key <ticket>` on the other machine; see docs/trust.md).
 4. Run `fabric up` on both machines. Use `fabric reload-peers` instead when the
    daemon is already running.
 5. Run `fabric status` and `fabric ping <peer-name>` on each machine.
@@ -112,10 +114,9 @@ is a lockout). Verify from a fresh shell: `fabric --version`, `fabric status`.
 See the README "Upgrading Fabric Safely" section for the full
 procedure.
 
-Keep remote shell disabled unless the user explicitly opts in. Enable it with
-`fabric up --allow-shell` or `fabric service install --allow-shell`. Every
-trusted peer can obtain a shell while it is enabled. Disable it with
-`fabric restart --no-allow-shell`.
+Keep remote shell disabled unless the user explicitly opts in. Grant it per
+peer by adding `shell` to that rule's `allow` list, then `fabric reload-peers`;
+remove it the same way.
 
 ## Respect State Boundaries
 
@@ -126,9 +127,9 @@ and command invocations on that same home.
 
 Treat `identity.toml` as a secret because it contains the persisted private
 key. Treat `peers.toml` as the authoritative authorization file and
-`config.toml` as daemon policy and exposure configuration. Reject duplicate
-NodeIDs, duplicate or empty names, and address hints whose ID differs from the
-peer ID.
+`config.toml` as daemon policy and exposure configuration. Fabric rejects two
+rules for one subject, duplicate or empty node names, unknown fields, and
+address hints whose ID differs from the node ID.
 
 ## Troubleshoot
 
@@ -143,8 +144,7 @@ Check these surfaces in order:
 6. Inspect `<home>/logs/daemon.log` for a daemon started by `fabric up`, or
    `<home>/logs/service.out.log` and `service.err.log` for a managed service.
 7. Confirm that expose and dial commands use the same protocol string.
-8. Run `fabric restart` after a persistent transport failure; use
-   `fabric restart --no-allow-shell` when shell must remain disabled.
+8. Run `fabric restart` after a persistent transport failure.
 
 Use `fabric addr` and `fabric add --addr-json` only for deterministic
 same-machine tests or when an explicit address hint is intentionally required.

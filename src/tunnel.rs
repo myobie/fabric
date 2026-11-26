@@ -2739,13 +2739,13 @@ fn encode_frame(frame: Frame) -> Result<(u8, Vec<u8>)> {
 fn decode_frame(kind: u8, payload: Vec<u8>) -> Result<Option<Frame>> {
     let frame = match kind {
         FRAME_HELLO => {
-            if payload.len() != 24 && payload.len() != 25 {
+            if payload.len() != 25 {
                 bail!("invalid tunnel hello length {}", payload.len());
             }
             Frame::Hello {
                 session_id: TunnelSessionId::from_slice(&payload[..16])?,
                 recv_next: u64::from_be_bytes(payload[16..24].try_into()?),
-                resume: payload.get(24).is_some_and(|value| *value != 0),
+                resume: payload[24] != 0,
             }
         }
         FRAME_DATA => {

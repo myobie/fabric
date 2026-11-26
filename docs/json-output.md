@@ -62,7 +62,7 @@ nullable `exit_status`, nullable `duration_millis`, `bytes_in`, and `bytes_out`.
 Events are `exec_start`, `exec_end`, `shell_start`, `shell_end`, or `refused`.
 Outcomes are `ok` (including a nonzero command exit), `refused`, `spawn_failed`,
 or `cancelled`; start events have no outcome yet. Codes use `fabric:<code>`;
-legacy uncoded diagnostic rejections have a null code. `audit_loss` records
+uncoded diagnostic rejections have a null code. `audit_loss` records
 instead contain `event`, `time`, `count`, `first_time`, and `last_time`.
 
 The audit reader defaults to the newest 10,000 matching records (`--limit N`,
@@ -71,5 +71,5 @@ omitted matches under either bound, and `limit` is the requested record cap.
 Call records with shortened argv add `truncated: true` and `original_argc`;
 pre-auth refusal coalescing adds nonzero `suppressed_refusals` for the pair and
 `other_refusals_suppressed` for uncached/expired pairs. These optional fields
-default to false, null or zero for older records. Unicode separators, DEL/C1
+default to false, null or zero when absent. Unicode separators, DEL/C1
 and bidi controls are escaped in file and CLI JSON as well as human output.

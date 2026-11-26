@@ -1,10 +1,8 @@
 # Trust: admission keys and `[[trust]]` rules
 
-Status: implemented on the `trust` branch (rules, keys, members, the
-admission handshake, the daemon join loop and `fabric trust …`). Not yet:
-folding `[[peers]]` into `[[trust]]`. Replaces joining over ssh and
-hand-editing node IDs as the default way machines join a mesh. Old formats and
-the ssh `fabric join` path were dropped, not migrated.
+Status: implemented (rules, keys, members, the admission handshake, the
+daemon join loop and `fabric trust …`). `peers.toml` holds `[[trust]]` rules
+and nothing else. There is one format and no migration from older ones.
 
 ## The idea in one paragraph
 
@@ -26,16 +24,17 @@ server is often just writing files.
 | Action | Command | File |
 |---|---|---|
 | Accept holders of a key | `fabric trust add key:<id> --allow smalltalk,mcp` | a `[[trust]]` rule in `peers.toml` |
-| Hold a key (and join with it) | `fabric up --key <ticket>` or `fabric key import <ticket>` | `<home>/keys/<name>.key` |
-| Create a key | `fabric key new <name> [--allow …]` | prints a ticket; also adds the accepting rule |
-| Give one node more, or deny it | `fabric trust add node:<id> --allow shell` / `--deny '*'` | a `[[trust]]` rule |
+| Hold a key (and join with it) | `fabric up --key <ticket>` or `fabric trust key import <ticket>` | `<home>/keys/<name>.key` |
+| Create a key | `fabric trust key new <name> [--allow …]` | prints a ticket; also adds the accepting rule |
+| Trust one node, give it more, or deny it | `fabric add <id> [name] --allow shell`, `fabric trust add node:<id> --allow shell` / `--deny '*'` | a `[[trust]]` node rule |
+| Stop trusting one node | `fabric remove <id or name>` or `fabric trust rm node:<id>` | delete the rule |
 | Remove a key and all its members | `fabric trust rm key:<id>` | delete the rule |
 
 ## `[[trust]]` rules
 
-They live in `peers.toml`, next to the existing `[[peers]]` entries that
-`fabric add` writes today. `[[peers]]` entries are node rules under another
-name and will be folded into `[[trust]]`.
+They are the whole of `peers.toml`. The file has no other top-level field,
+and a rule has no fields but the ones below: anything else is an error that
+names the field, never something silently ignored.
 
 ```toml
 [[trust]]
@@ -53,7 +52,25 @@ max_members = 20
 
 [[trust]]
 who = "node:7b2e…"           # my main machine
-allow = ["shell", "exec"]
+name = "desk"                # `fabric shell desk` resolves to it
+allow = ["echo", "shell", "exec"]
+
+[[trust]]
+who = "node:41c0…"           # a laptop
+name = "laptop"
+roaming = true               # away is normal, not a failure
+allow = ["echo"]
+
+[[trust]]
+who = "node:c1c1…"           # a CI runner: dial it, never let it in
+name = "ci"
+dial_only = true
+
+[[trust]]
+who = "node:f0f0…"           # a phone: it connects here, never dialled
+name = "phone"
+inbound_only = true
+allow = ["echo", "web"]
 
 [[trust]]
 who = "node:dead…"
@@ -62,11 +79,21 @@ deny = ["*"]
 
 - `who` is `key:<public key>` or `node:<node id>`, both in hex as iroh prints
   them.
-- `allow` and `deny` name services exactly, as `[[peers]].allow` does. `deny`
-  also accepts `"*"`. There are no other wildcards.
+- `name` is a label. On a `node:` rule it is also the name commands accept for
+  that peer (`fabric shell desk`, an edge route's `peer = "desk"`), so node
+  rule names are unique. Policy never keys on it.
+- `allow` and `deny` name services exactly. `deny` also accepts `"*"`. There
+  are no other wildcards. An omitted `allow` grants nothing.
+- `addr`, `roaming`, `dial_only` and `inbound_only` are only valid on `node:`
+  rules. `addr` is an iroh `EndpointAddr` dial hint whose `id` must be the
+  node's. `dial_only` and `inbound_only` cannot both be set.
 - `expires`, `ephemeral_after` and `max_members` are only valid on `key:` rules.
-  A `node:` rule that carries them is an error, not silently ignored.
 - Two rules with the same `who` are an error.
+
+A `node:` rule is what `fabric add` writes and `fabric remove` deletes, so
+`fabric add <id> desk --allow shell` and `fabric trust add node:<id> --label
+desk --allow shell` produce the same rule. `fabric trust add` on an existing
+node rule replaces its grants and keeps its address hint and direction.
 
 ### Deciding a request
 
@@ -80,6 +107,9 @@ For node `N` asking for service `S`:
    apply.
 4. Otherwise refuse: "not permitted" if some rule applied, "not trusted" if
    none did.
+
+A `dial_only` node rule applies to nothing: the node is never let in and
+granted nothing, whatever its `allow` or a key says.
 
 A member whose key rule is gone, or has expired, is no longer trusted at all,
 unless a `node:` rule names it.
@@ -182,9 +212,13 @@ These are gone:
 - `--runtime-peers` mode, its control-socket API and daemon pairing codes
   (the `fabric/pair/1` ALPN).
 
+- `[[peers]]` entries, the `format` field, `allow_shell`/`allow_exec` and
+  every migration from an older layout. A node is trusted by a `node:` rule.
+
 Hand-editing node IDs into `peers.toml` is no longer the normal way to join.
-It stays as `[[peers]]` entries and `fabric add`/`fabric remove`, for
-exceptions and machines that should accept nobody new.
+It stays as `node:` rules, written by hand, by `fabric add`/`fabric remove`
+or by `fabric trust add/rm`, for exceptions and machines that should accept
+nobody new.
 
 ## Testing
 

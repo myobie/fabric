@@ -35,7 +35,7 @@ Key files in that implementation:
 Add a first-class command group:
 
 ```sh
-fabric service install [--home <dir>] [--allow-shell | --no-allow-shell]
+fabric service install [--home <dir>]
 fabric service status
 fabric service logs
 fabric service restart
@@ -49,7 +49,7 @@ remain follow-up convenience commands.
 The installed service should run the foreground daemon entrypoint directly:
 
 ```sh
-fabric --home <home> daemon [--allow-shell]
+fabric --home <home> daemon
 ```
 
 Do not run `fabric up` from a service manager. `fabric up` starts a background

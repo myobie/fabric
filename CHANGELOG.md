@@ -16,8 +16,31 @@ Deprecated, Fixed or Security.
 
 ## [Unreleased]
 
+### Changed
+
+- `fabric add` and `fabric remove` write and delete the same `[[trust]]`
+  node rule as `fabric trust add/rm node:<id>`. `fabric trust add` on an
+  existing node rule keeps its address hint and direction.
+- A peers.toml that cannot be read, parsed or validated never closes the
+  book in force: the reload reports the error and nothing changes.
+
 ### Removed
 
+- Every legacy and compatibility path. All machines run one format:
+  - `peers.toml` holds only `[[trust]]` rules. `[[peers]]` is gone: a node
+    rule carries `name`, `addr`, `roaming`, `dial_only` and `inbound_only`.
+    The `format` field, the format-less migration, the generated
+    `allow_shell`/`allow_exec` rollback mirrors and the old
+    `~/.local/share/fabric/peers.toml` location are gone, and unknown fields
+    in `peers.toml` or `config.toml` are errors.
+  - `config.toml` no longer accepts `allow_shell`, `allow_exec` or `peers`.
+  - The machine-wide `--allow-shell`/`--allow-exec` flags on `up`, `restart`,
+    `service install` and the hidden daemon commands, and the matching
+    fields in status and restart replies.
+  - The direct-ALPN fallback for peers that refuse `fabric/mux/2`, the
+    one-shot `fabric/shell/0` protocol (shell is `fabric/shell/1` only), the
+    24-byte tunnel Hello, telemetry snapshots without a window, and reading
+    error codes from the refusal texts sent before codes existed.
 - File sync: `fabric sync`, `syncs.toml`, the `fabric-sync` companion
   binary and crate, its services, the `fabric/sync/1` ALPN and the
   daemon-to-companion bridge, and the `sync_runtime` field of

@@ -616,11 +616,11 @@ Both remote shell (`fabric shell <peer>`) and non-interactive remote exec
 `allow` array that contains `shell` or `exec`. A peer with no `allow` field has
 no grants.
 
-Set the policy on each peer entry in `peers.toml`:
+Set the policy on each node rule in `peers.toml`:
 
 ```toml
-[[peers]]
-id = "<peer-node-id>"
+[[trust]]
+who = "node:<peer-node-id>"
 name = "desktop"
 allow = ["echo", "shell", "exec"]
 ```
@@ -631,9 +631,8 @@ Reload the file after each policy change:
 fabric reload-peers
 ```
 
-The daemon applies each peer array during `reload-peers`. Format 2 readers
-ignore the old global keys. The old command flags remain accepted for
-compatibility, but they do not decide policy.
+The daemon applies the rules during `reload-peers`. There is no machine-wide
+shell or exec switch: the rules are the whole policy.
 
 If `fabric shell <peer>` or `fabric exec <peer> -- …` fails with
 `unknown peer <peer>`, the problem is on the **calling** side, not the target: the
@@ -833,11 +832,6 @@ equal to the **default** state root (`~/.local/share/fabric`) still uses
 daemon as `--home <default-root>` — and the interactive CLI never disagree about
 where peers live. The daemon loads this authoritative allow-list on startup and
 when `fabric reload-peers` is run.
-
-Older default-home installs may have peer entries in
-`~/.local/share/fabric/config.toml` or `~/.local/share/fabric/peers.toml`.
-Fabric migrates those entries to `~/.config/fabric/peers.toml`; an existing
-canonical `peers.toml` wins.
 
 Connection counters live in `<home>/telemetry.json`. They are lifetime history,
 not current connection state. An unreadable file starts the counts over and says
@@ -1074,8 +1068,7 @@ peers, carry on.
 
 A reload that fails ends nothing and changes nothing: if the file cannot be
 read, parsed or validated, the book already in force stays in force and the
-command reports the error. Only a failed write while migrating an old-format
-file closes the book to new connections until a reload succeeds.
+command reports the error.
 
 ```sh
 fabric status
@@ -1380,11 +1373,9 @@ fabric shell <peer>
 
 Open an interactive remote shell on a trusted peer over fabric. The server needs
 the `shell` grant for the caller in `peers.toml`. The shell runs as the remote
-daemon's user and uses the remote user's `$SHELL`. Current peers negotiate
+daemon's user and uses the remote user's `$SHELL`. The shell runs over
 resumable `fabric/shell/1`, so the same remote PTY survives a transient
-transport drop. A new client
-automatically falls back to the byte-compatible one-shot `fabric/shell/0`
-protocol when the peer is running an older Fabric release.
+transport drop.
 
 Enabling shell is a security-sensitive opt-in. Keep each peer's `allow` list
 tight. Remove `shell` from that peer's array and reload the file to turn shell
@@ -1443,83 +1434,84 @@ stop the daemon, and it does not affect the built-in `fabric shell` ALPN.
 
 ## Declarative Peer Config
 
-`peers.toml` is Fabric's allow-list file. It is intentionally human-editable
-and can be provisioned before Fabric ever runs. Format 2 uses each peer's
-`allow` array as the only policy source.
+`peers.toml` is Fabric's allow-list file: an array of `[[trust]]` rules and
+nothing else. It is intentionally human-editable and can be provisioned
+before Fabric ever runs. [docs/trust.md](docs/trust.md) has the full design.
 
-Fabric commands update this file in place. They preserve comments, spacing,
-entry order, and changes to the generated header. Fabric writes the default
-header only when it creates a new file.
+Fabric commands (`fabric add`, `fabric remove`, `fabric trust …`) rewrite the
+rules and keep the comment block at the top of the file; comments inside a
+rule do not survive a command's edit. A command that changes no rule leaves
+the file untouched. Fabric writes the default header only when it creates a
+new file.
 
-Format 2 temporarily writes generated `allow_shell` and `allow_exec` mirrors.
-A restored 0.2.5 binary uses them after an automatic update rollback. Format 2
-readers ignore them and overwrite them from the peer arrays on each save.
-Editing a mirror does not change policy.
+Each `[[trust]]` rule names `who` it applies to, `"node:<id>"` for one machine
+or `"key:<id>"` for every holder of an admission key, and accepts:
 
-Fabric migrates a legacy file with an intersection. A true old key preserves
-only the matching grants already in peer arrays. A false or missing old key
-removes the matching grants. Fabric names each removed grant and its reason,
-then writes format 2 atomically. Fabric refuses the load if that write fails.
-
-Each `[[peers]]` entry accepts:
-
-- `id` (required): the peer's 64-character hexadecimal iroh NodeID.
-- `name` (optional): a non-empty, unique local alias for commands such as
-  `fabric ping workstation`.
-- `addr` (optional): an iroh `EndpointAddr` hint whose `id` must match the
-  peer's `id`.
-- `roaming` (optional): whether this peer is expected to disconnect and return.
-  It defaults to false.
-- `dial_only` (optional): this machine may dial the peer and the peer may never
-  use anything here; fabric keeps `allow = []` beside it. Set it with
-  `fabric add --dial-only`. See
-  [A host that runs code you do not trust](#a-host-that-runs-code-you-do-not-trust).
-- `inbound_only` (optional): the peer only ever connects here, such as a phone:
-  it is served under its `allow` list, and this machine never dials, probes or
-  announces to it. Set it with `fabric add --inbound-only`. See
-  [A peer that only dials in](#a-peer-that-only-dials-in).
-- `allow` (optional): the service names this peer may reach. An omitted or
+- `name` (optional): a label. On a node rule it is also the alias commands
+  accept, such as `fabric ping workstation`, so node rule names are unique.
+- `allow` (optional): the service names the subject may reach. An omitted or
   empty list permits no service.
+- `deny` (optional): services the subject may never use; `"*"` means every
+  service. Deny wins over any grant.
+- Node rules only:
+  - `addr`: an iroh `EndpointAddr` hint whose `id` must match the node.
+  - `roaming`: the node is expected to disconnect and return. Defaults to false.
+  - `dial_only`: this machine may dial the node and the node may never use
+    anything here, nor connect here at all; fabric keeps no grants beside it.
+    Set it with `fabric add --dial-only`. See
+    [A host that runs code you do not trust](#a-host-that-runs-code-you-do-not-trust).
+  - `inbound_only`: the node only ever connects here, such as a phone: it is
+    served under its `allow` list, and this machine never dials, probes or
+    announces to it. Set it with `fabric add --inbound-only`. See
+    [A peer that only dials in](#a-peer-that-only-dials-in).
+- Key rules only: `expires`, `ephemeral_after` and `max_members` (see
+  [docs/trust.md](docs/trust.md)).
 
-NodeIDs and names must be unique. Normal cross-machine setup should omit
-`addr`; NodeID-based iroh discovery supplies the current addresses.
+Any other field, at the top of the file or in a rule, is an error. Normal
+cross-machine setup should omit `addr`; NodeID-based iroh discovery supplies
+the current addresses.
 
 Trust is local and based on NodeID, not alias: `name` is only a command-line
-label. Each machine must independently list the other NodeID. The `allow` list
-grants named services such as `shell`, `exec`, or an exposure name.
-Anything unlisted is refused. No machine-level shell or exec gate exists in
-format 2.
+label. Each machine must independently trust the other, by a node rule or by
+an admission key. The `allow` list grants named services such as `shell`,
+`exec`, or an exposure name. Anything unlisted is refused. There is no
+machine-wide shell or exec gate.
 
-A file can grant no services to one peer and exact services to another:
+A file can grant no services to one node, exact services to another, and
+admit every holder of a key:
 
 ```toml
-[[peers]]
-id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+[[trust]]
+who = "node:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 name = "laptop"
 roaming = true
-allow = []
 
-[[peers]]
-id = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+[[trust]]
+who = "node:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
 name = "server"
 allow = ["echo", "exec", "send-file", "shell", "web"]
+
+[[trust]]
+who = "key:9f3c0123456789abcdef0123456789abcdef0123456789abcdef0123456789ab"
+name = "fleet"
+allow = ["echo", "smalltalk", "mcp"]
 ```
 
 An explicit address hint, mainly useful for deterministic tests, has this exact
 TOML shape:
 
 ```toml
-[[peers]]
-id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+[[trust]]
+who = "node:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 name = "workstation"
 
-[peers.addr]
+[trust.addr]
 id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
-[[peers.addr.addrs]]
+[[trust.addr.addrs]]
 Relay = "https://relay.example.com/"
 
-[[peers.addr.addrs]]
+[[trust.addr.addrs]]
 Ip = "203.0.113.10:11204"
 ```
 
@@ -1550,7 +1542,7 @@ one piece it must not generate: it is a per-machine secret. Let the daemon
 create it on first start, or create it ahead of time with `fabric key gen --out`
 and install it out of band.
 
-Removing an entry and reloading refuses new connections from that NodeID and
+Removing a rule and reloading refuses new connections from that NodeID and
 ends the sessions it had open here. Narrowing its `allow` list ends its sessions
 for the services it lost, attached or detached, and leaves its other services
 alone.
@@ -1570,9 +1562,7 @@ answer from the daemon's in-memory allow-list, but the dial/tunnel path
 re-resolves the peer from `peers.toml` on disk each connection. If the daemon was
 launched with a `--home` whose `peers.toml` is missing or empty while the CLI
 writes to a different `peers.toml`, the dial path resolves nothing → the tunnel
-never opens → the consumer's socket gets zero bytes and times out. A default-home
-`fabric add`/`remove` could trigger the split by migrating peers to
-`~/.config/fabric/peers.toml` and removing the legacy in-`--home` copy.
+never opens → the consumer's socket gets zero bytes and times out.
 
 **Fix.** Make sure the peers file the daemon actually reads contains the peer,
 then reload:
@@ -1601,8 +1591,8 @@ printf '%s\n' "$BOX_ID"
 Write the new box's `peers.toml` with the peers it should trust:
 
 ```toml
-[[peers]]
-id = "existing-machine-node-id"
+[[trust]]
+who = "node:existing-machine-node-id"
 name = "workstation"
 allow = ["echo"]
 ```
@@ -1610,8 +1600,8 @@ allow = ["echo"]
 On every existing machine, add the new box to its canonical `peers.toml`:
 
 ```toml
-[[peers]]
-id = "<new-box-node-id>"
+[[trust]]
+who = "node:<new-box-node-id>"
 name = "new-box"
 allow = ["echo"]
 ```
@@ -1785,10 +1775,8 @@ that tunnel session, not to each transient iroh attach, so a reconnect resumes
 the same local endpoint. If a detached session exceeds the server TTL, fabric
 removes the session and kills/reaps its exec child.
 
-Built-in `fabric shell` rides this resumable transport. It negotiates
-`fabric/shell/1` and falls back to the legacy one-shot `fabric/shell/0` when the
-peer does not offer it, so a mixed-version pair still works and only the newer
-pair gets resumption. A shell that loses its transport briefly — a network blip,
+Built-in `fabric shell` rides this resumable transport over `fabric/shell/1`.
+A shell that loses its transport briefly — a network blip,
 a roaming peer, an endpoint recycle — reconnects to the *same* remote PTY and
 replays unacked bytes, and the client prints a status line for the loss, each
 reconnect attempt, and the resume.

@@ -50,9 +50,8 @@ is at most 1 MiB. All integers are unsigned and big-endian.
 | 4 Close | u64 `offset` | This direction ends at `offset` |
 | 5 Error | UTF-8 text | The daemon refused the Hello |
 
-A Hello is 25 bytes, so its header is `01 00 00 00 19`. The daemon also
-accepts an older 24-byte Hello without the resume byte. Offsets start at zero
-in each direction.
+A Hello is 25 bytes, so its header is `01 00 00 00 19`. Offsets start at
+zero in each direction.
 
 ## A session
 

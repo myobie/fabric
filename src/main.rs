@@ -92,7 +92,8 @@ enum Commands {
     },
     /// Reload peers.toml into the running daemon.
     ReloadPeers,
-    /// Trust a peer NodeID and optionally assign a local name.
+    /// Write the `[[trust]]` node rule for a NodeID, optionally naming it.
+    /// The same rule `fabric trust add node:<id>` writes.
     Add {
         nodeid: String,
         name: Option<String>,

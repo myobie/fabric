@@ -53,8 +53,7 @@ Each code has a class, and the class says what a caller should do:
 
 A failing command exits with the status in the table: `77` for a refusal,
 `69` for a fault, `2` for a usage error (the status clap already uses for an
-unknown flag or a missing argument) and `1` for `internal`, which is the status
-every failure had before codes.
+unknown flag or a missing argument) and `1` for `internal`.
 
 These commands keep the exit statuses they already documented, and report codes
 in their output instead:
@@ -62,9 +61,7 @@ in their output instead:
 - `fabric exec` exits with the remote command's status, so a status alone
   cannot tell a fabric failure from the command's own. Read the stderr line.
 - `fabric probe` exits 0 supported, 1 unsupported, 2 unreachable, 3 timeout,
-  and 64 when it cannot answer. These statuses are a legacy contract, kept
-  for scripts that already read them; a grant refusal, for one, has always
-  exited 2. The code is authoritative: `probe --json` prints its answer
+  and 64 when it cannot answer; a grant refusal exits 2. The code is authoritative: `probe --json` prints its answer
   object, in which `error` is a string or `null`, and `code` and `class` name
   the code behind any answer other than `supported` (both `null` for
   `supported`). When it cannot answer, `--json` prints the error object
@@ -83,8 +80,7 @@ The last line fabric writes to stderr for a failure is:
 Error: fabric:<code> <text>
 ```
 
-The text is for people. It keeps the words fabric printed before codes, so a
-script that looks for them still finds them.
+The text is for people; programs read the code.
 
 ### `--json`
 
@@ -143,16 +139,13 @@ A clap usage error (an unknown flag, a missing argument) is found before
 fabric knows `--json` was asked for. It exits 2 with usage text on stderr and
 prints nothing on stdout.
 
-A build older than 0.2.41 does not know `--json` on most commands, and answers
-the same way: exit 2, usage text on stderr, nothing on stdout. A reader can
-treat "no JSON object on stdout" as an older build and fall back to its text.
-`fabric probe --json` existed before codes. On `probe`, an error object is one whose `error` is an object (a probe answer's
-`error` is a string or `null`); or compare `fabric --version`.
+On `probe`, an error object is one whose `error` is an object (a probe
+answer's `error` is a string or `null`).
 
 ## On the wire
 
 A machine-to-machine refusal or failure carries the same token, followed by
-one ASCII space and the text fabric sent before codes:
+one ASCII space and a sentence for people:
 
 ```text
 fabric:<code> <text>
@@ -172,11 +165,4 @@ fabric:<code> <text>
   a command run on one machine reports the code the other machine chose.
 
 A reader finds the token by its `fabric:` prefix followed by a code and a
-space; the old text after it is unchanged, so a reader that matched the old
-text with a substring search keeps working. A reader that compared the whole
-reason for equality must look for the text after the token instead.
-
-A daemon older than 0.2.41 sends the old text without a token. Fabric reads
-`not permitted for service` as `peer_not_permitted_for_service` and
-`node is not in fabric allow-list` as `peer_not_in_allow_list`, and other
-clients can do the same.
+space. Fabric reads a code only from a token, never from the sentence.
