@@ -28,7 +28,7 @@ a new key may be added, so read objects by key and ignore keys you do not know.
 | `dial PEER PROTOCOL` | `{"socket": "<path>"}` |
 | `dial PEER PROTOCOL --tcp ADDR` | `{"address": "<host:port>"}` |
 | `expose`, `unexpose` | `{"ok": true, "protocol": "<name>"}` |
-| `send-file` | `{"ok": true, "peer", "name", "bytes"}` |
+| `send-file` (plugin) | `{"ok": true, "peer", "name", "bytes"}` |
 | `reload-peers` | `{"ok": true}` |
 
 `peer-events` already prints one JSON object per line and is unchanged. `exec`
@@ -59,7 +59,7 @@ older gaps even after the live counter restarts.
 Audit call records have `event`, `time`, `peer`, nullable `name`, nullable
 `service`, nullable `argv`, `session_id`, nullable `outcome`, nullable `code`,
 nullable `exit_status`, nullable `duration_millis`, `bytes_in`, and `bytes_out`.
-Events are `exec_start`, `exec_end`, `shell_start`, `shell_end`, or `refused`.
+Events are `exec_start`, `exec_end`, or `refused`. A plugin session (shell, exec) is recorded as the exposed command that served it.
 Outcomes are `ok` (including a nonzero command exit), `refused`, `spawn_failed`,
 or `cancelled`; start events have no outcome yet. Codes use `fabric:<code>`;
 uncoded diagnostic rejections have a null code. `audit_loss` records

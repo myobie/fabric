@@ -1,6 +1,6 @@
 ---
 name: fabric
-description: Install, configure, operate, verify, and troubleshoot the Fabric Rust CLI and daemon for trusted cross-machine socket transport over iroh. Use when connecting machines with Fabric, managing peer trust, exposing or dialing Unix/TCP/exec services, configuring the managed user service, diagnosing reachability, or developing and validating the compoundingtech/fabric repository.
+description: Install, configure, operate, verify, and troubleshoot the Fabric Rust CLI and daemon for trusted cross-machine socket transport over iroh. Use when connecting machines with Fabric, managing peer trust, exposing or dialing Unix/TCP/exec services, serving and granting plugins (shell, exec, send-file, git, mcp), configuring the managed user service, diagnosing reachability, or developing and validating the compoundingtech/fabric repository.
 ---
 
 # Fabric
@@ -63,6 +63,30 @@ fabric expose <protocol> --exec [--max-children N] -- <command> [args...]
 Use argv after `--` for exec exposures; do not pass a shell command string.
 Exposures persist by default. Add `--ephemeral` only for a short-lived
 exposure. Remove a persisted exposure with `fabric unexpose <protocol>`.
+Grant a plain exposure as `dial:<protocol>` in the peer's `allow` list; a bare
+name is rejected.
+
+Join a stdio program to a peer's exec exposure with `fabric connect <peer>
+<protocol>`. It exits 77 with a coded reason on stderr when refused and 69 when
+the service is missing or the peer unreachable.
+
+## Plugins
+
+Shell, exec, send-file, git and MCP are plugins (`fabric-<name>` programs next
+to `fabric`). Serve one on the machine that answers, then grant it:
+
+```sh
+fabric plugin add shell                       # or exec, send-file
+fabric plugin add git -- --repo dotfiles=/srv/dotfiles.git
+fabric mcp expose tools -- my-mcp-server --stdio
+fabric trust add node:<id> --allow plugin:shell,plugin:git/read,plugin:tools/search
+fabric plugin parts tools                     # the parts plugin:NAME/PART can name
+```
+
+Clients use `fabric shell <peer>`, `fabric exec <peer> -- <cmd>`,
+`fabric send-file <peer> <path>`, `git clone fabric::<peer>/<repo>` and
+`fabric mcp connect <peer> <name>`. `docs/plugins.md` has the interface for
+writing one.
 
 Create a local Unix socket on the dialing machine:
 
@@ -114,9 +138,9 @@ is a lockout). Verify from a fresh shell: `fabric --version`, `fabric status`.
 See the README "Upgrading Fabric Safely" section for the full
 procedure.
 
-Keep remote shell disabled unless the user explicitly opts in. Grant it per
-peer by adding `shell` to that rule's `allow` list, then `fabric reload-peers`;
-remove it the same way.
+Keep remote shell disabled unless the user explicitly opts in. Serve it with
+`fabric plugin add shell` and grant it per peer by adding `plugin:shell` to that
+rule's `allow` list, then `fabric reload-peers`; remove it the same way.
 
 ## Respect State Boundaries
 

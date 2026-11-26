@@ -1,7 +1,11 @@
-# Exec and shell audit history
+# Exec audit history
 
-Fabric records incoming built-in exec and shell calls and commands started by
-exec exposures in `<home>/audit.jsonl`. Runtime workers bound and encode metadata, then enqueue the encoded bytes
+Fabric records every command it starts for a peer, that is every session of an
+exec exposure, in `<home>/audit.jsonl`. Plugins started per stream are exec
+exposures, so a `fabric shell` or `fabric exec` session is recorded as its
+plugin's command (`fabric-shell serve`, `fabric-exec serve`) with the peer, the
+service name and the session's exit status, bytes and duration. The command a
+`fabric exec` client asked for runs inside the plugin and is not in this log. Runtime workers bound and encode metadata, then enqueue the encoded bytes
 without waiting for disk. One dedicated thread appends and syncs JSON lines.
 Completed appends are synced by that writer thread; new-file creation and
 rotation sync their directory entry too. Audit failure does not refuse a call
@@ -33,56 +37,41 @@ and rescans for newly named segments, without stopping the writer.
 
 ## Recorded facts
 
-Exec records a start before process spawn and one end after completion; a
-spawn failure has its own end outcome. Shell records one start and one end for
-the process/session, including across transport reattachments. Refused calls
-are recorded before reading denied argv: `argv` is null and the existing
-refusal code is retained. Handshake refusals are recorded only when the ALPN
-identifies built-in exec or shell, with a fresh audit correlation ID. Unknown
-mux targets and unrelated ALPNs are omitted without reading denied input.
-Pre-auth refusals are coalesced to at most one record per (NodeID, service) per
-second. The next emitted record for that pair includes `suppressed_refusals`.
-To bound changing-key floods, at most 64 pre-auth records are admitted per
-one-second window and at most 64 can be queued or in progress. The coalescer
-keeps at most 128 pairs, expiring inactive pairs after two seconds; suppression
-counts for uncached or expired pairs appear as `other_refusals_suppressed` on
-the next emitted pre-auth record, independently of its caller. These optional
-fields are omitted when zero. Pending suppression counts can be lost on crash;
-coalescing is distinct from writer loss in `audit.dropped_records`.
-An exec/shell or exec-exposure session takeover attempt is recorded as refused
-before any additional input is read.
+A session records a start before its process is spawned and one end after it
+completes, across transport reattachments; a spawn failure has its own end
+outcome. A trusted peer refused a service it was not granted is recorded as
+refused with the refusal code. A node that is not trusted at all is refused at
+the handshake and not recorded. An exec-exposure session takeover attempt is
+recorded as refused before any additional input is read.
 A dial waiting for capacity can retry before attachment; each server-side
 refusal is an attempt and remains visible under the same tunnel session ID,
 even if a later attempt starts the command.
 
 Fields include UTC time, authenticated caller NodeID, local label, service
-(`exec`, `shell`, or the exposure name), exec argv, session ID, exit status,
+(the exposure name), the exposed command's argv, session ID, exit status,
 duration and byte counts. An admitted durable session uses its tunnel session
-ID. Exec and shell start/end events share the same ID. `ok` means the command
+ID; its start and end events share it. `ok` means the command
 ran, including a nonzero exit; `spawn_failed` means it could not start, and
 `cancelled` covers a call ended by disconnect, revocation or shutdown. A status
 that was not observed remains null. A cancelled end can appear without a start
 when input is invalid or the client disconnects during setup; event-pairing
-readers must tolerate missing starts as well as missing ends. Exec signal exits use 128 plus the signal. Shell signal exits have null status
-because the PTY API supplies a signal description without its number; the
-existing shell wire reply still uses that API's fallback code.
+readers must tolerate missing starts as well as missing ends. Signal exits use
+128 plus the signal.
 
-Counters measure process payload observed or accepted by the daemon, excluding
-argv, protocol frames, shell resize frames and tunnel retransmissions. A
-cancelled call records bytes observed up to its end event; later pipe data is
-excluded. Exec
-output includes stdout and stderr; built-in exec has null stdin and counts
-zero input bytes. Completion includes output processing. A descendant holding
+Counters measure the bytes the daemon moved to and from the command, excluding
+tunnel framing and retransmissions; for a plugin they include its own protocol
+framing. A cancelled call records bytes observed up to its end event; later
+pipe data is excluded. Output includes stdout and stderr. Completion includes
+output processing. A descendant holding
 an exec-exposure pipe open can delay the end until it closes or the session is
 cancelled. The exec-exposure `cleanup_done` guard stays held until output
 pipes drain, so a descendant retaining stdout can delay cleanup completion
 until the session closes; cleanup waiters close the session before waiting.
-Built-in exec retains its existing bounded post-exit drain. A
-cancelled exposure gets up to 200 ms for buffered pipe observations in a
+A cancelled exposure gets up to 200 ms for buffered pipe observations in a
 separate audit task, without delaying child cleanup or retaining its cap.
 
-No environment map, shell keystrokes, stdin content or stdout/stderr content is
-stored. Exec argv is capped at 64 KiB of encoded JSON, retaining a prefix
+No environment map, keystrokes, stdin content or stdout/stderr content is
+stored. Argv is capped at 64 KiB of encoded JSON, retaining a prefix
 of elements and, if necessary, a prefix of the final element. A shortened
 snapshot has `truncated: true` and `original_argc` with the original element
 count; the actual executed argv is untouched. Newline and JSON controls are

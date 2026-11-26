@@ -16,7 +16,44 @@ Deprecated, Fixed or Security.
 
 ## [Unreleased]
 
+### Added
+
+- **Provisional:** plugins. A plugin is a separate program, `fabric-<name>`,
+  that the daemon hands an authenticated stream and the peer's identity
+  (`FABRIC_PEER_ID`, `FABRIC_PEER_NAME`, `FABRIC_SERVICE`, granted parts) or,
+  for a long-running server, one JSON peer line on its socket.
+  `fabric <name> …` runs `fabric-<name>` git style. `fabric plugin add | rm |
+  list | parts`, or `plugin = "<name>"` on an `[[exposes]]` entry in
+  config.toml. The `fabric-plugin` crate reads the peer and opens streams.
+  See docs/plugins.md.
+- Plugins `fabric-exec`, `fabric-shell` and `fabric-send-file` (what
+  `fabric exec`, `fabric shell` and `fabric send-file` were), `fabric-git`
+  with `git-remote-fabric` (`git clone fabric::<peer>/<repo>`, push, fetch),
+  and `fabric-mcp` (`fabric mcp expose | connect`), which serves a stdio MCP
+  server with per-tool grants over stdio and over Streamable HTTP through
+  `fabric edge`.
+- `[network] discovery`: publish and resolve addresses through a pkarr relay
+  you run instead of n0's DNS (`fabric up --discovery URL`).
+- `fabric edge reload`. `fabric edge add | rm | listen` and the reload apply to
+  the running daemon at once: new routes work, removed ones answer 404, a new
+  listen address is bound.
+- A multi-node test harness of real daemon processes on one machine, with a
+  loopback relay and discovery (tests/support/mesh.rs, tests/README.md).
+
 ### Changed
+
+- **Grants name their kind.** `allow` and `deny` hold `echo` (the one core
+  capability), `dial:NAME` (a plain exposure), `plugin:NAME` or
+  `plugin:NAME/PART`. A bare service name is an error that says which form to
+  use. A reload that changes a peer's parts for a plugin ends its sessions.
+- `fabric connect` says why it could not connect (not permitted, not
+  trusted, no such service, unreachable after `--wait`), with the error's
+  code on stderr, and exits 77 for a refusal and 69 for a fault, instead of
+  exiting 0.
+- An admission key's join loop joins the members a handshake reports in the
+  same round, instead of half an hour later.
+- An exposed exec session is ended with SIGTERM, then SIGKILL two seconds
+  later, so a plugin can clean up what it started.
 
 - `fabric add` and `fabric remove` write and delete the same `[[trust]]`
   node rule as `fabric trust add/rm node:<id>`. `fabric trust add` on an
@@ -25,6 +62,15 @@ Deprecated, Fixed or Security.
   book in force: the reload reports the error and nothing changes.
 
 ### Removed
+
+- The in-process services and their dispatch: exec, shell and send-file run as
+  plugins, and `ControlRequest::Shell | Exec | SendFile`, the one-shot
+  rendezvous sockets and the service-specific reconnect notices are gone. A
+  shell that resumes after a transport loss now does so silently.
+- The audit log's `shell_start` / `shell_end` events and pre-auth refusal
+  records: a plugin session is recorded as the exposed command that served
+  it, and a node that is not trusted is refused at the handshake unrecorded.
+- `fabric-service-api`, replaced by `fabric-plugin`.
 
 - Every legacy and compatibility path. All machines run one format:
   - `peers.toml` holds only `[[trust]]` rules. `[[peers]]` is gone: a node

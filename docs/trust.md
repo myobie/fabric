@@ -23,10 +23,10 @@ server is often just writing files.
 
 | Action | Command | File |
 |---|---|---|
-| Accept holders of a key | `fabric trust add key:<id> --allow smalltalk,mcp` | a `[[trust]]` rule in `peers.toml` |
+| Accept holders of a key | `fabric trust add key:<id> --allow plugin:smalltalk,dial:web` | a `[[trust]]` rule in `peers.toml` |
 | Hold a key (and join with it) | `fabric up --key <ticket>` or `fabric trust key import <ticket>` | `<home>/keys/<name>.key` |
 | Create a key | `fabric trust key new <name> [--allow …]` | prints a ticket; also adds the accepting rule |
-| Trust one node, give it more, or deny it | `fabric add <id> [name] --allow shell`, `fabric trust add node:<id> --allow shell` / `--deny '*'` | a `[[trust]]` node rule |
+| Trust one node, give it more, or deny it | `fabric add <id> [name] --allow plugin:shell`, `fabric trust add node:<id> --allow plugin:shell` / `--deny '*'` | a `[[trust]]` node rule |
 | Stop trusting one node | `fabric remove <id or name>` or `fabric trust rm node:<id>` | delete the rule |
 | Remove a key and all its members | `fabric trust rm key:<id>` | delete the rule |
 
@@ -40,12 +40,12 @@ names the field, never something silently ignored.
 [[trust]]
 who = "key:9f3c…"            # holders of the fleet key
 name = "fleet"
-allow = ["smalltalk", "mcp", "send-file"]
+allow = ["echo", "plugin:smalltalk", "plugin:send-file", "plugin:git/read"]
 
 [[trust]]
 who = "key:41aa…"            # cloud agent sessions
 name = "cloud"
-allow = ["smalltalk"]
+allow = ["plugin:smalltalk/smalltalk_send", "plugin:smalltalk/smalltalk_read"]
 expires = "2026-12-31T00:00:00Z"
 ephemeral_after = "24h"      # forget members idle this long
 max_members = 20
@@ -53,13 +53,14 @@ max_members = 20
 [[trust]]
 who = "node:7b2e…"           # my main machine
 name = "desk"                # `fabric shell desk` resolves to it
-allow = ["echo", "shell", "exec"]
+allow = ["echo", "plugin:shell", "plugin:exec", "plugin:git"]
 
 [[trust]]
 who = "node:41c0…"           # a laptop
 name = "laptop"
 roaming = true               # away is normal, not a failure
-allow = ["echo"]
+allow = ["echo", "plugin:exec"]
+deny = ["plugin:exec/run"]   # the plugin, but not that part
 
 [[trust]]
 who = "node:c1c1…"           # a CI runner: dial it, never let it in
@@ -70,7 +71,7 @@ dial_only = true
 who = "node:f0f0…"           # a phone: it connects here, never dialled
 name = "phone"
 inbound_only = true
-allow = ["echo", "web"]
+allow = ["echo", "dial:web"]
 
 [[trust]]
 who = "node:dead…"
@@ -82,8 +83,21 @@ deny = ["*"]
 - `name` is a label. On a `node:` rule it is also the name commands accept for
   that peer (`fabric shell desk`, an edge route's `peer = "desk"`), so node
   rule names are unique. Policy never keys on it.
-- `allow` and `deny` name services exactly. `deny` also accepts `"*"`. There
-  are no other wildcards. An omitted `allow` grants nothing.
+- `allow` and `deny` name what they grant in one of these forms (anything
+  else, such as a bare `shell`, is an error that says which form to use):
+  - a **core capability** of fabric itself, by its bare name. There is one:
+    `echo`, the built-in ping that `fabric ping` and `fabric status` use.
+  - `dial:NAME`: a plain exposure, a socket, TCP or `--exec` service made with
+    `fabric expose NAME` and no plugin.
+  - `plugin:NAME`: every part of the plugin instance served as `NAME`,
+    including parts it adds later.
+  - `plugin:NAME/PART`: one part of it, such as `plugin:git/read`,
+    `plugin:git/write:dotfiles`, or an MCP tool, `plugin:tools/search`.
+    `fabric plugin parts NAME` lists them; a part the plugin does not declare
+    is not an error, it simply matches nothing.
+  - `"*"`, in `deny` only: everything.
+
+  There are no other wildcards. An omitted `allow` grants nothing.
 - `addr`, `roaming`, `dial_only` and `inbound_only` are only valid on `node:`
   rules. `addr` is an iroh `EndpointAddr` dial hint whose `id` must be the
   node's. `dial_only` and `inbound_only` cannot both be set.
@@ -91,22 +105,28 @@ deny = ["*"]
 - Two rules with the same `who` are an error.
 
 A `node:` rule is what `fabric add` writes and `fabric remove` deletes, so
-`fabric add <id> desk --allow shell` and `fabric trust add node:<id> --label
-desk --allow shell` produce the same rule. `fabric trust add` on an existing
+`fabric add <id> desk --allow plugin:shell` and `fabric trust add node:<id>
+--label desk --allow plugin:shell` produce the same rule. `fabric trust add` on an existing
 node rule replaces its grants and keeps its address hint and direction.
 
 ### Deciding a request
 
-For node `N` asking for service `S`:
+For node `N` asking for service `S` (`echo`, `dial:NAME` or `plugin:NAME`):
 
 1. Collect the rules that apply to `N`: the `node:N` rule, if any, and the
    `key:K` rule if `N` is a member admitted by `K` and that rule exists and has
    not expired.
 2. If any of them denies `S` or `"*"`, refuse. **Deny always wins.**
-3. If any of them allows `S`, permit it. Grants add up across the rules that
-   apply.
+3. If any of them allows `S`, permit it; for a plugin, allowing any of its
+   parts lets the stream in. Grants add up across the rules that apply.
 4. Otherwise refuse: "not permitted" if some rule applied, "not trusted" if
    none did.
+
+For a plugin, the daemon then tells the plugin which parts `N` may use:
+`all` if some rule allows `plugin:NAME`, otherwise the parts allowed by name,
+and the parts denied by name, which win over both. The plugin enforces them
+(docs/plugins.md). A reload that changes a peer's parts ends its sessions with
+that plugin, as a reload that takes a grant away does.
 
 A `dial_only` node rule applies to nothing: the node is never let in and
 granted nothing, whatever its `allow` or a key says.

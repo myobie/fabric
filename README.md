@@ -146,29 +146,35 @@ bootstrap = ["<node id of a machine that accepts the key>"]
 # peers.toml
 [[trust]]
 who = "key:<key id>"
-allow = ["smalltalk", "mcp", "echo"]
+allow = ["echo", "plugin:smalltalk", "dial:web"]
 
 [[trust]]
 who = "node:<node id>"       # an exception for one machine
-allow = ["shell", "exec"]
+allow = ["plugin:shell", "plugin:exec"]
 ```
 
-Deny always wins (`deny = ["*"]` cuts a node off), grants add up, and removing a
+A grant is `echo` (fabric's ping), `dial:NAME` (a service exposed with `fabric
+expose`), `plugin:NAME` (a whole plugin instance) or `plugin:NAME/PART` (one
+part of it, such as an MCP tool or `git/read`). Deny always wins (`deny = ["*"]` cuts a node off), grants add up, and removing a
 key's rule removes every member it admitted. `fabric trust list | add | rm |
 members | prune` and `fabric trust key new | import | ticket | list | rm`
 manage both.
 
 ## Relays, Proxies And Cloud Sandboxes
 
-`[network]` in `config.toml` (or `fabric up --relay URL --proxy VALUE --ca-root PATH`,
-which writes it):
+`[network]` in `config.toml` (or `fabric up --relay URL --proxy VALUE --ca-root PATH
+--discovery VALUE`, which writes it):
 
 ```toml
 [network]
 relays = ["https://relay.example.com"]   # default: n0's relays
 proxy = "env"                            # default: honour HTTPS_PROXY/HTTP_PROXY; or "none", or a URL
 extra_ca_roots = ["/etc/ssl/proxy-ca.pem"]   # for a proxy that re-signs TLS
+discovery = "https://pkarr.example.com/pkarr"   # default "n0"; a pkarr relay you run
 ```
+
+A self-hosted mesh sets both `relays` and `discovery`, and then needs nothing
+from n0. The test harness does exactly that on loopback (tests/README.md).
 
 iroh ignores proxy variables unless asked; fabric asks by default, so a sandbox
 whose only way out is an HTTPS proxy works once the relay's host is allowed.
@@ -182,28 +188,56 @@ to make it public; each route's URL carries its own secret:
 ```sh
 fabric edge listen 127.0.0.1:8790
 fabric edge add tools --peer workbench --service mcp-gateway   # prints /s/<secret>/tools
-fabric restart
 cloudflared tunnel --url http://127.0.0.1:8790
 # https://<host>/s/<secret>/tools/mcp  →  workbench's mcp-gateway service at /mcp
 ```
 
-The peer must grant this machine the service, like any dial. `config.toml`
-becomes 0600 once it holds routes, and paths are never logged.
+The peer must grant this machine the service, like any dial. Changes apply to
+the running daemon at once: a new route works, a removed one answers 404, and a
+new listen address is bound. After a hand edit of `[edge]` in `config.toml`,
+`fabric edge reload` applies it. `config.toml` becomes 0600 once it holds
+routes, and paths are never logged.
 
 ## MCP Servers Across Machines
 
-Expose a stdio MCP server on one machine and use it from another with
-`fabric connect`, which joins stdin and stdout to the service:
+Use the MCP plugin, `fabric mcp`. It serves a stdio MCP server to peers with
+per-tool grants, over stdio for `.mcp.json` and over Streamable HTTP for
+`fabric edge` (claude.ai, ChatGPT):
 
 ```sh
 # on the machine with the tools
-fabric expose smalltalk-mcp --exec -- smalltalk mcp --stdio
+fabric mcp expose smalltalk -- smalltalk mcp --stdio
+fabric trust add node:<laptop id> --allow plugin:smalltalk/smalltalk_send,plugin:smalltalk/smalltalk_read
 # in .mcp.json on the other machine
-{ "mcpServers": { "smalltalk": { "command": "fabric", "args": ["connect", "<peer>", "smalltalk-mcp"] } } }
+{ "mcpServers": { "smalltalk": { "command": "fabric", "args": ["mcp", "connect", "<peer>", "smalltalk"] } } }
 ```
 
-An HTTP MCP server needs no bridge: `fabric expose NAME --tcp 127.0.0.1:PORT`
-on one side and `fabric dial PEER NAME --tcp 127.0.0.1:PORT` on the other.
+`plugin:smalltalk` grants every tool; `plugin:smalltalk/TOOL` grants one; a peer
+sees only its tools in `tools/list` and is refused the rest.
+`fabric plugin parts smalltalk` lists the tools. See
+[docs/plugins.md](docs/plugins.md#mcp).
+
+Any other stdio program works with `fabric expose NAME --exec -- CMD` and
+`fabric connect PEER NAME` (granted as `dial:NAME`). An HTTP server needs no
+bridge: `fabric expose NAME --tcp 127.0.0.1:PORT` on one side and
+`fabric dial PEER NAME --tcp 127.0.0.1:PORT` on the other.
+
+## Plugins
+
+Shell, exec, send-file, git and MCP are plugins: separate programs
+(`fabric-shell`, `fabric-exec`, …) that the daemon hands an authenticated stream
+and the peer's identity, reached as `fabric shell …`, `fabric exec …` and so on.
+A machine serves one with one command, or the same lines in `config.toml`:
+
+```sh
+fabric plugin add shell
+fabric plugin add git -- --repo dotfiles=/srv/dotfiles.git
+fabric plugin list
+```
+
+Writing one is a program that reads `FABRIC_PEER_ID` and friends and uses its
+stdin and stdout, or the `fabric-plugin` Rust crate. See
+[docs/plugins.md](docs/plugins.md).
 
 ## Join An Existing Mesh (add a fresh machine)
 
@@ -612,17 +646,23 @@ It is the opposite direction from `--dial-only`, and the two cannot be combined
 ### Enabling remote shell and exec
 
 Both remote shell (`fabric shell <peer>`) and non-interactive remote exec
-(`fabric exec <peer> -- <cmd>`) are **default-deny**. Each peer needs an
-`allow` array that contains `shell` or `exec`. A peer with no `allow` field has
-no grants.
+(`fabric exec <peer> -- <cmd>`) are plugins, and **default-deny**. The machine
+that runs them serves them:
 
-Set the policy on each node rule in `peers.toml`:
+```sh
+fabric plugin add shell
+fabric plugin add exec
+```
+
+and each peer that may use them needs a grant, `plugin:shell` or `plugin:exec`.
+A peer with no `allow` field has no grants. Set the policy on each node rule in
+`peers.toml`:
 
 ```toml
 [[trust]]
 who = "node:<peer-node-id>"
 name = "desktop"
-allow = ["echo", "shell", "exec"]
+allow = ["echo", "plugin:shell", "plugin:exec"]
 ```
 
 Reload the file after each policy change:
@@ -941,15 +981,15 @@ disk. These files provide best-effort diagnostics rather than durable auditing.
 ### Exec and shell audit history
 
 `fabric audit [--since 1h] [--peer laptop] [--limit 10000] [--json]` reads local audit events,
-including when the daemon is stopped. It records authenticated callers, local
-labels, exec argv, process outcomes and payload counts. It records shell start
-and end, without keystrokes or output content. `status --json` and `audit --json`
-show the running audit loss counter; an unavailable counter is null. Audit
-writes fail open through their own bounded writer queue. Argv snapshots are
-capped at 64 KiB encoded with explicit truncation metadata. The reader defaults
-to the newest 10,000 matching records, also bounded to 16 MiB, and reports
-omitted history. Pre-auth exec/shell refusals are coalesced with suppression
-counts so unrelated or rotating-key traffic cannot fill the call queue.
+including when the daemon is stopped. It records each command the daemon
+starts for a peer (every exec exposure session, which includes the shell and
+exec plugins' sessions): authenticated callers, local labels, the exposed
+command's argv, outcomes and payload counts, without keystrokes or output
+content. `status --json` and `audit --json` show the running audit loss
+counter; an unavailable counter is null. Audit writes fail open through their
+own bounded writer queue. Argv snapshots are capped at 64 KiB encoded with
+explicit truncation metadata. The reader defaults to the newest 10,000 matching
+records, also bounded to 16 MiB, and reports omitted history.
 
 See [audit storage, retention and detection gaps](docs/audit.md). The file is
 0600, rotates at 10 MiB or 24 hours, and retains up to ten rotated segments,
@@ -1278,9 +1318,33 @@ fabric exec <peer> -- <cmd> [args...]
 
 Run a command on a trusted peer without a terminal: its stdout and stderr come
 back on this side's stdout and stderr, and `fabric exec` exits with the remote
-command's exit status. The peer must grant this machine `exec`; a refusal exits
-126 with a message that names the peer and the service. See
+command's exit status. The peer must serve the exec plugin and grant this
+machine `plugin:exec`; a refusal exits 126 with a message that names the peer
+and the service. See
 [Enabling remote shell and exec](#enabling-remote-shell-and-exec).
+
+```sh
+fabric connect <peer> <service> [--wait SECONDS]
+```
+
+Join this process's stdin and stdout to a service on a peer, for stdio programs.
+A refusal, a service the peer does not expose, or a peer still unreachable after
+`--wait` (default 10 s) is printed on stderr with its code, and the command
+exits 77 for a refusal and 69 for a fault, the statuses in
+[docs/errors.md](docs/errors.md).
+
+```sh
+fabric plugin add <plugin> [--name NAME] [--socket PATH] [-- SERVE ARGS]
+fabric plugin rm <name>
+fabric plugin list
+fabric plugin parts <name>
+fabric <plugin> ...
+```
+
+Serve a plugin here, stop serving it, list what is served, list the parts a
+`plugin:NAME/PART` grant can name, and run a plugin's client side: any command
+fabric does not have runs `fabric-<plugin>` from fabric's directory or `PATH`.
+See [docs/plugins.md](docs/plugins.md).
 
 ```sh
 fabric probe <peer> <protocol> [--timeout SECONDS]
@@ -1301,7 +1365,8 @@ fabric send-file <peer> <path> [--as <name>]
 Send one file to a peer. It lands in `<home>/inbox/<your NodeID>/<name>` on the
 receiving machine, and the sender cannot choose a different place: `--as` takes a
 relative name only. One shot, one direction, nothing is ever deleted, files up to
-2 GiB. The peer must grant this machine `send-file`.
+2 GiB. The peer must serve the plugin (`fabric plugin add send-file`) and grant
+this machine `plugin:send-file`.
 
 ```sh
 fabric doctor
@@ -1371,11 +1436,11 @@ without it the ping fails with `not permitted for service "echo"` (exit 77).
 fabric shell <peer>
 ```
 
-Open an interactive remote shell on a trusted peer over fabric. The server needs
-the `shell` grant for the caller in `peers.toml`. The shell runs as the remote
-daemon's user and uses the remote user's `$SHELL`. The shell runs over
-resumable `fabric/shell/1`, so the same remote PTY survives a transient
-transport drop.
+Open an interactive remote shell on a trusted peer over fabric. The server runs
+the shell plugin (`fabric plugin add shell`) and grants the caller
+`plugin:shell` in `peers.toml`. The shell runs as the remote daemon's user and
+uses the remote user's `$SHELL`. The session rides a resumable tunnel session,
+so the same remote PTY survives a transient transport drop.
 
 Enabling shell is a security-sensitive opt-in. Keep each peer's `allow` list
 tight. Remove `shell` from that peer's array and reload the file to turn shell
@@ -1430,7 +1495,7 @@ fabric debug unblock-tunnels
 
 Reject new generic tunnel attaches, close active generic tunnel attaches, and
 then allow attaches again. This is intentionally non-destructive: it does not
-stop the daemon, and it does not affect the built-in `fabric shell` ALPN.
+stop the daemon.
 
 ## Declarative Peer Config
 
@@ -1489,12 +1554,12 @@ roaming = true
 [[trust]]
 who = "node:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
 name = "server"
-allow = ["echo", "exec", "send-file", "shell", "web"]
+allow = ["echo", "plugin:exec", "plugin:send-file", "plugin:shell", "dial:web"]
 
 [[trust]]
 who = "key:9f3c0123456789abcdef0123456789abcdef0123456789abcdef0123456789ab"
 name = "fleet"
-allow = ["echo", "smalltalk", "mcp"]
+allow = ["echo", "plugin:smalltalk", "plugin:mcp"]
 ```
 
 An explicit address hint, mainly useful for deterministic tests, has this exact
@@ -1775,11 +1840,10 @@ that tunnel session, not to each transient iroh attach, so a reconnect resumes
 the same local endpoint. If a detached session exceeds the server TTL, fabric
 removes the session and kills/reaps its exec child.
 
-Built-in `fabric shell` rides this resumable transport over `fabric/shell/1`.
-A shell that loses its transport briefly — a network blip,
-a roaming peer, an endpoint recycle — reconnects to the *same* remote PTY and
-replays unacked bytes, and the client prints a status line for the loss, each
-reconnect attempt, and the resume.
+`fabric shell` (the shell plugin) rides this resumable transport like any
+exposure. A shell that loses its transport briefly — a network blip, a roaming
+peer, an endpoint recycle — reconnects to the *same* remote PTY and replays
+unacked bytes, without a word on the terminal.
 
 The limit worth knowing before relying on it: resumption only survives an
 outage shorter than the server's detached-session TTL, which defaults to **15

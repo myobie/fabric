@@ -36,10 +36,11 @@ Anything this page does not name is internal.
 
 ## What is internal
 
-- `fabric/mux/2`, the framing between daemons, and the built-in services
-  carried over it (`fabric/exec/0`, `fabric/shell/1`,
-  `fabric/send-file/0`). Their compatibility across 1.x is promised above;
-  their bytes are not.
+- `fabric/mux/2`, the framing between daemons, and the plugins' own
+  protocols carried over it (exec, shell, send-file, git, mcp). Their
+  compatibility across 1.x is promised above; their bytes are not. The plugin
+  interface itself, the environment and peer header a plugin gets and the
+  `connect` request, is described in docs/plugins.md and is provisional.
 - The control socket and its JSON schema. Use the commands.
 - `telemetry.json`, the logs and the names of validation-log events
   (`runtime_stalled`, `access_revoked` and the rest).
@@ -51,7 +52,7 @@ Anything this page does not name is internal.
 - Files under the state directory other than `identity.toml`, and the
   `config.toml` layout. What it records is stable through the commands that
   write it.
-- The Rust crates (`fabric`, `fabric-service-api`) as
+- The Rust crates (`fabric`, `fabric-plugin`) as
   libraries. `fabric-stdio` is the exception and is
   provisional.
 
