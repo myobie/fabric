@@ -116,6 +116,98 @@ fabric service status
 
 See [Expose And Dial A Service](#expose-and-dial-a-service) for the next step.
 
+## Join With An Admission Key (the default)
+
+A machine joins by proving it holds an **admission key**. Each machine decides
+what holders of a key may do with a `[[trust]]` rule; members are recorded by
+node ID and get the key's grants as they stand at each request. The full design
+is in [docs/trust.md](docs/trust.md).
+
+On a machine already in the mesh:
+
+```sh
+fabric trust key new fleet --allow smalltalk,mcp,echo   # prints a ticket (a secret)
+```
+
+On a new machine, either run a command:
+
+```sh
+fabric up --key <ticket>                 # hold the key and join the machines it names
+fabric trust key import <ticket> --accept --allow smalltalk,mcp,echo   # also accept other holders
+```
+
+or write the files, which is all the command does:
+
+```toml
+# <config>/keys/fleet.key   (mode 0600)
+name = "fleet"
+secret = "<hex>"
+bootstrap = ["<node id of a machine that accepts the key>"]
+```
+
+```toml
+# peers.toml
+[[trust]]
+who = "key:<key id>"
+allow = ["smalltalk", "mcp", "echo"]
+
+[[trust]]
+who = "node:<node id>"       # an exception for one machine
+allow = ["shell", "exec"]
+```
+
+Deny always wins (`deny = ["*"]` cuts a node off), grants add up, and removing a
+key's rule removes every member it admitted. `fabric trust list | add | rm |
+members | prune` and `fabric trust key new | import | ticket | list | rm`
+manage both.
+
+## Relays, Proxies And Cloud Sandboxes
+
+`[network]` in `config.toml` (or `fabric up --relay URL --proxy VALUE --ca-root PATH`,
+which writes it):
+
+```toml
+[network]
+relays = ["https://relay.example.com"]   # default: n0's relays
+proxy = "env"                            # default: honour HTTPS_PROXY/HTTP_PROXY; or "none", or a URL
+extra_ca_roots = ["/etc/ssl/proxy-ca.pem"]   # for a proxy that re-signs TLS
+```
+
+iroh ignores proxy variables unless asked; fabric asks by default, so a sandbox
+whose only way out is an HTTPS proxy works once the relay's host is allowed.
+
+## Edge: Public HTTP Into The Mesh
+
+`fabric edge` listens on loopback and forwards each route to a service on a
+peer, over fabric. Put `cloudflared`, Tailscale Funnel or Caddy in front of it
+to make it public; each route's URL carries its own secret:
+
+```sh
+fabric edge listen 127.0.0.1:8790
+fabric edge add tools --peer silber --service mcp-gateway   # prints /s/<secret>/tools
+fabric restart
+cloudflared tunnel --url http://127.0.0.1:8790
+# https://<host>/s/<secret>/tools/mcp  →  silber's mcp-gateway service at /mcp
+```
+
+The peer must grant this machine the service, like any dial. `config.toml`
+becomes 0600 once it holds routes, and paths are never logged.
+
+## MCP Servers Across Machines
+
+Expose a stdio MCP server on one machine and use it from another with
+`fabric connect`, which joins stdin and stdout to the service:
+
+```sh
+# on the machine with the tools
+fabric expose smalltalk-mcp --exec -- smalltalk mcp --stdio
+# in .mcp.json on the other machine
+{ "mcpServers": { "smalltalk": { "command": "fabric", "args": ["connect", "<peer>", "smalltalk-mcp"] } } }
+```
+
+An HTTP MCP server needs no bridge: `fabric expose NAME --tcp 127.0.0.1:PORT`
+on one side and `fabric dial PEER NAME --tcp 127.0.0.1:PORT` on the other.
+
 ## Join An Existing Mesh (add a fresh machine)
 
 Adding a new machine — say a travel laptop — to a mesh that already has peers

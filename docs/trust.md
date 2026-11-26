@@ -1,6 +1,8 @@
 # Trust: admission keys and `[[trust]]` rules
 
-Status: design, being implemented on the `trust` branch. Replaces joining over
+Status: implemented on the `trust` branch (rules, keys, members, the
+admission handshake, the daemon join loop and `fabric trust …`). Not yet:
+admission in `--runtime-peers` mode, and folding `[[peers]]` into `[[trust]]`. Replaces joining over
 ssh and hand-editing node IDs as the default way machines join a mesh. Old
 formats and the ssh `fabric join` path are being dropped, not migrated.
 
