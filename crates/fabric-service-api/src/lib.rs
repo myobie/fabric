@@ -21,7 +21,7 @@ mod child_ownership;
 pub mod child_pipes;
 pub mod child_spawn;
 
-use std::{future::Future, path::PathBuf, pin::Pin, sync::Arc};
+use std::{future::Future, pin::Pin, sync::Arc};
 
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::sync::CancellationToken;
@@ -103,8 +103,6 @@ pub trait Grants: Send + Sync {
     fn peer_name(&self) -> Option<String>;
     /// May the peer use `permission`?
     fn may(&self, permission: &str) -> Result<(), Denial>;
-    /// The local path the owner shared with this service under `name`.
-    fn shared(&self, name: &str) -> Option<PathBuf>;
 }
 
 /// Why a grant check failed.
@@ -193,12 +191,6 @@ pub trait Service: Send + Sync + 'static {
 
     fn bridge(&self) -> Bridge {
         Bridge::FirstError
-    }
-
-    /// One local socket serves every command for this peer, rather than each
-    /// command getting a fresh one.
-    fn shares_local_socket(&self) -> bool {
-        false
     }
 }
 

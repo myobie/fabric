@@ -78,7 +78,6 @@ Integration-level acceptance:
 
 - A two-daemon test proves that simultaneous traffic selects one shared
   connection per peer pair.
-- The Git transport test proves that echo and Git use the same connection.
 - The tunnel recovery tests prove that closing the shared connection resumes
   the existing local sessions.
 - The remaining WAN eval must assert that a degraded-but-connected path

@@ -125,7 +125,7 @@ async fn the_daemons_code_and_peer_reach_the_command() -> Result<()> {
     };
     let output = run(&["--json", "dial", "ghost", "web"]).await??;
     // The daemon checks the protocol before it looks the peer up.
-    let reserved = run(&["--json", "dial", "ghost", "git/notes"]).await??;
+    let reserved = run(&["--json", "dial", "ghost", "bad\nproto"]).await??;
     node.shutdown().await?;
     assert_eq!(reserved.status.code(), Some(2));
     assert_eq!(error_object(&reserved)?["code"], "invalid_argument");

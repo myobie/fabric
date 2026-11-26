@@ -2970,29 +2970,9 @@ mod tests {
             Some(client.addr()),
             Some(vec!["work/0".into(), "other/0".into()]),
         );
-        if kind == "git" {
-            static_book.share_git_remote("repo", dir.path().join("repo.git"))?;
-        }
         static_book.save(&home)?;
         let server = FabricNode::start_with_daemon_options(home.clone(), options()).await?;
         trust_server(&remote_home, &client, &server).await?;
-        if kind == "git" {
-            mutate(
-                &home,
-                "install-git",
-                0,
-                vec![
-                    Operation::AddPeer {
-                        node_id: client.id(),
-                        name: Some("client".into()),
-                        direction: None,
-                        addr: Some(client.addr()),
-                    },
-                    grant(&client, &["git/repo/read"]),
-                ],
-            )
-            .await?;
-        }
         let (echo, task) = echo_server().await?;
         server.expose_tcp("work/0", echo.clone()).await?;
         server.expose_tcp("other/0", echo).await?;
@@ -3019,9 +2999,6 @@ mod tests {
         );
         if kind == "malformed" {
             fs::write(home.peers_path(), "format = [")?;
-        } else if kind == "git" {
-            static_book.unshare_git_remote("repo")?;
-            static_book.save(&home)?;
         } else {
             static_book.add_with_allow(
                 client.id(),
@@ -3043,9 +3020,6 @@ mod tests {
         // Restore directory permissions before any assertion/fixture cleanup.
         fs::set_permissions(dir.path(), original_mode)?;
         assert!(reload.is_err());
-        if kind == "git" {
-            assert!(format!("{:#}", reload.unwrap_err()).contains("unshared"));
-        }
         assert!(state.peer_book.read().await.peers().is_empty());
         assert!(
             state
@@ -3091,9 +3065,6 @@ mod tests {
         );
         if kind == "malformed" {
             fs::write(home.peers_path(), original_static)?;
-        } else if kind == "git" {
-            static_book.share_git_remote("repo", dir.path().join("repo.git"))?;
-            static_book.save(&home)?;
         }
         if kind == "read-only" {
             tokio::time::timeout(Duration::from_secs(3), async {
@@ -3138,11 +3109,6 @@ mod tests {
     #[tokio::test]
     async fn static_reload_with_read_only_state_revokes_only_candidate_withdrawals() -> Result<()> {
         failed_static_reload_handles_candidate_withdrawals("read-only").await
-    }
-    #[tokio::test]
-    async fn static_reload_with_runtime_git_conflict_fails_closed_and_preserves_work() -> Result<()>
-    {
-        failed_static_reload_handles_candidate_withdrawals("git").await
     }
     #[tokio::test]
     async fn malformed_static_reload_preserves_work_and_repairs_without_cancelling_it() -> Result<()>

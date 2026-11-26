@@ -143,7 +143,6 @@ install_binary() {
   sync_src="$2"
   target="$INSTALL_DIR/fabric"
   sync_target="$INSTALL_DIR/fabric-sync"
-  helper="$INSTALL_DIR/git-remote-fabric"
   mkdir -p "$INSTALL_DIR"
 
   if [ -e "$target" ] || [ -L "$target" ]; then
@@ -163,12 +162,6 @@ install_binary() {
   daemon_version=$(binary_version "$src")
   sync_version=$(binary_version "$sync_src")
   [ "$daemon_version" = "$sync_version" ] || die "fabric is $daemon_version but fabric-sync is $sync_version"
-
-  if [ -L "$helper" ]; then
-    [ "$(readlink "$helper")" = "fabric" ] || die "refusing to replace unrelated Git helper at $helper"
-  elif [ -e "$helper" ]; then
-    die "refusing to replace unrelated Git helper at $helper"
-  fi
 
   # Install atomically via a temp file in the same directory, then rename over
   # the target. rename(2) relinks the path to the new inode while a running
@@ -204,13 +197,9 @@ install_binary() {
     rm -f "$tmp"
     die "failed to install $target; fabric-sync was restored"
   fi
-  if [ ! -L "$helper" ]; then
-    ln -s fabric "$helper"
-  fi
   INSTALLED_TARGET="$target"
   echo "installed: $target"
   echo "installed: $sync_target"
-  echo "installed: $helper -> fabric"
   echo "ensure $INSTALL_DIR is on PATH"
 
   if found=$(command -v fabric 2>/dev/null); then

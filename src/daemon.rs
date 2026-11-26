@@ -1979,7 +1979,7 @@ impl DaemonState {
             peer,
             oldest.name(),
             newest.alpn.to_vec(),
-            service.shares_local_socket(),
+            false,
         )
         .await
     }
@@ -4750,10 +4750,6 @@ async fn process_control_request(
         ControlRequest::Exec { peer } => {
             let socket = state.dial_service(&peer, "exec").await?;
             ControlResponse::Exec { socket }
-        }
-        ControlRequest::Git { peer } => {
-            let socket = state.dial_service(&peer, "git").await?;
-            ControlResponse::Git { socket }
         }
         ControlRequest::DropTunnelConnections => {
             state.drop_tunnel_connections();
@@ -9434,7 +9430,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn one_shot_service_dials_preserve_shared_git_and_persisted_exec_dials() -> Result<()> {
+    async fn one_shot_service_dials_preserve_persisted_exec_dials() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let home = FabricHome::new(temp.path());
         let mut peers = PeerBook::default();
@@ -9446,16 +9442,14 @@ mod tests {
         peers.save(&home)?;
         let node = FabricNode::start(home).await?;
         let state = node.state();
-        let git = state.dial_service("peer", "git").await?;
-        assert_eq!(state.dial_service("peer", "git").await?, git);
         let persisted = state.dial("peer", exec::EXEC_PROTOCOL).await?;
         assert_eq!(state.dial("peer", exec::EXEC_PROTOCOL).await?, persisted);
         let command = state.dial_service("peer", "exec").await?;
         assert_ne!(command, persisted);
-        assert!(git.exists() && persisted.exists() && command.exists());
-        assert_eq!(state.dial_sockets.lock().await.len(), 2);
+        assert!(persisted.exists() && command.exists());
+        assert_eq!(state.dial_sockets.lock().await.len(), 1);
         node.shutdown().await?;
-        assert!(!git.exists() && !persisted.exists() && !command.exists());
+        assert!(!persisted.exists() && !command.exists());
         Ok(())
     }
 
@@ -11996,11 +11990,10 @@ mod tests {
             service_name_for_alpn(&services, SYNC_ALPN),
             service_name_for_alpn(&services, BUILTIN_ECHO_ALPN),
             service_name_for_alpn(&services, crate::services::send_file::SEND_FILE_ALPN),
-            service_name_for_alpn(&services, crate::services::git::GIT_ALPN),
         ];
         assert_eq!(
             mapped,
-            ["shell", "exec", "sync", "echo", "send-file", "git"]
+            ["shell", "exec", "sync", "echo", "send-file"]
         );
         assert_eq!(
             service_name_for_alpn(&services, shell::RESUMABLE_SHELL_ALPN),

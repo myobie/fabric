@@ -31,7 +31,7 @@
 //! It says what is wrong and what to type. A tool that changes things is a
 //! different tool with a different risk profile.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// How a single check came out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -154,19 +154,6 @@ pub struct SyncFact {
     pub runtime_owner: String,
 }
 
-/// What the certificate authority looks like.
-#[derive(Debug, Clone)]
-pub struct CaFact {
-    pub present: bool,
-    /// `None` when trust could not be determined.
-    pub installed: Option<bool>,
-    /// The key's permission bits, when it exists.
-    pub key_mode: Option<u32>,
-    /// The sync entry whose folder contains the key, if any. This is the one
-    /// that must never happen.
-    pub key_inside_sync_entry: Option<String>,
-}
-
 /// Everything the checks reason about. Gathered by IO, then handed to pure code.
 #[derive(Debug, Clone)]
 pub struct Facts {
@@ -194,7 +181,6 @@ pub struct Facts {
     pub own_version: String,
     pub peers: Vec<PeerFact>,
     pub syncs: Vec<SyncFact>,
-    pub ca: CaFact,
 }
 
 impl Facts {
@@ -489,7 +475,6 @@ pub fn diagnose(facts: &Facts) -> Vec<Finding> {
         out.extend(sync_findings(sync));
     }
 
-    out.extend(ca_findings(&facts.ca));
     out
 }
 
@@ -876,84 +861,6 @@ fn sync_findings(sync: &SyncFact) -> Vec<Finding> {
     out
 }
 
-fn ca_findings(ca: &CaFact) -> Vec<Finding> {
-    let mut out = Vec::new();
-    if !ca.present {
-        // NOT a problem, and not a setup step either. Installing trust nobody
-        // needs is the wrong advice, and today nothing needs it.
-        out.push(Finding::new(
-            "ca",
-            Verdict::Ok,
-            "no certificate authority, which is normal. One is only needed for \
-             https on a fabric name or for a listener a phone has to reach",
-        ));
-        return out;
-    }
-
-    // The one that must never happen.
-    if let Some(entry) = &ca.key_inside_sync_entry {
-        out.push(
-            Finding::new(
-                "ca",
-                Verdict::Problem,
-                format!(
-                    "THE AUTHORITY'S PRIVATE KEY IS INSIDE THE SYNCED FOLDER FOR \
-                     {entry}. It will be copied to every peer, and any machine \
-                     that receives it can sign certificates this one trusts"
-                ),
-            )
-            .with_action(
-                "stop that entry or narrow its include, then delete the key and run \
-                 `fabric ca init` again",
-            ),
-        );
-    }
-
-    match ca.key_mode {
-        Some(mode) if mode & 0o077 != 0 => {
-            out.push(
-                Finding::new(
-                    "ca",
-                    Verdict::Problem,
-                    format!(
-                        "the authority's private key is mode {mode:o}, so somebody \
-                         other than its owner can read it and sign certificates \
-                         this machine trusts"
-                    ),
-                )
-                .with_action("chmod 600 the key, or delete it and run `fabric ca init` again"),
-            );
-        }
-        Some(_) => {}
-        None => out.push(Finding::new(
-            "ca",
-            Verdict::Unknown,
-            "could not read the authority key's permissions",
-        )),
-    }
-
-    out.push(match ca.installed {
-        // Present but not trusted is the normal resting state.
-        Some(false) => Finding::new(
-            "ca",
-            Verdict::Ok,
-            "an authority exists and this machine does not trust it yet, which is \
-             fine until something needs a certificate",
-        ),
-        Some(true) => Finding::new(
-            "ca",
-            Verdict::Ok,
-            "an authority exists and this machine trusts it",
-        ),
-        None => Finding::new(
-            "ca",
-            Verdict::Unknown,
-            "could not tell whether this machine trusts the authority",
-        ),
-    });
-    out
-}
-
 /// How the whole run came out.
 pub fn exit_code(findings: &[Finding]) -> i32 {
     if findings
@@ -1022,12 +929,6 @@ mod tests {
                 stopped: Vec::new(),
                 runtime_owner: "embedded".to_string(),
             }],
-            ca: CaFact {
-                present: false,
-                installed: None,
-                key_mode: None,
-                key_inside_sync_entry: None,
-            },
         }
     }
 
@@ -1335,12 +1236,6 @@ mod tests {
             own_version: "0.2.0+abc".to_string(),
             peers: Vec::new(),
             syncs: Vec::new(),
-            ca: CaFact {
-                present: false,
-                installed: None,
-                key_mode: None,
-                key_inside_sync_entry: None,
-            },
         };
         let findings = diagnose(&facts);
         assert!(
@@ -1389,12 +1284,6 @@ mod tests {
             own_version: "0.2.0+abc".to_string(),
             peers: Vec::new(),
             syncs: Vec::new(),
-            ca: CaFact {
-                present: false,
-                installed: None,
-                key_mode: None,
-                key_inside_sync_entry: None,
-            },
         };
         let findings = diagnose(&facts);
         assert!(
@@ -1484,12 +1373,9 @@ mod tests {
         let mut facts = configured();
         facts.service = ServiceEnablement::Unknown;
         facts.peers[0].reachable = None;
-        facts.ca.present = true;
-        facts.ca.installed = None;
-        facts.ca.key_mode = Some(0o600);
 
         let findings = diagnose(&facts);
-        for check in ["service", "peer", "ca"] {
+        for check in ["service", "peer"] {
             assert!(
                 find(&findings, check)
                     .iter()
@@ -1768,68 +1654,6 @@ mod tests {
         );
     }
 
-    /// The worst failure available here, and nothing else would notice it.
-    #[test]
-    fn a_private_key_inside_a_synced_folder_is_reported_loudly() {
-        let mut facts = configured();
-        facts.ca = CaFact {
-            present: true,
-            installed: Some(false),
-            key_mode: Some(0o600),
-            key_inside_sync_entry: Some("st2-declarations-default".to_string()),
-        };
-        let findings = diagnose(&facts);
-        let ca = find(&findings, "ca");
-        let leaked = ca
-            .iter()
-            .find(|f| f.detail.contains("SYNCED FOLDER"))
-            .expect("a key inside a synced folder was not reported");
-        assert_eq!(leaked.verdict, Verdict::Problem);
-        assert!(
-            leaked.detail.contains("every peer"),
-            "it did not say what the consequence is"
-        );
-        assert!(leaked.action.is_some(), "it did not say what to do");
-    }
-
-    #[test]
-    fn a_key_readable_by_others_is_a_problem() {
-        let mut facts = configured();
-        facts.ca = CaFact {
-            present: true,
-            installed: Some(true),
-            key_mode: Some(0o644),
-            key_inside_sync_entry: None,
-        };
-        let findings = diagnose(&facts);
-        assert!(
-            find(&findings, "ca")
-                .iter()
-                .any(|f| f.verdict == Verdict::Problem && f.detail.contains("644")),
-            "a world-readable authority key was not reported"
-        );
-    }
-
-    /// An authority that exists and is not trusted is the resting state, not a
-    /// prompt to install trust nobody needs.
-    #[test]
-    fn an_uninstalled_authority_is_not_a_problem() {
-        let mut facts = configured();
-        facts.ca = CaFact {
-            present: true,
-            installed: Some(false),
-            key_mode: Some(0o600),
-            key_inside_sync_entry: None,
-        };
-        let findings = diagnose(&facts);
-        assert!(
-            find(&findings, "ca")
-                .iter()
-                .all(|f| f.verdict == Verdict::Ok),
-            "an uninstalled authority was reported as something to fix"
-        );
-    }
-
     /// A mixed fleet runs the degraded path and nothing else says so.
     /// "could not ask 1 peer" is a count. A count is not something a stranger
     /// can act on, and this check exists to be acted on.
@@ -2013,7 +1837,6 @@ mod tests {
 
 use anyhow::Result;
 
-use crate::ca;
 use crate::config::{FabricHome, PeerBook};
 use crate::control::{ControlRequest, ControlResponse, PeerReachability, SyncRuntimeStatus};
 use crate::service::ServiceEnablement;
@@ -2159,7 +1982,6 @@ where
         macos_app,
         own_version,
         peers,
-        ca: gather_ca(home, &syncs),
         syncs,
     }
 }
@@ -2246,54 +2068,6 @@ fn classify_peer_version_failure(
     } else {
         PeerVersionError::Failed(reason)
     }
-}
-
-fn gather_ca(home: &FabricHome, syncs: &[SyncFact]) -> CaFact {
-    let key_path = ca::ca_key_path(home);
-    let present = ca::ca_cert_path(home).exists() || key_path.exists();
-    if !present {
-        return CaFact {
-            present: false,
-            installed: None,
-            key_mode: None,
-            key_inside_sync_entry: None,
-        };
-    }
-
-    let key_mode = key_permissions(&key_path);
-
-    // Canonicalise both sides. A symlinked or relative sync folder that reaches
-    // the key still reaches it, and comparing the text of two paths would miss
-    // that entirely.
-    let key_real = key_path.canonicalize().ok();
-    let key_inside_sync_entry = key_real.and_then(|key| {
-        syncs
-            .iter()
-            .find(|sync| {
-                sync.folder
-                    .canonicalize()
-                    .is_ok_and(|folder| key.starts_with(&folder))
-            })
-            .map(|sync| sync.name.clone())
-    });
-
-    CaFact {
-        present: true,
-        installed: ca::is_installed(home).ok(),
-        key_mode,
-        key_inside_sync_entry,
-    }
-}
-
-#[cfg(unix)]
-fn key_permissions(path: &Path) -> Option<u32> {
-    use std::os::unix::fs::PermissionsExt;
-    Some(std::fs::metadata(path).ok()?.permissions().mode() & 0o777)
-}
-
-#[cfg(not(unix))]
-fn key_permissions(_path: &Path) -> Option<u32> {
-    None
 }
 
 /// Print a report and return the exit code.

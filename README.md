@@ -20,15 +20,14 @@ the rules every 1.x release follows.
   - `peers.toml` grants;
   - `expose` and `dial`;
   - the direct exposure wire ([docs/tunnel-wire.md](docs/tunnel-wire.md));
-  - `fabric://` Git URLs;
   - the commands programs drive, with their `--json` output and error codes
     ([docs/errors.md](docs/errors.md)).
 - **Provisional**, which may change in a minor release with a CHANGELOG note:
   - file sync;
   - `fabric-stdio`;
   - `fabric expose --peer-header`;
-  - the conveniences around the core: `shell`, `join`, `ca`, `cert`,
-    `service`, and `restart`.
+  - the conveniences around the core: `shell`, `join`, `service`, and
+    `restart`.
 - **Internal**, which may change in any release:
   - the daemon-to-daemon framing (`fabric/mux/2`);
   - the control socket;
@@ -626,12 +625,12 @@ fabric add <ci-nodeid> ci --dial-only
 
 `dial-only` means this machine may dial the peer (`fabric exec ci -- ...` works
 if the peer grants it) and the peer may never use anything here. It is not let
-in as an inbound connection, no service, exposure, sync, Git or file transfer
+in as an inbound connection, no service, exposure, sync or file transfer
 reaches it, and a stream it opens back on the connection this machine
 dialled is answered with an immediate refusal that uses none of the daemon's
 shared slots. It overrides `allow`: whatever that list says, even a hand edit that lists `shell` and `exec` beside the flag, the peer is granted
-nothing, and `fabric doctor` reports the contradiction. `fabric add --allow`,
-`fabric join --grant` and `fabric git grant` for a dial-only peer are refused.
+nothing, and `fabric doctor` reports the contradiction. `fabric add --allow`
+and `fabric join --grant` for a dial-only peer are refused.
 To undo it, run `fabric remove ci`. An empty `allow` list is not the same
 thing: nothing stops a later edit from filling it, and the host is still let in
 as a connection.
@@ -995,7 +994,7 @@ multipath connection, so iroh can select direct or relay again. A 60-second
 per-peer cooldown prevents a redial storm. An endpoint generation change clears
 the old evidence.
 
-Git, sync, shell, exec, send-file, echo, and exposed services share this one
+Sync, shell, exec, send-file, echo, and exposed services share this one
 connection as separate streams. Simultaneous cross-dials converge on one
 connection. Recent application traffic proves liveness, so Fabric skips the
 next redundant health probe for that peer.
@@ -1140,35 +1139,6 @@ lists the commands and their exact shapes, and [docs/errors.md](docs/errors.md)
 the error codes. A command not listed there prints what it always did.
 
 ```sh
-fabric git install-helper
-fabric git share <remote> <repository>
-fabric git grant <remote> <peer> --read|--write|--read-write
-fabric git revoke <remote> <peer> --read|--write|--all
-fabric git unshare <remote>
-fabric git ls
-fabric git status
-
-git clone fabric://<peer>/<remote>
-git remote add <name> fabric://<peer>/<remote>
-```
-
-Store a local Git directory and its exact peer grants in `peers.toml`. A share
-starts with no access. Read and write are separate grants. A read grant serves
-`git upload-pack`. A write grant serves `git receive-pack`, can update every ref
-that Git accepts, and can run the repository's receive hooks.
-
-Git finds `git-remote-fabric` on `PATH` for each `fabric://` URL. The installer
-and updater place that relative helper link beside the `fabric` binary. Run
-`fabric git install-helper` to repair a missing link. The command refuses to
-replace an unrelated file.
-
-The URL contains only a peer name and a declared remote name. It never contains
-a host filesystem path. Fabric authenticates the peer, reads the requested
-remote and operation, and checks the exact `git/<remote>/read` or
-`git/<remote>/write` grant before it starts a Git process. Fabric runs Git with
-direct arguments and no shell.
-
-```sh
 fabric reload-peers
 ```
 
@@ -1178,8 +1148,7 @@ A reload that succeeds also ends what the new file no longer allows. A peer
 that lost a service loses its open sessions for that service, attached or
 detached, and a peer that is no longer listed loses every session it had open
 here. Its other services, and the sessions this machine opened to other
-peers, carry on. A Git request that is already running finishes; the next one
-is checked against the new grants.
+peers, carry on.
 
 A reload that fails ends nothing. If the file cannot be read or parsed, the
 daemon refuses every new connection until a reload succeeds. If it parses but
@@ -1438,17 +1407,6 @@ build that is not newer unless `--allow-downgrade` is given, and for `--url` it
 runs the downloaded binary to find out; `--expect-version` makes it require one
 exact version. `--check` changes nothing and exits 0 up to date, 1 update
 available, 2 error. See [Upgrading Fabric Safely](#upgrading-fabric-safely).
-
-```sh
-fabric ca init | install | uninstall | status
-fabric cert <name>
-```
-
-A local certificate authority for names ending in `.fabric` and for `localhost`,
-for a listener a browser or phone has to trust over https. `ca init` creates the
-authority and trusts nothing; `ca install` makes this machine trust what it signs
-(it asks first, `--yes` skips the prompt) and `ca uninstall` reverses that.
-`cert <name>` writes a certificate and key for one name.
 
 ### Expose And Dial A Service
 
@@ -1978,9 +1936,6 @@ Each `[[peers]]` entry accepts:
 NodeIDs and names must be unique. Normal cross-machine setup should omit
 `addr`; NodeID-based iroh discovery supplies the current addresses.
 
-The same file accepts top-level `[[git_remotes]]` declarations. Each declaration
-maps a logical remote name to an absolute host-local Git directory.
-
 Trust is local and based on NodeID, not alias: `name` is only a command-line
 label. Each machine must independently list the other NodeID. The `allow` list
 grants named services such as `sync`, `shell`, `exec`, or an exposure name.
@@ -1999,16 +1954,8 @@ allow = []
 [[peers]]
 id = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
 name = "server"
-allow = ["echo", "exec", "git/garden/read", "send-file", "shell", "sync", "web"]
-
-[[git_remotes]]
-name = "garden"
-path = "/srv/git/garden.git"
+allow = ["echo", "exec", "send-file", "shell", "sync", "web"]
 ```
-
-Git grants use `git/<remote>/read` and `git/<remote>/write`. A shell, exec, or
-pty grant gives no Git access. The `git/` namespace is reserved and cannot be
-used by `fabric expose`.
 
 An explicit address hint, mainly useful for deterministic tests, has this exact
 TOML shape:
@@ -2058,8 +2005,7 @@ and install it out of band.
 Removing an entry and reloading refuses new connections from that NodeID and
 ends the sessions it had open here. Narrowing its `allow` list ends its sessions
 for the services it lost, attached or detached, and leaves its other services
-alone. A Git request already running finishes; the next one is checked against
-the new grants.
+alone.
 
 ## Troubleshooting
 

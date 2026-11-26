@@ -975,9 +975,6 @@ pub async fn supervise_restart(
             crate::service::restore_after_update_rollback(home, installed, companion_exists)
         },
     )?;
-    if let Err(error) = crate::services::git::install_helper_for(&installed_path) {
-        eprintln!("supervise\tGit helper repair failed: {error:#}");
-    }
     if crate::service::wait_for_control_socket(home, SUPERVISE_READY_TIMEOUT) {
         eprintln!("supervise\trolled back and the daemon came back");
         return Ok(());
@@ -1709,13 +1706,6 @@ pub async fn run(home: &crate::config::FabricHome, options: UpdateOptions) -> Re
         return Ok(0);
     }
 
-    if let Err(error) = crate::services::git::validate_helper_install(&installed_path) {
-        let _ = std::fs::remove_file(&staged);
-        if let Some(path) = &staged_companion {
-            let _ = std::fs::remove_file(path);
-        }
-        return Err(error.context("the Git helper path is unsafe, so nothing was installed"));
-    }
 
     // Advance the generation before any installed path changes. This invalidates
     // every older supervisor, including one whose job survived its own cleanup.
@@ -1761,14 +1751,12 @@ pub async fn run(home: &crate::config::FabricHome, options: UpdateOptions) -> Re
             return Err(error);
         }
     };
-    let helper = crate::services::git::install_helper_for(&installed_path)?;
     println!("installed\t{}", binary_version(&installed_path)?);
     if companion_path.exists() {
         println!("companion\t{}", binary_version(&companion_path)?);
     } else {
         println!("companion\tabsent in release");
     }
-    println!("helper\t{}", helper.display());
     if rollback.exists() {
         println!("rollback\t{}", rollback.display());
     }
@@ -1964,13 +1952,6 @@ async fn roll_back(
     } else {
         None
     };
-    if let Err(error) = crate::services::git::validate_helper_install(installed_path) {
-        let _ = std::fs::remove_file(&staged);
-        if let Some(path) = &staged_companion {
-            let _ = std::fs::remove_file(path);
-        }
-        return Err(error.context("the Git helper path is unsafe, so nothing was installed"));
-    }
     let previous_companion = match staged_companion {
         Some(staged) => commit_staged(&staged, &companion_path, &stamp)?,
         None => remove_with_rollback(&companion_path, &stamp)?,
@@ -1982,14 +1963,12 @@ async fn roll_back(
             return Err(error.context("fabric could not be rolled back; fabric-sync was restored"));
         }
     };
-    let helper = crate::services::git::install_helper_for(installed_path)?;
     println!("installed\t{}", binary_version(installed_path)?);
     if companion_path.exists() {
         println!("companion\t{}", binary_version(&companion_path)?);
     } else {
         println!("companion\tabsent in rollback target");
     }
-    println!("helper\t{}", helper.display());
     if previous.exists() {
         println!("rollback\t{}", previous.display());
     }

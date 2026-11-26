@@ -51,7 +51,7 @@ Each exec or shell command gets its own local rendezvous socket. That listener
 closes and its path is removed after the first accept; the accepted session
 continues for the command's lifetime. If the CLI never connects, the listener
 expires after 30 seconds. Startup removes stale sockets in this private one-shot
-namespace. Explicit persisted dials and shared Git sockets keep their existing
+namespace. Explicit persisted dials keep their existing
 listener behavior. This isolates simultaneous commands to the same peer; the
 separate admission limits below still apply.
 

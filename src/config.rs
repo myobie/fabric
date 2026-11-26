@@ -178,29 +178,6 @@ pub struct Peer {
     pub allow: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct GitRemote {
-    pub name: String,
-    pub path: PathBuf,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GitAccess {
-    Read,
-    Write,
-}
-
-impl GitAccess {
-    /// The grant this access needs on `remote`, in the Git service's words.
-    pub fn permission(self, remote: &str) -> String {
-        let operation = match self {
-            Self::Read => crate::services::git::GitOperation::Read,
-            Self::Write => crate::services::git::GitOperation::Write,
-        };
-        operation.permission(remote)
-    }
-}
-
 /// Why an incoming connection was refused, in the words a person should read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Denied {
@@ -277,7 +254,6 @@ const ROLLBACK_MIRROR_COMMENT: &str = "\
 #[derive(Debug, Clone)]
 pub struct PeerBook {
     peers: Vec<Peer>,
-    git_remotes: Vec<GitRemote>,
     expiry: Option<std::sync::Arc<TimedPeers>>,
     /// `[[trust]]` rules from the same file. See docs/trust.md.
     trust: TrustRules,
@@ -359,8 +335,6 @@ struct StoredPeerBook {
     #[serde(default)]
     peers: Vec<Peer>,
     #[serde(default)]
-    git_remotes: Vec<GitRemote>,
-    #[serde(default)]
     trust: Vec<TrustRule>,
 }
 
@@ -377,8 +351,6 @@ struct StoredPeerBookRef<'a> {
     allow_exec: bool,
     peers: &'a [Peer],
     #[serde(skip_serializing_if = "slice_is_empty")]
-    git_remotes: &'a [GitRemote],
-    #[serde(skip_serializing_if = "slice_is_empty")]
     trust: &'a [TrustRule],
 }
 
@@ -390,7 +362,6 @@ impl Default for PeerBook {
     fn default() -> Self {
         Self {
             peers: Vec::new(),
-            git_remotes: Vec::new(),
             expiry: None,
             trust: TrustRules::default(),
             members: Default::default(),
@@ -434,7 +405,6 @@ impl PeerBook {
     pub(crate) fn with_effective_peers(&self, peers: Vec<Peer>) -> Result<Self> {
         let book = Self {
             peers,
-            git_remotes: self.git_remotes.clone(),
             expiry: None,
             trust: self.trust.clone(),
             members: self.members.clone(),
@@ -484,7 +454,6 @@ impl PeerBook {
             allow_shell: config.allow_shell(),
             allow_exec: config.allow_exec(),
             peers: std::mem::take(&mut config.peers),
-            git_remotes: Vec::new(),
             trust: Vec::new(),
         };
         let (book, _, removed_grants) = Self::from_stored(stored)?;
@@ -556,7 +525,6 @@ impl PeerBook {
         Ok((
             Self {
                 peers: stored.peers,
-                git_remotes: stored.git_remotes,
                 expiry: None,
                 trust: TrustRules::new(stored.trust)?,
                 members: Default::default(),
@@ -572,7 +540,6 @@ impl PeerBook {
             allow_shell: self.grants_service("shell"),
             allow_exec: self.grants_service("exec"),
             peers: &self.peers,
-            git_remotes: &self.git_remotes,
             trust: self.trust.rules(),
         }
     }
@@ -630,11 +597,8 @@ impl PeerBook {
 #        `fabric add --inbound-only`; undo it by removing the peer.
 # allow  which services this peer may reach, by the name a person types:
 #        shell, exec, sync, echo, or any protocol you expose such as web.
-#        Git grants are git/<remote>/read and git/<remote>/write.
 #        Fabric is an allow list. Anything unlisted is refused, including a
 #        service you expose later. Omit this field to grant no services.
-# git_remotes  host-local repository names and absolute Git directory paths.
-#        A declaration grants nothing until a peer allow list names it.
 #
 # A service is a NAME, not a port. The port belongs to whichever side runs
 # `fabric expose`, and it never crosses the wire.
@@ -666,7 +630,6 @@ impl PeerBook {
             .with_context(|| format!("failed to parse {}", path.display()))?;
         let before_book = Self {
             peers: before.peers.clone(),
-            git_remotes: before.git_remotes.clone(),
             expiry: None,
             trust: TrustRules::new(before.trust.clone())?,
             members: Default::default(),
@@ -696,7 +659,6 @@ impl PeerBook {
         }
         ensure_rollback_mirror_comment(root);
         let appended_peers = upsert_peer_tables(root, desired_root, &before.peers, &self.peers)?;
-        upsert_git_remote_tables(root, desired_root, &before.git_remotes, &self.git_remotes)?;
         // Rules are replaced as a whole when they change. Comments inside a
         // `[[trust]]` table do not survive a rule edit made by a command.
         if before.trust.as_slice() != self.trust.rules() {
@@ -799,103 +761,6 @@ impl PeerBook {
         self.peers()
             .iter()
             .any(|peer| peer.allow.iter().any(|grant| grant == service))
-    }
-
-    pub fn git_remotes(&self) -> &[GitRemote] {
-        &self.git_remotes
-    }
-
-    pub fn git_remote(&self, name: &str) -> Option<&GitRemote> {
-        self.git_remotes.iter().find(|remote| remote.name == name)
-    }
-
-    pub fn share_git_remote(&mut self, name: &str, path: PathBuf) -> Result<()> {
-        validate_git_remote_name(name)?;
-        if !path.is_absolute() {
-            bail!("Git remote path must be absolute: {}", path.display());
-        }
-        if self.git_remote(name).is_some() {
-            bail!("Git remote {name:?} is already shared; unshare it before changing its path");
-        }
-        self.git_remotes.push(GitRemote {
-            name: name.to_string(),
-            path,
-        });
-        self.git_remotes
-            .sort_by(|left, right| left.name.cmp(&right.name));
-        Ok(())
-    }
-
-    pub fn unshare_git_remote(&mut self, name: &str) -> Result<()> {
-        validate_git_remote_name(name)?;
-        let before = self.git_remotes.len();
-        self.git_remotes.retain(|remote| remote.name != name);
-        if self.git_remotes.len() == before {
-            bail!("Git remote {name:?} is not shared");
-        }
-        let prefix = format!("git/{name}/");
-        for peer in &mut self.peers {
-            peer.allow
-                .retain(|permission| !permission.starts_with(&prefix));
-        }
-        Ok(())
-    }
-
-    pub fn grant_git_remote(
-        &mut self,
-        remote: &str,
-        peer: &str,
-        access: GitAccess,
-    ) -> Result<bool> {
-        self.require_git_remote(remote)?;
-        let permission = access.permission(remote);
-        let peer_name = peer;
-        let peer = self.peer_mut(peer)?;
-        if peer.dial_only {
-            bail!("{peer_name} is dial-only: it may never use a service here, Git included");
-        }
-        if peer.allow.contains(&permission) {
-            return Ok(false);
-        }
-        peer.allow.push(permission);
-        peer.allow.sort();
-        peer.allow.dedup();
-        Ok(true)
-    }
-
-    pub fn revoke_git_remote(
-        &mut self,
-        remote: &str,
-        peer: &str,
-        access: GitAccess,
-    ) -> Result<bool> {
-        self.require_git_remote(remote)?;
-        let permission = access.permission(remote);
-        let peer = self.peer_mut(peer)?;
-        let before = peer.allow.len();
-        peer.allow.retain(|allowed| allowed != &permission);
-        Ok(peer.allow.len() != before)
-    }
-
-    fn require_git_remote(&self, name: &str) -> Result<&GitRemote> {
-        validate_git_remote_name(name)?;
-        self.git_remote(name)
-            .with_context(|| format!("Git remote {name:?} is not shared"))
-    }
-
-    fn peer_mut(&mut self, peer: &str) -> Result<&mut Peer> {
-        let id = EndpointId::from_str(peer).ok();
-        self.peers
-            .iter_mut()
-            .find(|entry| id == Some(entry.id) || entry.name.as_deref() == Some(peer))
-            .ok_or_else(|| {
-                FabricError::new(
-                    ErrorCode::UnknownPeer,
-                    format!("unknown peer {peer:?}; add it before granting Git access"),
-                )
-                .peer(peer)
-                .into()
-            })
     }
 
     /// May `id` reach `service`? The ONLY place this question is answered.
@@ -1260,37 +1125,6 @@ impl PeerBook {
                 bail!("address hint for {} points at {}", peer.id, addr.id);
             }
         }
-        let mut remote_names = HashSet::new();
-        for remote in &self.git_remotes {
-            validate_git_remote_name(&remote.name)?;
-            if !remote.path.is_absolute() {
-                bail!(
-                    "Git remote {:?} path must be absolute: {}",
-                    remote.name,
-                    remote.path.display()
-                );
-            }
-            if !remote_names.insert(remote.name.as_str()) {
-                bail!("duplicate Git remote name {:?}", remote.name);
-            }
-        }
-        for peer in &self.peers {
-            for permission in &peer.allow {
-                let Some(rest) = permission.strip_prefix("git/") else {
-                    continue;
-                };
-                let Some((remote, operation)) = rest.rsplit_once('/') else {
-                    bail!("invalid Git permission {permission:?}");
-                };
-                validate_git_remote_name(remote)?;
-                if !matches!(operation, "read" | "write") {
-                    bail!("invalid Git permission {permission:?}");
-                }
-                if !remote_names.contains(remote) {
-                    bail!("Git permission {permission:?} names an unshared remote {remote:?}");
-                }
-            }
-        }
         Ok(())
     }
 }
@@ -1390,76 +1224,6 @@ fn upsert_peer_tables(
 #[derive(Serialize)]
 struct PeerEntries<'a> {
     peers: &'a [Peer],
-}
-
-fn upsert_git_remote_tables(
-    root: &mut Table,
-    desired_root: &Table,
-    before: &[GitRemote],
-    after: &[GitRemote],
-) -> Result<()> {
-    if before == after {
-        return Ok(());
-    }
-    let Some(current_tables) = root
-        .get_mut("git_remotes")
-        .and_then(Item::as_array_of_tables_mut)
-    else {
-        return upsert_table_field(root, desired_root, "git_remotes");
-    };
-    let Some(desired_tables) = desired_root
-        .get("git_remotes")
-        .and_then(Item::as_array_of_tables)
-    else {
-        return upsert_table_field(root, desired_root, "git_remotes");
-    };
-
-    let desired_names: HashSet<&str> = after.iter().map(|remote| remote.name.as_str()).collect();
-    current_tables.retain(|table| {
-        table_string(table, "name").is_some_and(|name| desired_names.contains(name))
-    });
-
-    for table in current_tables.iter_mut() {
-        let name = table_string(table, "name")
-            .context("a validated peers.toml table lost its Git remote name")?;
-        let old_remote = before
-            .iter()
-            .find(|remote| remote.name == name)
-            .context("a validated peers.toml table lost its old Git remote")?;
-        let new_remote = after
-            .iter()
-            .find(|remote| remote.name == name)
-            .context("a retained peers.toml table lost its new Git remote")?;
-        if old_remote.path != new_remote.path {
-            let desired_table = desired_tables
-                .iter()
-                .find(|candidate| table_string(candidate, "name") == Some(name))
-                .context("the prepared peers.toml update lost a Git remote table")?;
-            upsert_table_field(table, desired_table, "path")?;
-        }
-    }
-
-    let present: HashSet<String> = current_tables
-        .iter()
-        .filter_map(|table| table_string(table, "name"))
-        .map(str::to_owned)
-        .collect();
-    let mut next_position = current_tables
-        .iter()
-        .filter_map(Table::position)
-        .max()
-        .unwrap_or(0)
-        .saturating_add(1);
-    for desired_table in desired_tables.iter() {
-        let name = table_string(desired_table, "name")
-            .context("the prepared peers.toml update has no Git remote name")?;
-        if !present.contains(name) {
-            let mut desired_table = desired_table.clone();
-            assign_table_positions(&mut desired_table, &mut next_position);
-            current_tables.push(desired_table);
-        }
-    }
-    Ok(())
 }
 
 fn table_endpoint_id(table: &Table, key: &str) -> Option<EndpointId> {
@@ -1619,11 +1383,6 @@ fn assign_table_positions(table: &mut Table, next_position: &mut isize) {
     for (_, item) in table.iter_mut() {
         assign_item_positions(item, next_position);
     }
-}
-
-/// The Git service's rule for a shared remote's name.
-pub fn validate_git_remote_name(name: &str) -> Result<()> {
-    crate::services::git::validate_remote_name(name)
 }
 
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -2134,11 +1893,6 @@ pub fn validate_protocol(protocol: &str) -> Result<Vec<u8>> {
             "protocol cannot contain NUL or newline bytes".into(),
         ));
     }
-    if protocol.starts_with("git/") {
-        return Err(invalid_argument(
-            "the git/ protocol namespace is reserved for Fabric Git remotes".into(),
-        ));
-    }
     Ok(protocol.as_bytes().to_vec())
 }
 
@@ -2425,104 +2179,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn git_remote_and_peer_grants_round_trip_in_one_file() {
-        let id = an_id(2);
-        let mut book = PeerBook::default();
-        book.add(id, Some("friend".into()), None);
-        book.share_git_remote("garden", PathBuf::from("/srv/git/garden.git"))
-            .unwrap();
-        book.grant_git_remote("garden", "friend", GitAccess::Read)
-            .unwrap();
-
-        let raw = toml::to_string_pretty(&book).unwrap();
-        let restored: PeerBook = toml::from_str(&raw).unwrap();
-        assert_eq!(
-            restored.git_remote("garden").unwrap().path,
-            PathBuf::from("/srv/git/garden.git")
-        );
-        assert_eq!(restored.may(&id, "git/garden/read"), Ok(()));
-        assert!(restored.may(&id, "git/garden/write").is_err());
-    }
-
-    #[test]
-    fn ordinary_service_grants_do_not_grant_git_access() {
-        let id = an_id(3);
-        let mut book = PeerBook::default();
-        book.add_with_allow(
-            id,
-            Some("friend".into()),
-            None,
-            Some(vec!["shell".into(), "exec".into(), "pty-view".into()]),
-        );
-        book.share_git_remote("garden", PathBuf::from("/srv/git/garden.git"))
-            .unwrap();
-
-        assert!(book.may(&id, "git/garden/read").is_err());
-        assert!(book.may(&id, "git/garden/write").is_err());
-    }
-
-    #[test]
-    fn unsharing_removes_only_that_remotes_grants() {
-        let id = an_id(4);
-        let mut book = PeerBook::default();
-        book.add(id, Some("friend".into()), None);
-        for remote in ["garden", "other"] {
-            book.share_git_remote(remote, PathBuf::from(format!("/srv/git/{remote}.git")))
-                .unwrap();
-            book.grant_git_remote(remote, "friend", GitAccess::Read)
-                .unwrap();
-        }
-
-        book.unshare_git_remote("garden").unwrap();
-        assert!(book.git_remote("garden").is_none());
-        assert!(book.may(&id, "git/garden/read").is_err());
-        assert_eq!(book.may(&id, "git/other/read"), Ok(()));
-    }
-
-    #[test]
-    fn git_remote_names_and_paths_are_strict() {
-        let mut book = PeerBook::default();
-        for name in ["", ".", "..", "has/slash", "percent%20name"] {
-            assert!(
-                book.share_git_remote(name, PathBuf::from("/srv/git/repo.git"))
-                    .is_err(),
-                "invalid remote name {name:?} was accepted"
-            );
-        }
-        assert!(
-            book.share_git_remote("garden", PathBuf::from("relative/repo.git"))
-                .is_err()
-        );
-        book.share_git_remote("garden", PathBuf::from("/srv/git/garden.git"))
-            .unwrap();
-        assert!(
-            book.share_git_remote("garden", PathBuf::from("/srv/git/other.git"))
-                .is_err(),
-            "a share was silently rebound"
-        );
-    }
-
-    #[test]
-    fn git_permissions_must_name_a_declared_remote_and_exact_operation() {
-        let id = an_id(5);
-        for permission in ["git/missing/read", "git/garden/admin", "git/garden"] {
-            let mut book = PeerBook::default();
-            book.share_git_remote("garden", PathBuf::from("/srv/git/garden.git"))
-                .unwrap();
-            book.add_with_allow(
-                id,
-                Some("friend".into()),
-                None,
-                Some(vec![permission.into()]),
-            );
-            assert!(
-                book.validate().is_err(),
-                "invalid Git permission {permission:?} passed validation"
-            );
-        }
-    }
-
     #[cfg(unix)]
     #[test]
     fn atomic_peer_save_preserves_existing_file_permissions() {
@@ -2534,8 +2190,7 @@ mod tests {
         book.save(&home).unwrap();
         fs::set_permissions(home.peers_path(), fs::Permissions::from_mode(0o640)).unwrap();
 
-        book.share_git_remote("garden", PathBuf::from("/srv/git/garden.git"))
-            .unwrap();
+        book.add(an_id(1), Some("garden".into()), None);
         book.save(&home).unwrap();
 
         let mode = fs::metadata(home.peers_path())
@@ -2669,14 +2324,6 @@ mod tests {
         assert!(book.remove("z-first"));
         book.save(&home).unwrap();
         PeerBook::load(&home).unwrap();
-    }
-
-    #[test]
-    fn generic_exposures_cannot_take_the_git_namespace() {
-        let error = validate_protocol("git/garden/read")
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("reserved"), "wrong refusal: {error}");
     }
 
     /// A peer WITH a list is deny by default, including for services this
@@ -3023,16 +2670,7 @@ mod tests {
         );
     }
 
-    const DIAL_ONLY_SERVICES: [&str; 8] = [
-        "shell",
-        "exec",
-        "sync",
-        "echo",
-        "send-file",
-        "web",
-        "git/repo/read",
-        "git/repo/write",
-    ];
+    const DIAL_ONLY_SERVICES: [&str; 6] = ["shell", "exec", "sync", "echo", "send-file", "web"];
 
     fn book_with(peer: Peer) -> PeerBook {
         let mut book = PeerBook::default();
@@ -3123,25 +2761,6 @@ mod tests {
             book.refuse_grants_for_dial_only("someone-else", &grants)
                 .is_ok()
         );
-    }
-
-    #[test]
-    fn a_dial_only_peer_cannot_be_granted_git_access() {
-        let id = an_id(0);
-        let mut book = PeerBook::default();
-        book.add_dial_only(id, Some("ci".into()), None);
-        book.git_remotes.push(GitRemote {
-            name: "repo".into(),
-            path: PathBuf::from("/srv/repo.git"),
-        });
-        let error = book
-            .grant_git_remote("repo", "ci", GitAccess::Read)
-            .unwrap_err();
-        assert!(
-            format!("{error:#}").contains("dial-only"),
-            "unexpected: {error:#}"
-        );
-        assert!(book.peers()[0].allow.is_empty());
     }
 
     #[test]

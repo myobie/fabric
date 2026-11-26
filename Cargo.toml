@@ -61,7 +61,6 @@ tracing = "0.1"
 tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 time = { version = "0.3", default-features = false, features = ["std", "formatting", "parsing"] }
-rcgen = { version = "0.14.9", default-features = false, features = ["pem", "ring", "x509-parser"] }
 
 [patch.crates-io]
 # netdev 0.45.0 performs an unbounded synchronous CoreWLAN XPC request while
@@ -73,4 +72,5 @@ netdev = { path = "vendor/netdev" }
 iroh-relay = { version = "1.0.2", features = ["server", "test-utils"] }
 tokio = { version = "1", features = ["test-util"] }
 proptest = "1"
+rcgen = { version = "0.14.9", default-features = false, features = ["pem", "ring"] }
 tempfile = "3"

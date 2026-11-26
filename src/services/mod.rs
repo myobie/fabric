@@ -14,13 +14,12 @@
 //! before the interface existed.
 
 pub mod exec;
-pub mod git;
 pub mod send_file;
 pub mod shell;
 
 use std::{
     fmt,
-    path::{Path, PathBuf},
+    path::Path,
     sync::Arc,
 };
 
@@ -110,7 +109,6 @@ pub fn builtin(home: &FabricHome) -> Services {
         .with(shell::Shell)
         .with(exec::Exec)
         .with(send_file::SendFile::new(home.root().join("inbox")))
-        .with(git::Git::default())
 }
 
 /// A peer's grants as `peers.toml` held them when its stream arrived.
@@ -175,15 +173,6 @@ impl Grants for BookGrants {
                 reason: denied.reason(),
             })
     }
-
-    /// `peers.toml` keeps one table of shared paths: the repositories shared
-    /// with Git.
-    fn shared(&self, name: &str) -> Option<PathBuf> {
-        if self.service != git::SERVICE {
-            return None;
-        }
-        self.book.git_remote(name).map(|remote| remote.path.clone())
-    }
 }
 
 /// `fabric send-file`: hand one file to `peer`, streamed from disk.
@@ -225,19 +214,19 @@ mod tests {
             id,
             Some("client".into()),
             None,
-            Some(vec!["git/one/read".into(), "git/two/read".into()]),
+            Some(vec!["one".into(), "two".into()]),
         );
         let policy = Arc::new(tokio::sync::RwLock::new(book.clone()));
         let admissions = Arc::new(crate::admission::Admissions::default());
         let one = admissions.admit(id, crate::admission::Grant::Trust);
         let two = admissions.admit(id, crate::admission::Grant::Trust);
         let first =
-            BookGrants::new(book.clone(), id, "git").with_live(policy.clone(), one.requirements());
+            BookGrants::new(book.clone(), id, "exec").with_live(policy.clone(), one.requirements());
         let second =
-            BookGrants::new(book.clone(), id, "git").with_live(policy.clone(), two.requirements());
-        assert!(first.may("git/one/read").is_ok());
-        assert!(second.may("git/two/read").is_ok());
-        assert!(second.may("git/denied/read").is_err());
+            BookGrants::new(book.clone(), id, "exec").with_live(policy.clone(), two.requirements());
+        assert!(first.may("one").is_ok());
+        assert!(second.may("two").is_ok());
+        assert!(second.may("denied").is_err());
         assert_eq!(
             admissions.revoke(&book),
             0,
@@ -246,7 +235,7 @@ mod tests {
         let guard = policy.write().await;
         assert!(
             first
-                .may("git/one/read")
+                .may("one")
                 .unwrap_err()
                 .reason
                 .contains("fabric:runtime_state_unavailable")
@@ -256,14 +245,14 @@ mod tests {
             id,
             Some("client".into()),
             None,
-            Some(vec!["git/two/read".into()]),
+            Some(vec!["two".into()]),
         );
         assert_eq!(admissions.revoke(&book), 1);
         assert!(one.revoked().is_cancelled());
         assert!(!two.revoked().is_cancelled());
         *policy.write().await = book;
-        assert!(first.may("git/one/read").is_err());
-        assert!(second.may("git/two/read").is_ok());
+        assert!(first.may("one").is_err());
+        assert!(second.may("two").is_ok());
     }
 
     const ONE: &[Protocol] = &[Protocol {
@@ -278,12 +267,12 @@ mod tests {
     }];
 
     #[test]
-    fn the_builtin_set_is_the_four_services_in_order() {
+    fn the_builtin_set_is_the_three_services_in_order() {
         let dir = tempfile::tempdir().unwrap();
         let services = builtin(&FabricHome::new(dir.path()));
         assert_eq!(
             services.names().collect::<Vec<_>>(),
-            ["shell", "exec", "send-file", "git"]
+            ["shell", "exec", "send-file"]
         );
         let (service, protocol) = services.find(shell::SHELL_ALPN).unwrap();
         assert_eq!((service.name(), protocol.resumable), ("shell", false));
@@ -299,7 +288,6 @@ mod tests {
     fn the_services_reach_the_core_only_through_the_service_interface() {
         let sources = [
             ("exec.rs", include_str!("exec.rs")),
-            ("git.rs", include_str!("git.rs")),
             ("send_file.rs", include_str!("send_file.rs")),
             ("shell/mod.rs", include_str!("shell/mod.rs")),
             ("shell/client.rs", include_str!("shell/client.rs")),

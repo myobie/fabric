@@ -16,6 +16,14 @@ Deprecated, Fixed or Security.
 
 ## [Unreleased]
 
+### Removed
+
+- Git over fabric: `fabric git` (`share`, `unshare`, `grant`, `revoke`,
+  `install-helper`, `ls`, `status`), `fabric://` URLs and the
+  `git-remote-fabric` helper, the Git service and its ALPN, and
+  `[[git_remotes]]` in `peers.toml` (an existing table is ignored).
+- The local certificate authority: `fabric ca` and `fabric cert`.
+
 ## [0.9.4] - 2026-11-03
 
 ### Fixed

@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail};
 use clap::{CommandFactory, Parser, Subcommand};
 use fabric::{
     config::{
-        DEFAULT_EXEC_MAX_CHILDREN, DialOptions, FabricHome, GitAccess, PeerBook,
+        DEFAULT_EXEC_MAX_CHILDREN, DialOptions, FabricHome, PeerBook,
         generate_identity_file, load_or_create_identity, parse_addr_json, parse_node_id,
     },
     control::{ControlRequest, ControlResponse, PeerReachability, SyncRuntimeStatus},
@@ -46,27 +46,6 @@ struct Cli {
 
     #[command(subcommand)]
     command: Option<Commands>,
-}
-
-/// The local certificate authority.
-///
-/// Separate verbs for install and uninstall, rather than a flag, because they
-/// are different acts. A trust decision that cannot be undone in one command is
-/// a trap rather than a decision.
-#[derive(Debug, Subcommand)]
-enum CaCommands {
-    /// Create a certificate authority for this machine. Trusts nothing yet.
-    Init,
-    /// Make this machine trust certificates fabric signs.
-    Install {
-        /// Skip the prompt. For a script that has already shown it.
-        #[arg(long)]
-        yes: bool,
-    },
-    /// Stop trusting them. The reverse of install, and just as easy.
-    Uninstall,
-    /// Whether an authority exists, whether it is trusted, and its limits.
-    Status,
 }
 
 #[derive(Debug, Subcommand)]
@@ -112,11 +91,6 @@ enum Commands {
     Edge {
         #[command(subcommand)]
         command: EdgeCommands,
-    },
-    /// Share Git repositories with exact per-peer read and write grants.
-    Git {
-        #[command(subcommand)]
-        command: GitCommands,
     },
     /// Reload peers.toml into the running daemon.
     ReloadPeers,
@@ -204,19 +178,6 @@ enum Commands {
         /// inbox for this peer, so a sender cannot choose where files go.
         #[arg(long)]
         r#as: Option<String>,
-    },
-    /// Manage the local certificate authority for fabric names.
-    Ca {
-        #[command(subcommand)]
-        command: CaCommands,
-    },
-    /// Issue a certificate for a fabric name, signed by the local authority.
-    Cert {
-        /// A name ending in .fabric, or localhost.
-        name: String,
-        /// Where to write the certificate. The key is written beside it.
-        #[arg(long)]
-        out: Option<PathBuf>,
     },
     /// Start the local fabric daemon.
     Up {
@@ -488,42 +449,6 @@ enum Commands {
     },
 }
 
-#[derive(Debug, Subcommand)]
-enum GitCommands {
-    /// Install or repair the git-remote-fabric helper beside this binary.
-    InstallHelper,
-    /// Declare a local Git repository. This grants no peer access.
-    Share { remote: String, repository: PathBuf },
-    /// Remove a declaration and every peer grant for it.
-    Unshare { remote: String },
-    /// Add exact read or write access for one trusted peer.
-    Grant {
-        remote: String,
-        peer: String,
-        #[arg(long, conflicts_with_all = ["write", "read_write"])]
-        read: bool,
-        #[arg(long, conflicts_with_all = ["read", "read_write"])]
-        write: bool,
-        #[arg(long = "read-write", conflicts_with_all = ["read", "write"])]
-        read_write: bool,
-    },
-    /// Remove exact read or write access from one trusted peer.
-    Revoke {
-        remote: String,
-        peer: String,
-        #[arg(long, conflicts_with_all = ["write", "all"])]
-        read: bool,
-        #[arg(long, conflicts_with_all = ["read", "all"])]
-        write: bool,
-        #[arg(long, conflicts_with_all = ["read", "write"])]
-        all: bool,
-    },
-    /// List every local declaration and its effective grants.
-    Ls,
-    /// Check Git, the helper link, the daemon, and each declaration.
-    Status,
-}
-
 /// Grants and limits for a `[[trust]]` rule, shared by every command that
 /// writes one.
 #[derive(Debug, clap::Args, Default)]
@@ -743,39 +668,11 @@ enum DebugCommands {
 
 #[tokio::main]
 async fn main() {
-    if fabric::services::git::invoked_as_remote_helper() {
-        let code = run_git_remote_helper()
-            .await
-            .unwrap_or_else(|error| fabric::error::report(&error, false));
-        std::process::exit(code);
-    }
     let cli = Cli::parse();
     let json = cli.json;
     if let Err(error) = run(cli).await {
         std::process::exit(fabric::error::report(&error, json));
     }
-}
-
-/// fabric runs as `git-remote-fabric` when Git invokes it for a fabric:// URL.
-async fn run_git_remote_helper() -> Result<i32> {
-    fabric::services::git::run_remote_helper(|| {
-        let home = FabricHome::resolve(None)?;
-        Ok(move |peer: String| async move {
-            let response = send_control(&home, ControlRequest::Git { peer })
-                .await
-                .with_context(|| "the running Fabric daemon could not open a Git transport")?;
-            let socket = match response {
-                ControlResponse::Git { socket } => socket,
-                other => {
-                    bail!("the running Fabric daemon returned an unexpected reply: {other:?}")
-                }
-            };
-            tokio::net::UnixStream::connect(&socket)
-                .await
-                .with_context(|| format!("failed to connect to Fabric at {}", socket.display()))
-        })
-    })
-    .await
 }
 
 async fn run(cli: Cli) -> Result<()> {
@@ -997,82 +894,6 @@ async fn run(cli: Cli) -> Result<()> {
                         println!("{}\t{}\t{}", peer.id, name, policy);
                     }
                 }
-                Commands::Git { command } => match command {
-                    GitCommands::InstallHelper => {
-                        let binary = std::env::current_exe()
-                            .context("cannot resolve the running Fabric binary")?;
-                        let helper = fabric::services::git::install_helper_for(&binary)?;
-                        println!("installed\t{}", helper.display());
-                    }
-                    GitCommands::Share { remote, repository } => {
-                        let path = canonical_git_directory(&repository)?;
-                        let mut book = PeerBook::load(&home)?;
-                        book.share_git_remote(&remote, path.clone())?;
-                        book.save(&home)?;
-                        let _ = send_control(&home, ControlRequest::ReloadPeers).await;
-                        println!("shared\t{remote}");
-                        println!("path\t{}", path.display());
-                        println!("access\tno peers");
-                        println!("next\tfabric git grant {remote} <peer> --read");
-                    }
-                    GitCommands::Unshare { remote } => {
-                        let mut book = PeerBook::load(&home)?;
-                        book.unshare_git_remote(&remote)?;
-                        book.save(&home)?;
-                        let _ = send_control(&home, ControlRequest::ReloadPeers).await;
-                        println!("unshared\t{remote}");
-                        println!("grants removed\tall");
-                    }
-                    GitCommands::Grant {
-                        remote,
-                        peer,
-                        read,
-                        write,
-                        read_write,
-                    } => {
-                        let accesses = git_accesses(read, write, read_write, false)?;
-                        if accesses.contains(&GitAccess::Write) {
-                            eprintln!(
-                                "fabric: write access can update every ref that Git accepts and can run repository receive hooks"
-                            );
-                        }
-                        let mut book = PeerBook::load(&home)?;
-                        for access in &accesses {
-                            book.grant_git_remote(&remote, &peer, *access)?;
-                        }
-                        book.save(&home)?;
-                        let _ = send_control(&home, ControlRequest::ReloadPeers).await;
-                        println!("granted\t{}", git_access_names(&accesses));
-                        println!("remote\t{remote}");
-                        println!("peer\t{peer}");
-                    }
-                    GitCommands::Revoke {
-                        remote,
-                        peer,
-                        read,
-                        write,
-                        all,
-                    } => {
-                        let accesses = git_accesses(read, write, all, true)?;
-                        let mut book = PeerBook::load(&home)?;
-                        for access in &accesses {
-                            book.revoke_git_remote(&remote, &peer, *access)?;
-                        }
-                        book.save(&home)?;
-                        let _ = send_control(&home, ControlRequest::ReloadPeers).await;
-                        println!("revoked\t{}", git_access_names(&accesses));
-                        println!("remote\t{remote}");
-                        println!("peer\t{peer}");
-                    }
-                    GitCommands::Ls => {
-                        let book = PeerBook::load(&home)?;
-                        print_git_remotes(&book);
-                    }
-                    GitCommands::Status => {
-                        let book = PeerBook::load(&home)?;
-                        print_git_status(&home, &book).await;
-                    }
-                },
                 Commands::ReloadPeers => {
                     send_control(&home, ControlRequest::ReloadPeers).await?;
                     if json {
@@ -1154,77 +975,6 @@ async fn run(cli: Cli) -> Result<()> {
                         }
                         other => bail!("unexpected response: {other:?}"),
                     }
-                }
-                Commands::Ca { command } => match command {
-                    CaCommands::Init => {
-                        if fabric::ca::ca_cert_path(&home).exists() {
-                            bail!(
-                                "an authority already exists at {}. Remove it by hand if you \
-                                 mean to replace it; overwriting one silently would leave \
-                                 every certificate it signed unverifiable",
-                                fabric::ca::ca_cert_path(&home).display()
-                            );
-                        }
-                        let authority = fabric::ca::generate(&fabric::ca::hostname())?;
-                        fabric::ca::write(&home, &authority)?;
-                        println!("authority\t{}", fabric::ca::ca_cert_path(&home).display());
-                        println!("key\t{}", fabric::ca::ca_key_path(&home).display());
-                        println!("limited to\t{} and 127.0.0.0/8", fabric::ca::NAME_SUFFIX);
-                        println!("trusted\tno. run `fabric ca install` to trust it");
-                    }
-                    CaCommands::Install { yes } => {
-                        print!("{}", fabric::ca::install_prompt(&home));
-                        if !yes {
-                            print!("\nInstall it? [y/N] ");
-                            use std::io::Write as _;
-                            std::io::stdout().flush()?;
-                            let mut answer = String::new();
-                            std::io::stdin().read_line(&mut answer)?;
-                            if !matches!(answer.trim(), "y" | "Y" | "yes") {
-                                println!("nothing was changed");
-                                return Ok(());
-                            }
-                        }
-                        fabric::ca::install(&home)?;
-                        println!("trusted\tyes");
-                        println!("undo\tfabric ca uninstall");
-                    }
-                    CaCommands::Uninstall => {
-                        fabric::ca::uninstall(&home)?;
-                        println!("trusted\tno");
-                    }
-                    CaCommands::Status => {
-                        let cert = fabric::ca::ca_cert_path(&home);
-                        if !cert.exists() {
-                            println!("authority\tnone. run `fabric ca init`");
-                            return Ok(());
-                        }
-                        println!("authority\t{}", cert.display());
-                        println!("key\t{}", fabric::ca::ca_key_path(&home).display());
-                        println!("limited to\t{} and 127.0.0.0/8", fabric::ca::NAME_SUFFIX);
-                        match fabric::ca::is_installed(&home) {
-                            Ok(true) => println!("trusted\tyes"),
-                            Ok(false) => println!("trusted\tno"),
-                            Err(error) => println!("trusted\tunknown: {error:#}"),
-                        }
-                    }
-                },
-                Commands::Cert { name, out } => {
-                    let ca_cert = std::fs::read_to_string(fabric::ca::ca_cert_path(&home))
-                        .with_context(|| {
-                            format!(
-                                "no authority at {}. Run `fabric ca init` first",
-                                fabric::ca::ca_cert_path(&home).display()
-                            )
-                        })?;
-                    let ca_key = std::fs::read_to_string(fabric::ca::ca_key_path(&home))?;
-                    let leaf = fabric::ca::issue(&ca_cert, &ca_key, &name)?;
-                    let cert_path = out.unwrap_or_else(|| PathBuf::from(format!("{name}.crt")));
-                    let key_path = cert_path.with_extension("key");
-                    std::fs::write(&cert_path, &leaf.cert_pem)?;
-                    fabric::ca::write_private(&key_path, &leaf.key_pem)?;
-                    println!("certificate\t{}", cert_path.display());
-                    println!("key\t{}", key_path.display());
                 }
                 Commands::Remove { peer } => {
                     let mut book = PeerBook::load(&home)?;
@@ -2051,143 +1801,11 @@ mod sync_command_tests {
     }
 }
 
-fn canonical_git_directory(repository: &PathBuf) -> Result<PathBuf> {
-    let output = ProcessCommand::new("git")
-        .arg("-C")
-        .arg(repository)
-        .args(["rev-parse", "--absolute-git-dir"])
-        .output()
-        .context("failed to run Git; install Git before sharing a repository")?;
-    if !output.status.success() {
-        let detail = String::from_utf8_lossy(&output.stderr);
-        bail!(
-            "{} is not a Git repository: {}",
-            repository.display(),
-            detail.trim()
-        );
-    }
-    let raw = String::from_utf8(output.stdout).context("Git returned a non-UTF-8 directory")?;
-    let path = PathBuf::from(raw.trim());
-    fs::canonicalize(&path)
-        .with_context(|| format!("failed to resolve Git directory {}", path.display()))
-}
-
-fn git_accesses(read: bool, write: bool, both: bool, revoke: bool) -> Result<Vec<GitAccess>> {
-    match (read, write, both) {
-        (true, false, false) => Ok(vec![GitAccess::Read]),
-        (false, true, false) => Ok(vec![GitAccess::Write]),
-        (false, false, true) => Ok(vec![GitAccess::Read, GitAccess::Write]),
-        _ if revoke => bail!("choose exactly one of --read, --write, or --all"),
-        _ => bail!("choose exactly one of --read, --write, or --read-write"),
-    }
-}
-
-fn git_access_names(accesses: &[GitAccess]) -> &'static str {
-    match accesses {
-        [GitAccess::Read] => "read",
-        [GitAccess::Write] => "write",
-        _ => "read,write",
-    }
-}
-
-fn git_grant_labels(book: &PeerBook, remote: &str, access: GitAccess) -> Vec<String> {
-    let permission = access.permission(remote);
-    let mut labels = book
-        .peers()
-        .iter()
-        .filter(|peer| peer.allow.contains(&permission))
-        .map(|peer| peer.name.clone().unwrap_or_else(|| peer.id.to_string()))
-        .collect::<Vec<_>>();
-    labels.sort();
-    labels
-}
-
-fn git_repository_kind(path: &PathBuf) -> &'static str {
-    let output = ProcessCommand::new("git")
-        .arg("--git-dir")
-        .arg(path)
-        .args(["rev-parse", "--is-bare-repository"])
-        .output();
-    match output {
-        Ok(output) if output.status.success() && output.stdout.starts_with(b"true") => "bare",
-        Ok(output) if output.status.success() => "worktree",
-        _ => "unavailable",
-    }
-}
-
 fn comma_list(values: Vec<String>) -> String {
     if values.is_empty() {
         "none".to_string()
     } else {
         values.join(",")
-    }
-}
-
-fn print_git_remotes(book: &PeerBook) {
-    for remote in book.git_remotes() {
-        println!(
-            "{}\t{}\t{}\tread={}\twrite={}",
-            remote.name,
-            remote.path.display(),
-            git_repository_kind(&remote.path),
-            comma_list(git_grant_labels(book, &remote.name, GitAccess::Read)),
-            comma_list(git_grant_labels(book, &remote.name, GitAccess::Write)),
-        );
-    }
-}
-
-async fn print_git_status(home: &FabricHome, book: &PeerBook) {
-    match ProcessCommand::new("git").arg("--version").output() {
-        Ok(output) if output.status.success() => {
-            println!(
-                "git\tok\t{}",
-                String::from_utf8_lossy(&output.stdout).trim()
-            )
-        }
-        _ => println!("git\tproblem\tGit is not available"),
-    }
-
-    match std::env::current_exe() {
-        Ok(binary) => {
-            let helper = fabric::services::git::helper_path_for(&binary);
-            match (
-                helper,
-                fabric::services::git::helper_is_installed_for(&binary),
-            ) {
-                (Ok(path), Ok(true)) => println!("helper\tok\t{}", path.display()),
-                (Ok(path), Ok(false)) => println!(
-                    "helper\tproblem\tmissing or unrelated {}; run fabric git install-helper",
-                    path.display()
-                ),
-                (_, Err(error)) => println!("helper\tproblem\t{error:#}"),
-                (Err(error), _) => println!("helper\tunknown\t{error:#}"),
-            }
-        }
-        Err(error) => println!("helper\tunknown\tcannot resolve the Fabric binary: {error}"),
-    }
-
-    match send_control(home, ControlRequest::Status).await {
-        Ok(_) => println!("daemon\tok\trunning"),
-        Err(error) => println!("daemon\tproblem\t{error:#}"),
-    }
-
-    println!(
-        "configuration\tok\t{} Git remotes",
-        book.git_remotes().len()
-    );
-    for remote in book.git_remotes() {
-        let kind = git_repository_kind(&remote.path);
-        let verdict = if kind == "unavailable" {
-            "problem"
-        } else {
-            "ok"
-        };
-        println!(
-            "remote {}\t{}\t{} ({kind})",
-            remote.name,
-            verdict,
-            remote.path.display()
-        );
     }
 }
 
@@ -3940,7 +3558,7 @@ async fn run_join(
         Some(name) => name,
         // The short name: `hostname` may answer with a domain suffix the far
         // side has no use for.
-        None => fabric::ca::hostname()
+        None => local_hostname()
             .split('.')
             .next()
             .unwrap_or("this machine")
@@ -4554,4 +4172,14 @@ mod identity_review_tests {
         node.shutdown().await?;
         Ok(())
     }
+}
+
+fn local_hostname() -> String {
+    std::process::Command::new("hostname")
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "this machine".to_string())
 }
