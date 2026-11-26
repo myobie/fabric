@@ -163,6 +163,10 @@ enum Commands {
         /// `[network] extra_ca_roots`.
         #[arg(long = "ca-root")]
         ca_roots: Vec<PathBuf>,
+        /// Publish and look up addresses here: "n0" (the default) or the URL
+        /// of a pkarr relay you run. Saved as `[network] discovery`.
+        #[arg(long)]
+        discovery: Option<String>,
         /// Run in the foreground instead of spawning a background daemon.
         #[arg(long)]
         foreground: bool,
@@ -872,6 +876,7 @@ async fn run(cli: Cli) -> Result<()> {
                     relays,
                     proxy,
                     ca_roots,
+                    discovery,
                     foreground,
                     server_session_max_total,
                     server_session_max_per_peer,
@@ -881,9 +886,16 @@ async fn run(cli: Cli) -> Result<()> {
                         let held = fabric::trust::cli::import_key(&home, &ticket, None)?;
                         eprintln!("holding admission key {:?}", held.name);
                     }
-                    if !relays.is_empty() || proxy.is_some() || !ca_roots.is_empty() {
+                    if !relays.is_empty()
+                        || proxy.is_some()
+                        || !ca_roots.is_empty()
+                        || discovery.is_some()
+                    {
                         let mut config = fabric::config::FabricConfig::load(&home)?;
                         let network = config.network_mut();
+                        if let Some(discovery) = discovery {
+                            network.discovery = discovery.parse()?;
+                        }
                         if !relays.is_empty() {
                             network.relays = relays;
                         }

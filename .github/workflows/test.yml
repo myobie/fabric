@@ -144,6 +144,10 @@ jobs:
       - name: Edge HTTP ingress
         run: timeout 5m cargo test --locked -p fabric --test edge -- --test-threads=1
 
+      # Real daemon processes through tests/support/mesh.rs.
+      - name: Multi-node harness smoke
+        run: timeout 10m cargo test --locked -p fabric --test mesh -- --test-threads=1
+
       # A NEW FILE IN tests/ DOES NOT RUN HERE UNLESS SOMEBODY ADDS A STEP FOR
       # IT, and forgetting is silent: the suite goes green while the new tests
       # never execute. That has happened before, for the binary's own tests.
@@ -160,6 +164,7 @@ jobs:
           #
           missing=""
           for path in tests/*.rs crates/*/tests/*.rs; do
+            [ -e "$path" ] || continue
             target="$(basename "$path" .rs)"
             if grep -q -- "--test $target" .github/workflows/test.yml; then
               continue

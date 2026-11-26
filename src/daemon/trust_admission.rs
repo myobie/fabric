@@ -230,36 +230,51 @@ pub(super) async fn join_loop(state: Arc<DaemonState>) {
         }
         let local = state.id();
         let mut pending = 0usize;
-        for key in &held {
-            let mut targets: Vec<EndpointId> = key.bootstrap.clone();
-            targets.extend(learned.get(&key.id()).into_iter().flatten().copied());
-            let mut seen = HashSet::new();
-            targets.retain(|target| *target != local && seen.insert(*target));
-            for target in targets {
-                if admitted_us.contains(&target) {
-                    continue;
-                }
-                if state.cancel.is_cancelled() {
-                    return;
-                }
-                match state.admit_to(EndpointAddr::new(target)).await {
-                    Ok(joined) if joined.outcome.admitted_by.is_some() => {
-                        admitted_us.insert(target);
-                        learned
-                            .entry(key.id())
-                            .or_default()
-                            .extend(joined.outcome.members.iter().copied());
-                        info!(peer = %target, key = %key.name, "joined by admission key");
+        let mut tried: HashSet<(PublicKey, EndpointId)> = HashSet::new();
+        // A handshake reports the key's other members, and they are joined in
+        // this same round: waiting for the next one would leave a new member
+        // unknown to the others for as long as the settled interval.
+        loop {
+            let tried_before = tried.len();
+            for key in &held {
+                let mut targets: Vec<EndpointId> = key.bootstrap.clone();
+                targets.extend(learned.get(&key.id()).into_iter().flatten().copied());
+                let mut seen = HashSet::new();
+                targets.retain(|target| {
+                    *target != local
+                        && seen.insert(*target)
+                        && !tried.contains(&(key.id(), *target))
+                });
+                for target in targets {
+                    tried.insert((key.id(), target));
+                    if admitted_us.contains(&target) {
+                        continue;
                     }
-                    Ok(joined) => {
-                        pending += 1;
-                        debug!(peer = %target, key = %key.name, refusal = ?joined.outcome.refusal, "not admitted");
+                    if state.cancel.is_cancelled() {
+                        return;
                     }
-                    Err(error) => {
-                        pending += 1;
-                        debug!(peer = %target, key = %key.name, %error, "admission attempt failed");
+                    match state.admit_to(EndpointAddr::new(target)).await {
+                        Ok(joined) if joined.outcome.admitted_by.is_some() => {
+                            admitted_us.insert(target);
+                            learned
+                                .entry(key.id())
+                                .or_default()
+                                .extend(joined.outcome.members.iter().copied());
+                            info!(peer = %target, key = %key.name, "joined by admission key");
+                        }
+                        Ok(joined) => {
+                            pending += 1;
+                            debug!(peer = %target, key = %key.name, refusal = ?joined.outcome.refusal, "not admitted");
+                        }
+                        Err(error) => {
+                            pending += 1;
+                            debug!(peer = %target, key = %key.name, %error, "admission attempt failed");
+                        }
                     }
                 }
+            }
+            if tried.len() == tried_before {
+                break;
             }
         }
         let wait = if pending == 0 {

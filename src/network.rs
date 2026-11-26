@@ -11,15 +11,25 @@
 //! relays = ["https://relay.example.com"]   # default: n0's relays
 //! proxy = "env"                            # "env" (default), "none", or a URL
 //! extra_ca_roots = ["/etc/ssl/proxy-ca.pem"]
+//! discovery = "https://pkarr.example.com/pkarr"   # default: "n0"
 //! ```
 //!
-//! `fabric up --relay URL --proxy VALUE --ca-root PATH` writes the same
-//! section, so provisioning can be either a command or a file.
+//! `discovery` is where this machine publishes its address and looks up
+//! others' by node ID: n0's DNS service by default, or a pkarr relay you run.
+//! A self-hosted mesh sets both `relays` and `discovery`; so does the test
+//! harness, which runs both on loopback.
+//!
+//! `fabric up --relay URL --proxy VALUE --ca-root PATH --discovery VALUE`
+//! writes the same section, so provisioning can be either a command or a file.
 
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
-use iroh::{RelayMap, RelayMode, RelayUrl, endpoint::Builder};
+use iroh::{
+    RelayMap, RelayMode, RelayUrl,
+    address_lookup::{AddrFilter, PkarrPublisher, PkarrResolver},
+    endpoint::Builder,
+};
 use rustls::pki_types::{CertificateDer, pem::PemObject};
 use serde::{Deserialize, Serialize};
 
@@ -85,6 +95,59 @@ pub struct NetworkConfig {
     /// addition to the web's usual roots. For a proxy that re-signs TLS.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_ca_roots: Vec<PathBuf>,
+    /// Where addresses are published and looked up.
+    #[serde(default, skip_serializing_if = "Discovery::is_n0")]
+    pub discovery: Discovery,
+}
+
+/// Where a machine publishes its address and finds other machines' by ID.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Discovery {
+    /// n0's DNS discovery service.
+    #[default]
+    N0,
+    /// A pkarr relay: addresses are PUT to and resolved from `<url>/<z32 id>`.
+    /// Direct addresses are published too, not just the home relay, because
+    /// a relay you run is not a public server that should not see them.
+    Pkarr(url::Url),
+}
+
+impl Discovery {
+    fn is_n0(&self) -> bool {
+        *self == Discovery::N0
+    }
+}
+
+impl Serialize for Discovery {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Discovery::N0 => serializer.serialize_str("n0"),
+            Discovery::Pkarr(url) => serializer.serialize_str(url.as_str()),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Discovery {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        raw.parse().map_err(serde::de::Error::custom)
+    }
+}
+
+impl std::str::FromStr for Discovery {
+    type Err = anyhow::Error;
+
+    fn from_str(raw: &str) -> Result<Self> {
+        if raw == "n0" {
+            return Ok(Discovery::N0);
+        }
+        let parsed = url::Url::parse(raw)
+            .with_context(|| format!("discovery {raw:?} is not \"n0\" or a pkarr relay URL"))?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            bail!("discovery {raw:?} must be an http:// or https:// URL");
+        }
+        Ok(Discovery::Pkarr(parsed))
+    }
 }
 
 fn is_env(proxy: &Proxy) -> bool {
@@ -169,6 +232,14 @@ impl NetworkConfig {
             builder =
                 builder.ca_tls_config(iroh::tls::CaTlsConfig::embedded().with_extra_roots(roots));
         }
+        if let Discovery::Pkarr(url) = &self.discovery {
+            builder = builder
+                .clear_address_lookup()
+                .address_lookup(
+                    PkarrPublisher::builder(url.clone()).addr_filter(AddrFilter::unfiltered()),
+                )
+                .address_lookup(PkarrResolver::builder(url.clone()));
+        }
         Ok(builder)
     }
 }
@@ -206,6 +277,13 @@ mod tests {
         let back = parse(&toml::to_string(&config).unwrap()).unwrap();
         assert_eq!(back, config);
         assert_eq!(parse("proxy = \"none\"").unwrap().proxy, Proxy::None);
+        let custom = parse("discovery = \"http://127.0.0.1:9/pkarr\"").unwrap();
+        assert_eq!(
+            custom.discovery,
+            Discovery::Pkarr("http://127.0.0.1:9/pkarr".parse().unwrap())
+        );
+        assert_eq!(parse(&toml::to_string(&custom).unwrap()).unwrap(), custom);
+        assert!(parse("discovery = \"n0\"").unwrap().is_default());
     }
 
     #[test]
@@ -219,6 +297,7 @@ mod tests {
             ("proxy = \"socks5://x:1\"", "http:// or https://"),
             ("proxy = \"maybe\"", "or a URL"),
             ("prxy = \"none\"", "unknown field"),
+            ("discovery = \"dns\"", "pkarr relay URL"),
         ] {
             let error = format!("{:#}", parse(text).unwrap_err());
             assert!(error.contains(expected), "{text}: {error}");
