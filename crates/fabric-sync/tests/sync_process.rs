@@ -106,7 +106,8 @@ impl Node {
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
                 let id: iroh::EndpointId = old_cli(&bin, &home, &["id"])?.trim().parse()?;
-                let addr: iroh::EndpointAddr = serde_json::from_str(old_cli(&bin, &home, &["addr"])?.trim())?;
+                let addr: iroh::EndpointAddr =
+                    serde_json::from_str(old_cli(&bin, &home, &["addr"])?.trim())?;
                 (
                     Daemon::Old {
                         child,
@@ -182,8 +183,9 @@ fn old_cli(bin: &str, home: &FabricHome, args: &[&str]) -> Result<String> {
 }
 
 fn write_sync(home: &FabricHome, folder: &Path, policy: &str) -> Result<()> {
-    let toml =
-        format!("[[sync]]\nname = {ENTRY:?}\nfolder = {folder:?}\npeers = \"*\"\npolicy = {policy:?}\n");
+    let toml = format!(
+        "[[sync]]\nname = {ENTRY:?}\nfolder = {folder:?}\npeers = \"*\"\npolicy = {policy:?}\n"
+    );
     std::fs::write(home.syncs_path(), toml)?;
     Ok(())
 }
@@ -230,7 +232,10 @@ async fn entry_status(home: &FabricHome) -> Result<SyncEntryStatus> {
 
 async fn wait_for_file(path: &Path, expected: &[u8]) -> bool {
     for _ in 0..100 {
-        if std::fs::read(path).map(|bytes| bytes == expected).unwrap_or(false) {
+        if std::fs::read(path)
+            .map(|bytes| bytes == expected)
+            .unwrap_or(false)
+        {
             return true;
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -292,8 +297,16 @@ async fn prove_pair(a: &Node, b: &Node) -> Result<()> {
     assert_eq!(sb.delta_fallbacks, 0, "b fell back to full state");
     assert_eq!(sa.tombstones, 1, "a should hold one tombstone");
     assert_eq!(sb.tombstones, 1, "b should hold one tombstone");
-    assert!(sa.stopped_peers.is_empty(), "a stopped: {:?}", sa.stopped_peers);
-    assert!(sb.stopped_peers.is_empty(), "b stopped: {:?}", sb.stopped_peers);
+    assert!(
+        sa.stopped_peers.is_empty(),
+        "a stopped: {:?}",
+        sa.stopped_peers
+    );
+    assert!(
+        sb.stopped_peers.is_empty(),
+        "b stopped: {:?}",
+        sb.stopped_peers
+    );
     Ok(())
 }
 
@@ -368,7 +381,8 @@ async fn the_companion_holds_the_lease_and_the_daemon_constructs_no_engine() -> 
 /// words, and a peer that syncs toward this machine is told `unavailable`
 /// rather than left to think the network dropped it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_stopped_companion_leaves_the_daemon_healthy_and_is_reported_as_unavailable() -> Result<()> {
+async fn a_stopped_companion_leaves_the_daemon_healthy_and_is_reported_as_unavailable() -> Result<()>
+{
     let _guard = SYNC_PROCESS_LOCK.lock().await;
     let mut a = Node::start(Side::New, "bus").await?;
     let b = Node::start(Side::New, "bus").await?;
@@ -380,9 +394,15 @@ async fn a_stopped_companion_leaves_the_daemon_healthy_and_is_reported_as_unavai
     // honestly instead of waiting the window out.
     let (entries, runtime) = sync_status(&a.home).await?;
     assert_eq!(runtime.owner, "unavailable", "{runtime:?}");
-    assert!(entries.is_empty(), "no engine answers for these entries: {entries:?}");
+    assert!(
+        entries.is_empty(),
+        "no engine answers for these entries: {entries:?}"
+    );
     let status = send_control(&a.home, ControlRequest::Status).await?;
-    assert!(matches!(status, ControlResponse::Status { .. }), "the daemon itself is healthy");
+    assert!(
+        matches!(status, ControlResponse::Status { .. }),
+        "the daemon itself is healthy"
+    );
 
     // b keeps syncing toward a and is told why nothing arrives.
     std::fs::write(b.folder.join("while-away.txt"), b"nobody home")?;
@@ -395,7 +415,9 @@ async fn a_stopped_companion_leaves_the_daemon_healthy_and_is_reported_as_unavai
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     assert!(
-        stopped.iter().any(|(peer, why)| peer == "a" && why == "unavailable"),
+        stopped
+            .iter()
+            .any(|(peer, why)| peer == "a" && why == "unavailable"),
         "b was not told that a has no sync owner: {stopped:?}"
     );
 
@@ -458,10 +480,19 @@ async fn companion_restarts_with_identity(rotate: bool) -> Result<()> {
     std::fs::write(a.folder.join("before.txt"), b"before the restart")?;
     assert!(wait_for_file(&b.folder.join("before.txt"), b"before the restart").await);
     let previous = a.id();
-    let prepared = if rotate { Some(fabric::identity::prepare(&a.home)?) } else { None };
+    let prepared = if rotate {
+        Some(fabric::identity::prepare(&a.home)?)
+    } else {
+        None
+    };
     if let Some(prepared) = &prepared {
         let mut peers = PeerBook::load(&b.home)?;
-        peers.add_with_allow(prepared.next, Some("a-next".into()), None, Some(vec!["sync".into()]));
+        peers.add_with_allow(
+            prepared.next,
+            Some("a-next".into()),
+            None,
+            Some(vec!["sync".into()]),
+        );
         peers.save(&b.home)?;
         b.reload_peers().await?;
     }
@@ -482,7 +513,10 @@ async fn companion_restarts_with_identity(rotate: bool) -> Result<()> {
         .wait_for(Duration::from_secs(30), |phase| !phase.is_active())
         .await
         .context("the companion never noticed the daemon leaving")?;
-    let activation = prepared.as_ref().map(|prepared| fabric::identity::activate(&a.home, prepared.current, prepared.next)).transpose()?;
+    let activation = prepared
+        .as_ref()
+        .map(|prepared| fabric::identity::activate(&a.home, prepared.current, prepared.next))
+        .transpose()?;
     let placeholder = std::mem::replace(
         &mut a.daemon,
         Daemon::New(FabricNode::start(a.home.clone()).await?),
@@ -555,7 +589,11 @@ async fn a_reload_reaches_the_companion_and_a_bad_one_is_refused_first() -> Resu
         .await
         .expect_err("an unknown selector was accepted");
     assert!(format!("{refused:#}").contains("nobody"), "{refused:#}");
-    assert_eq!(sync_status(&a.home).await?.0.len(), 1, "the bad file did not load");
+    assert_eq!(
+        sync_status(&a.home).await?.0.len(),
+        1,
+        "the bad file did not load"
+    );
 
     let good = format!(
         "[[sync]]\nname = {ENTRY:?}\nfolder = {:?}\npeers = \"*\"\npolicy = \"bus\"\n\n[[sync]]\nname = \"second\"\nfolder = {second:?}\npeers = \"*\"\npolicy = \"bus\"\n",
@@ -581,7 +619,11 @@ fn sync_bin() -> &'static str {
 
 fn spawn_companion(home: &FabricHome) -> Result<std::process::Child> {
     Ok(Command::new(sync_bin())
-        .args(["--home", home.root().to_str().context("non-UTF-8 home")?, "--standby"])
+        .args([
+            "--home",
+            home.root().to_str().context("non-UTF-8 home")?,
+            "--standby",
+        ])
         .stdout(Stdio::null())
         .stderr(Stdio::inherit())
         .spawn()?)
@@ -672,7 +714,10 @@ async fn a_companion_killed_mid_pass_recovers_on_restart_with_one_owner() -> Res
     let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
     while count_files(&b.folder) < FILES {
         if tokio::time::Instant::now() > deadline {
-            bail!("only {} of {FILES} files reached b after the restart", count_files(&b.folder));
+            bail!(
+                "only {} of {FILES} files reached b after the restart",
+                count_files(&b.folder)
+            );
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
@@ -684,7 +729,10 @@ async fn a_companion_killed_mid_pass_recovers_on_restart_with_one_owner() -> Res
             "blob {index} differs"
         );
     }
-    assert_eq!(entry_status(&a.home).await?.stopped_peers, Vec::<(String, String)>::new());
+    assert_eq!(
+        entry_status(&a.home).await?.stopped_peers,
+        Vec::<(String, String)>::new()
+    );
     unsafe {
         libc::kill(child.id() as i32, libc::SIGTERM);
     }
@@ -892,7 +940,11 @@ mod throughput {
             fabric::config::generate_identity_file(&home.identity_path())?;
         }
 
-        let owner = if mode == "bridge" { "companion" } else { "embedded" };
+        let owner = if mode == "bridge" {
+            "companion"
+        } else {
+            "embedded"
+        };
         let mut procs = vec![
             spawn_daemon(&home_a, daemon_bin, owner)?,
             spawn_daemon(&home_b, daemon_bin, owner)?,
@@ -959,7 +1011,9 @@ mod throughput {
         while started.elapsed() < window {
             for (slot, last) in seen.iter_mut().enumerate() {
                 let path = folder_b.join(format!("ring-{slot:02}.bin"));
-                let Ok(mut file) = std::fs::File::open(&path) else { continue };
+                let Ok(mut file) = std::fs::File::open(&path) else {
+                    continue;
+                };
                 let mut header = [0u8; 16];
                 if std::io::Read::read_exact(&mut file, &mut header).is_err() {
                     continue;
@@ -1030,7 +1084,13 @@ mod throughput {
         println!(
             "THROUGHPUT embedded binary {} ({}); bridge binary {} ({})",
             embedded_bin,
-            String::from_utf8_lossy(&Command::new(&embedded_bin).arg("--version").output()?.stdout).trim(),
+            String::from_utf8_lossy(
+                &Command::new(&embedded_bin)
+                    .arg("--version")
+                    .output()?
+                    .stdout
+            )
+            .trim(),
             fabric_bin(),
             fabric::version_string()
         );

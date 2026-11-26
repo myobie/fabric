@@ -41,8 +41,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use rcgen::{
-    BasicConstraints, CertificateParams, CidrSubnet, DnType, GeneralSubtree, IsCa, Issuer,
-    KeyPair, KeyUsagePurpose, NameConstraints,
+    BasicConstraints, CertificateParams, CidrSubnet, DnType, GeneralSubtree, IsCa, Issuer, KeyPair,
+    KeyUsagePurpose, NameConstraints,
 };
 
 use crate::config::FabricHome;
@@ -189,8 +189,7 @@ fn expiry(days: i64) -> Result<time::OffsetDateTime> {
 /// Write the authority to disk, key first and readable only by its owner.
 pub fn write(home: &FabricHome, authority: &Authority) -> Result<()> {
     let dir = ca_dir(home);
-    std::fs::create_dir_all(&dir)
-        .with_context(|| format!("creating {}", dir.display()))?;
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     write_private(&ca_key_path(home), &authority.key_pem)?;
     std::fs::write(ca_cert_path(home), &authority.cert_pem)
         .with_context(|| format!("writing {}", ca_cert_path(home).display()))?;
@@ -219,8 +218,7 @@ pub fn write_private(path: &Path, contents: &str) -> Result<()> {
     }
     #[cfg(not(unix))]
     {
-        std::fs::write(path, contents)
-            .with_context(|| format!("writing {}", path.display()))?;
+        std::fs::write(path, contents).with_context(|| format!("writing {}", path.display()))?;
         Ok(())
     }
 }

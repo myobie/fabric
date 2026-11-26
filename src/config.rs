@@ -299,9 +299,18 @@ impl ExpiryClock {
         }
     }
 
-    fn observe_at(&self, wall: std::time::Duration, instant: std::time::Instant) -> std::time::Duration {
-        let mut anchor = self.anchor.lock().unwrap_or_else(|poison| poison.into_inner());
-        let floor = anchor.0.saturating_add(instant.saturating_duration_since(anchor.1));
+    fn observe_at(
+        &self,
+        wall: std::time::Duration,
+        instant: std::time::Instant,
+    ) -> std::time::Duration {
+        let mut anchor = self
+            .anchor
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let floor = anchor
+            .0
+            .saturating_add(instant.saturating_duration_since(anchor.1));
         if wall > floor {
             *anchor = (wall, instant);
             wall
@@ -325,8 +334,10 @@ impl ExpiryClock {
     #[cfg(test)]
     pub(crate) fn elapse_for_test(&self, elapsed: std::time::Duration) {
         let timestamp = self.observed(0).saturating_add(elapsed);
-        *self.anchor.lock().unwrap_or_else(|poison| poison.into_inner()) =
-            (timestamp, std::time::Instant::now());
+        *self
+            .anchor
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = (timestamp, std::time::Instant::now());
     }
 }
 
@@ -700,24 +711,30 @@ impl PeerBook {
         generations: Vec<(u64, Vec<Peer>)>,
     ) -> Self {
         if !generations.is_empty() {
-            self.expiry = Some(std::sync::Arc::new(TimedPeers {
-                clock,
-                generations,
-            }));
+            self.expiry = Some(std::sync::Arc::new(TimedPeers { clock, generations }));
         }
         self
     }
 
     pub(crate) fn expiry_lateness(&self, deadline: u64) -> std::time::Duration {
-        self.expiry.as_ref().map_or(std::time::Duration::ZERO, |expiry| {
-            expiry.clock.observed(0).saturating_sub(std::time::Duration::from_secs(deadline))
-        })
+        self.expiry
+            .as_ref()
+            .map_or(std::time::Duration::ZERO, |expiry| {
+                expiry
+                    .clock
+                    .observed(0)
+                    .saturating_sub(std::time::Duration::from_secs(deadline))
+            })
     }
 
     fn expiry_index(&self) -> usize {
-        let Some(expiry) = &self.expiry else { return 0; };
+        let Some(expiry) = &self.expiry else {
+            return 0;
+        };
         let timestamp = expiry.clock.timestamp(0);
-        expiry.generations.partition_point(|(deadline, _)| *deadline <= timestamp)
+        expiry
+            .generations
+            .partition_point(|(deadline, _)| *deadline <= timestamp)
     }
 
     pub(crate) fn expired_generation(&self) -> Option<u64> {
@@ -1989,11 +2006,17 @@ mod tests {
             Duration::from_secs(4_610),
         );
         assert_eq!(
-            clock.observe_at(Duration::from_secs(1_610), origin + Duration::from_secs(610)),
+            clock.observe_at(
+                Duration::from_secs(1_610),
+                origin + Duration::from_secs(610)
+            ),
             Duration::from_secs(5_210),
         );
         assert_eq!(
-            clock.observe_at(Duration::from_secs(1_611), origin + Duration::from_secs(611)),
+            clock.observe_at(
+                Duration::from_secs(1_611),
+                origin + Duration::from_secs(611)
+            ),
             Duration::from_secs(5_211),
         );
     }

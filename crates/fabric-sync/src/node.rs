@@ -26,9 +26,9 @@ use std::{
     sync::Arc,
 };
 
-use fabric_config::sync::config::PolicyRules;
 use super::delta::ChangeBuffer;
 use super::manifest::{Author, ContentHash, Entry, FileMeta, Manifest, Tombstone};
+use fabric_config::sync::config::PolicyRules;
 
 /// BLAKE3 content hash of `bytes` — the transfer identity for a file's content.
 pub use fabric_config::sync::content_hash;

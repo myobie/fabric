@@ -9,11 +9,7 @@
 
 #![allow(dead_code)]
 
-use std::{
-    path::PathBuf,
-    process::Command,
-    sync::OnceLock,
-};
+use std::{path::PathBuf, process::Command, sync::OnceLock};
 
 pub fn fabric_bin() -> &'static str {
     static PATH: OnceLock<String> = OnceLock::new();
@@ -39,7 +35,9 @@ pub fn fabric_bin() -> &'static str {
 /// A deployed fabric binary from before the process boundary, for the mixed
 /// matrix: `FABRIC_OLD_BIN` names it. `None` skips those cases loudly.
 pub fn old_fabric_bin() -> Option<String> {
-    std::env::var("FABRIC_OLD_BIN").ok().filter(|path| !path.is_empty())
+    std::env::var("FABRIC_OLD_BIN")
+        .ok()
+        .filter(|path| !path.is_empty())
 }
 
 /// A daemon and its companion, started together in one process.
@@ -63,7 +61,8 @@ impl HostedNode {
         home: fabric_config::FabricHome,
         options: fabric::daemon::DaemonOptions,
     ) -> anyhow::Result<Self> {
-        let node = fabric::daemon::FabricNode::start_with_daemon_options(home.clone(), options).await?;
+        let node =
+            fabric::daemon::FabricNode::start_with_daemon_options(home.clone(), options).await?;
         let handle = fabric_sync::companion::start(home).await?;
         handle
             .wait_until_active(std::time::Duration::from_secs(30))

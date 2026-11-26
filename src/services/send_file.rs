@@ -382,8 +382,7 @@ mod tests {
 
         let (client, server) = tokio::io::duplex(1 << 20);
         let home_for_server = dir.path().join("inbox");
-        let receiver =
-            tokio::spawn(async move { receive(server, &home_for_server, "vps").await });
+        let receiver = tokio::spawn(async move { receive(server, &home_for_server, "vps").await });
         send(client, "sub/notes.bin", &payload).await.unwrap();
         let landed = receiver.await.unwrap().unwrap();
 
@@ -407,8 +406,7 @@ mod tests {
 
         let (client, server) = tokio::io::duplex(64 * 1024);
         let home_for_server = dir.path().join("inbox");
-        let receiver =
-            tokio::spawn(async move { receive(server, &home_for_server, "vps").await });
+        let receiver = tokio::spawn(async move { receive(server, &home_for_server, "vps").await });
         // send_from_reader with a reader (not a held slice) is the streaming API
         // the daemon uses for a file on disk.
         send_from_reader(client, "big.bin", payload.len() as u64, payload.as_slice())
@@ -428,8 +426,7 @@ mod tests {
         let home = dir.path().join("inbox");
         let (mut client, server) = tokio::io::duplex(1 << 16);
         let home_for_server = dir.path().join("inbox");
-        let receiver =
-            tokio::spawn(async move { receive(server, &home_for_server, "vps").await });
+        let receiver = tokio::spawn(async move { receive(server, &home_for_server, "vps").await });
 
         // Hand-write a header claiming 1000 bytes, then send 10 and close.
         let header = serde_json::to_vec(&Header {
@@ -464,8 +461,7 @@ mod tests {
 
         let (mut client, server) = tokio::io::duplex(1 << 16);
         let home_for_server = dir.path().join("inbox");
-        let receiver =
-            tokio::spawn(async move { receive(server, &home_for_server, "vps").await });
+        let receiver = tokio::spawn(async move { receive(server, &home_for_server, "vps").await });
 
         // Hand-built, bypassing `send` entirely, the way a hostile peer would.
         let header = serde_json::to_vec(&Header {

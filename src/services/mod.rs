@@ -193,9 +193,7 @@ pub(crate) async fn send_file(
     name: &str,
     path: &Path,
 ) -> Result<()> {
-    let stream = state
-        .open_stream(peer, send_file::SEND_FILE_ALPN)
-        .await?;
+    let stream = state.open_stream(peer, send_file::SEND_FILE_ALPN).await?;
     send_file::send_file(stream, name, path).await
 }
 

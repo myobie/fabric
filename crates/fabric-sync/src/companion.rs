@@ -35,8 +35,8 @@ use fabric_config::{
     FabricHome,
     daemon_control::{self, Request as ControlRequest, Response as ControlResponse},
     sync::ipc::{
-        self, IpcClient, IpcError, IpcErrorKind, IpcListener, IpcNonce, IpcRequest,
-        IpcRequestKind, IpcResponse, IpcRuntimeState, IpcStatus,
+        self, IpcClient, IpcError, IpcErrorKind, IpcListener, IpcNonce, IpcRequest, IpcRequestKind,
+        IpcResponse, IpcRuntimeState, IpcStatus,
     },
 };
 
@@ -300,10 +300,9 @@ impl Companion {
                 };
             }
         };
-        let same_session = self
-            .transport
-            .session()
-            .is_some_and(|client| client.socket_path() == daemon_socket && client.nonce() == &nonce);
+        let same_session = self.transport.session().is_some_and(|client| {
+            client.socket_path() == daemon_socket && client.nonce() == &nonce
+        });
         if !same_session {
             self.transport
                 .attach(IpcClient::new(daemon_socket, nonce.clone()));
@@ -488,9 +487,7 @@ impl Companion {
                 let Some(engine) = self.engine().await else {
                     return refuse(&mut stream, request_id, "no sync engine is running here").await;
                 };
-                let response = match publish_files(files)
-                    .and_then(|files| Ok((files, ())))
-                {
+                let response = match publish_files(files).and_then(|files| Ok((files, ()))) {
                     Ok((files, ())) => match engine.publish_staged(&name, files, force).await {
                         Ok(published) => IpcResponse::published(
                             request_id,
@@ -563,11 +560,9 @@ fn publish_files(
         .into_iter()
         .map(|file| {
             let base = match file.base {
-                Some(hex) => Some(
-                    fabric_config::sync::ContentHash::from_hex(&hex).ok_or_else(|| {
-                        anyhow::anyhow!("{}: the base is not a content hash", file.rel)
-                    })?,
-                ),
+                Some(hex) => Some(fabric_config::sync::ContentHash::from_hex(&hex).ok_or_else(
+                    || anyhow::anyhow!("{}: the base is not a content hash", file.rel),
+                )?),
                 None => None,
             };
             Ok(fabric_config::sync::staging::PublishFile {

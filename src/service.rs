@@ -218,13 +218,7 @@ pub(crate) fn install_at_for_update(
     } else {
         InstallVerification::Immediate
     };
-    install_at_with_verification(
-        home,
-        exe,
-        options,
-        verification,
-        companion_exists,
-    )
+    install_at_with_verification(home, exe, options, verification, companion_exists)
 }
 
 fn install_at_with_verification(
@@ -358,7 +352,9 @@ pub(crate) fn restore_after_update_rollback(
     }
     match ServiceManager::current()? {
         #[cfg(target_os = "linux")]
-        ServiceManager::SystemdUser => restore_systemd_after_update_rollback(&spec, companion_exists),
+        ServiceManager::SystemdUser => {
+            restore_systemd_after_update_rollback(&spec, companion_exists)
+        }
         #[cfg(target_os = "macos")]
         ServiceManager::LaunchdUser => {
             // The known-good binary is back in place, so the app mirrors it
@@ -613,14 +609,25 @@ pub async fn restart_identity_service(home: &FabricHome) -> Result<bool> {
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let output = identity_service_output(program, &args, Duration::from_secs(15)).await?;
         if !output.status.success() {
-            bail!("native restart failed: {}", String::from_utf8_lossy(&output.stderr));
+            bail!(
+                "native restart failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
         }
     }
     #[cfg(target_os = "macos")]
     {
-        let output = identity_service_output("launchctl", &["kickstart", "-k", &launchd_service_target()], Duration::from_secs(15)).await?;
+        let output = identity_service_output(
+            "launchctl",
+            &["kickstart", "-k", &launchd_service_target()],
+            Duration::from_secs(15),
+        )
+        .await?;
         if !output.status.success() {
-            bail!("native restart failed: {}", String::from_utf8_lossy(&output.stderr));
+            bail!(
+                "native restart failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
         }
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -628,32 +635,66 @@ pub async fn restart_identity_service(home: &FabricHome) -> Result<bool> {
     Ok(true)
 }
 
-async fn identity_service_output(program: &str, args: &[&str], timeout: Duration) -> Result<std::process::Output> {
+async fn identity_service_output(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<std::process::Output> {
     let mut command = tokio::process::Command::new(program);
     command.args(args).kill_on_drop(true);
-    tokio::time::timeout(timeout, command.output()).await.map_err(|_| {
-        fabric_config::error::FabricError::new(fabric_config::error::ErrorCode::Timeout, format!("{program} timed out during identity restart"))
-    })?.with_context(|| format!("run {program} for identity restart"))
+    tokio::time::timeout(timeout, command.output())
+        .await
+        .map_err(|_| {
+            fabric_config::error::FabricError::new(
+                fabric_config::error::ErrorCode::Timeout,
+                format!("{program} timed out during identity restart"),
+            )
+        })?
+        .with_context(|| format!("run {program} for identity restart"))
 }
 
 async fn identity_service_enablement(sync: bool) -> Result<ServiceEnablement> {
     #[cfg(target_os = "linux")]
     {
-        let path = if sync { systemd_sync_user_unit_path() } else { systemd_user_unit_path() };
+        let path = if sync {
+            systemd_sync_user_unit_path()
+        } else {
+            systemd_user_unit_path()
+        };
         let present = path.map(|path| path.exists()).unwrap_or(false);
-        let name = if sync { SYNC_SERVICE_NAME } else { SERVICE_NAME };
+        let name = if sync {
+            SYNC_SERVICE_NAME
+        } else {
+            SERVICE_NAME
+        };
         identity_systemd_enablement("systemctl", name, present).await
     }
     #[cfg(target_os = "macos")]
     {
-        let path = if sync { launch_sync_agent_path() } else { launch_agent_path() };
-        let present = path.map(|path| path.exists()).unwrap_or(false);
-        let target = if sync { launchd_sync_service_target() } else { launchd_service_target() };
-        let loaded = match identity_service_output("launchctl", &["print", &target], Duration::from_secs(5)).await {
-            Ok(output) => output.status.success(),
-            Err(error) if fabric_config::error::code_of(&error) == fabric_config::error::ErrorCode::Timeout => return Err(error),
-            Err(_) => false,
+        let path = if sync {
+            launch_sync_agent_path()
+        } else {
+            launch_agent_path()
         };
+        let present = path.map(|path| path.exists()).unwrap_or(false);
+        let target = if sync {
+            launchd_sync_service_target()
+        } else {
+            launchd_service_target()
+        };
+        let loaded =
+            match identity_service_output("launchctl", &["print", &target], Duration::from_secs(5))
+                .await
+            {
+                Ok(output) => output.status.success(),
+                Err(error)
+                    if fabric_config::error::code_of(&error)
+                        == fabric_config::error::ErrorCode::Timeout =>
+                {
+                    return Err(error);
+                }
+                Err(_) => false,
+            };
         Ok(interpret_launchd(present, loaded))
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -661,10 +702,29 @@ async fn identity_service_enablement(sync: bool) -> Result<ServiceEnablement> {
 }
 
 #[cfg(target_os = "linux")]
-async fn identity_systemd_enablement(program: &str, name: &str, present: bool) -> Result<ServiceEnablement> {
-    match identity_service_output(program, &["--user", "is-enabled", name], Duration::from_secs(5)).await {
-        Ok(output) => Ok(interpret_systemd_is_enabled(present, true, &String::from_utf8_lossy(&output.stdout))),
-        Err(error) if fabric_config::error::code_of(&error) == fabric_config::error::ErrorCode::Timeout => Err(error),
+async fn identity_systemd_enablement(
+    program: &str,
+    name: &str,
+    present: bool,
+) -> Result<ServiceEnablement> {
+    match identity_service_output(
+        program,
+        &["--user", "is-enabled", name],
+        Duration::from_secs(5),
+    )
+    .await
+    {
+        Ok(output) => Ok(interpret_systemd_is_enabled(
+            present,
+            true,
+            &String::from_utf8_lossy(&output.stdout),
+        )),
+        Err(error)
+            if fabric_config::error::code_of(&error)
+                == fabric_config::error::ErrorCode::Timeout =>
+        {
+            Err(error)
+        }
         Err(_) => Ok(interpret_systemd_is_enabled(present, false, "")),
     }
 }
@@ -704,7 +764,10 @@ fn native_service_restart_command() -> Result<String> {
     }
     #[cfg(target_os = "macos")]
     {
-        return Ok(format!("launchctl kickstart -k {}", launchd_service_target()));
+        return Ok(format!(
+            "launchctl kickstart -k {}",
+            launchd_service_target()
+        ));
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
@@ -715,9 +778,7 @@ fn native_service_restart_command() -> Result<String> {
 fn native_service_status_command() -> Result<String> {
     #[cfg(target_os = "linux")]
     {
-        return Ok(format!(
-            "systemctl --user status {SERVICE_NAME} --no-pager"
-        ));
+        return Ok(format!("systemctl --user status {SERVICE_NAME} --no-pager"));
     }
     #[cfg(target_os = "macos")]
     {
@@ -746,8 +807,8 @@ fn interpret_systemd_is_enabled(present: bool, ran: bool, stdout: &str) -> Servi
         // `linked`, `indirect`, `generated`, `transient` all mean "not enabled
         // to start" for our purposes, and so does an empty answer with the file
         // present.
-        "disabled" | "static" | "masked" | "linked" | "indirect" | "generated"
-        | "transient" | "" => ServiceEnablement::PresentNotEnabled,
+        "disabled" | "static" | "masked" | "linked" | "indirect" | "generated" | "transient"
+        | "" => ServiceEnablement::PresentNotEnabled,
         _ => ServiceEnablement::Unknown,
     }
 }
@@ -808,7 +869,9 @@ impl ServiceManager {
             }
             #[cfg(target_os = "macos")]
             ServiceManager::LaunchdUser => {
-                let present = launch_agent_path().map(|path| path.exists()).unwrap_or(false);
+                let present = launch_agent_path()
+                    .map(|path| path.exists())
+                    .unwrap_or(false);
                 let target = launchd_service_target();
                 let loaded = Command::new("launchctl")
                     .args(["print", &target])
@@ -947,10 +1010,7 @@ fn systemd_unit_is_active(stdout: &str, stderr: &str) -> Result<bool> {
 }
 
 #[cfg(target_os = "linux")]
-fn restore_systemd_after_update_rollback(
-    spec: &ServiceSpec,
-    companion_exists: bool,
-) -> Result<()> {
+fn restore_systemd_after_update_rollback(spec: &ServiceSpec, companion_exists: bool) -> Result<()> {
     let definitions = rollback_systemd_definitions(spec, companion_exists)?;
     let unit_path = systemd_user_unit_path()?;
     if let Some(parent) = unit_path.parent() {
@@ -1466,10 +1526,7 @@ pub fn render_launch_agent_plist(home: &FabricHome, spec: &ServiceSpec) -> Resul
     )
 }
 
-pub fn render_launch_sync_agent_plist(
-    home: &FabricHome,
-    spec: &ServiceSpec,
-) -> Result<String> {
+pub fn render_launch_sync_agent_plist(home: &FabricHome, spec: &ServiceSpec) -> Result<String> {
     render_launch_agent_plist_for(
         home,
         LAUNCHD_SYNC_LABEL,
@@ -1644,15 +1701,31 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn identity_missing_native_tool_preserves_uninstalled_ownership() -> anyhow::Result<()> {
-        assert_eq!(super::identity_systemd_enablement("/fabric/no-such-systemctl", "fabric", false).await?, ServiceEnablement::NotInstalled);
-        assert_eq!(super::identity_systemd_enablement("/fabric/no-such-systemctl", "fabric", true).await?, ServiceEnablement::Unknown);
+        assert_eq!(
+            super::identity_systemd_enablement("/fabric/no-such-systemctl", "fabric", false)
+                .await?,
+            ServiceEnablement::NotInstalled
+        );
+        assert_eq!(
+            super::identity_systemd_enablement("/fabric/no-such-systemctl", "fabric", true).await?,
+            ServiceEnablement::Unknown
+        );
         Ok(())
     }
 
     #[tokio::test]
     async fn identity_native_command_timeout_is_bounded_and_coded() -> anyhow::Result<()> {
-        let error = super::identity_service_output("/bin/sh", &["-c", "exec sleep 5"], std::time::Duration::from_millis(50)).await.unwrap_err();
-        assert_eq!(fabric_config::error::code_of(&error), fabric_config::error::ErrorCode::Timeout);
+        let error = super::identity_service_output(
+            "/bin/sh",
+            &["-c", "exec sleep 5"],
+            std::time::Duration::from_millis(50),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            fabric_config::error::code_of(&error),
+            fabric_config::error::ErrorCode::Timeout
+        );
         Ok(())
     }
 
@@ -1738,7 +1811,10 @@ mod tests {
             ServiceEnablement::PresentNotEnabled,
             "a plist on disk that launchd has not loaded will not start on boot"
         );
-        assert_eq!(interpret_launchd(false, false), ServiceEnablement::NotInstalled);
+        assert_eq!(
+            interpret_launchd(false, false),
+            ServiceEnablement::NotInstalled
+        );
     }
 
     use super::*;
@@ -1767,7 +1843,10 @@ mod tests {
             let message = format!("{error:#}");
             assert!(message.contains("refusing `fabric restart`"), "{message}");
             assert!(message.contains(command), "{message}");
-            assert!(message.contains("service manager keeps ownership"), "{message}");
+            assert!(
+                message.contains("service manager keeps ownership"),
+                "{message}"
+            );
             assert_eq!(
                 message.contains(status),
                 enablement == ServiceEnablement::Unknown,
@@ -1870,7 +1949,8 @@ mod tests {
             "the restart must be scheduled, so the caller can return first: {args:?}"
         );
         assert!(
-            args.iter().any(|arg| arg == "--timer-property=AccuracySec=1s"),
+            args.iter()
+                .any(|arg| arg == "--timer-property=AccuracySec=1s"),
             "the restart must be as punctual as the verifier that checks it, or              systemd may batch it late and the verifier rolls a good update              back: {args:?}"
         );
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -2014,10 +2094,7 @@ mod tests {
 
     #[test]
     fn uninstall_stops_the_companion_before_the_daemon() {
-        assert_eq!(
-            systemd_uninstall_order(),
-            [SYNC_SERVICE_NAME, SERVICE_NAME]
-        );
+        assert_eq!(systemd_uninstall_order(), [SYNC_SERVICE_NAME, SERVICE_NAME]);
     }
 
     /// A ceiling an operator set once must survive a re-install that does not
@@ -2050,7 +2127,6 @@ mod tests {
         );
         Ok(())
     }
-
 
     #[test]
     fn bootout_no_such_process_is_ignorable_but_real_errors_surface() {

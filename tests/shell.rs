@@ -8,11 +8,11 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
+use fabric::services::shell::{self, ServerFrame};
 use fabric::{
     config::{FabricHome, PeerBook},
     daemon::{DaemonOptions, FabricNode},
 };
-use fabric::services::shell::{self, ServerFrame};
 use iroh::{
     Endpoint,
     endpoint::{Connection, presets},
@@ -516,7 +516,11 @@ async fn shell_starts_a_new_session_after_the_remote_daemon_restarts() -> Result
     let status = tokio::time::timeout(Duration::from_secs(30), shell_child.wait())
         .await
         .context("replacement shell did not exit")??;
-    assert_eq!(status.code(), Some(0), "exit was not the replacement shell's");
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "exit was not the replacement shell's"
+    );
     eprintln!(
         "MEASURE restart_to_replacement_ready_ms={}",
         restart_to_ready.as_millis()
@@ -621,7 +625,11 @@ async fn shell_waits_for_its_own_daemon_to_restart_and_starts_a_new_session() ->
     let status = tokio::time::timeout(Duration::from_secs(30), shell_child.wait())
         .await
         .context("replacement shell did not exit")??;
-    assert_eq!(status.code(), Some(0), "exit was not the replacement shell's");
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "exit was not the replacement shell's"
+    );
 
     client.shutdown().await?;
     server.shutdown().await?;

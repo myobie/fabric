@@ -168,7 +168,6 @@ async fn fallbacks_of(home: &FabricHome) -> Result<u64> {
         .unwrap_or(0))
 }
 
-
 async fn digest_of(home: &FabricHome) -> Result<String> {
     Ok(sync_status_of(home)
         .await?
@@ -1367,7 +1366,10 @@ async fn a_peer_holding_a_stale_cursor_still_repairs_a_node_that_fell_behind() -
     tokio::time::sleep(Duration::from_secs(2)).await;
     let a_state = a_dir.path().join("sync").join("shared").join("state.json");
     let rollback = std::fs::read(&a_state)?;
-    assert!(!rollback.is_empty(), "A never wrote a snapshot to roll back to");
+    assert!(
+        !rollback.is_empty(),
+        "A never wrote a snapshot to roll back to"
+    );
 
     // Now something B owns, which A adopts AFTER that snapshot.
     std::fs::write(b_folder.join("only-on-b.md"), b"B owns this")?;
@@ -1386,7 +1388,10 @@ async fn a_peer_holding_a_stale_cursor_still_repairs_a_node_that_fell_behind() -
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
-    assert!(acknowledged, "the peers never agreed, so B's cursor is not stale");
+    assert!(
+        acknowledged,
+        "the peers never agreed, so B's cursor is not stale"
+    );
     tokio::time::sleep(Duration::from_secs(1)).await;
 
     // Roll A back to before it ever saw the file, consistently: old snapshot, no
@@ -1734,13 +1739,19 @@ async fn deleting_a_path_outside_the_include_does_not_delete_it_on_a_peer() -> R
         "POSITIVE CONTROL FAILED: B never received the plan, so nothing below \
          can show whether A's delete reaches it"
     );
-    assert!(wait_for_file(&b_keep, b"kept").await, "B never received keep/k.md");
+    assert!(
+        wait_for_file(&b_keep, b"kept").await,
+        "B never received keep/k.md"
+    );
 
     // A narrows its include. plans/ is no longer this entry's business on A.
     write_sync_with_includes(a_dir.path(), &a_folder, "catalog", &["keep/**"]);
     reload_sync(&a_home).await?;
     assert_stays_missing(&a_folder.join("never-existed.md"), "sanity").await;
-    assert!(a_plan.exists(), "narrowing the include deleted the file; that is the FIRST half of the incident and it has its own test");
+    assert!(
+        a_plan.exists(),
+        "narrowing the include deleted the file; that is the FIRST half of the incident and it has its own test"
+    );
 
     // The operator deletes the plan on A. Fabric was told this path is not in
     // scope here, so the delete is a local act and must stay local.

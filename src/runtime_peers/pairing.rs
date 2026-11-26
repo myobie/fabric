@@ -233,9 +233,7 @@ impl std::fmt::Debug for Attempt {
 impl Attempt {
     fn project_status(&self, timestamp: u64) -> Status {
         let mut status = self.status.clone();
-        if matches!(status.state, State::Issued | State::Pending)
-            && timestamp >= status.deadline
-        {
+        if matches!(status.state, State::Issued | State::Pending) && timestamp >= status.deadline {
             status.state = State::Expired;
             status.attempt_revision += 1;
             status.terminal_at = Some(status.deadline);
@@ -292,7 +290,9 @@ pub(super) fn validate(attempts: &[Attempt]) -> Result<()> {
             if status.deadline <= attempt.issued_at
                 || status.deadline - attempt.issued_at > MAX_LIFETIME
             {
-                return Err(unavailable("deadline must be within 600 seconds of issue time"));
+                return Err(unavailable(
+                    "deadline must be within 600 seconds of issue time",
+                ));
             }
             let active = matches!(status.state, State::Issued | State::Pending);
             let bound = status.bound_node_id.is_some();
@@ -300,7 +300,13 @@ pub(super) fn validate(attempts: &[Attempt]) -> Result<()> {
                 State::Issued if !bound => 1,
                 State::Pending if bound => 2,
                 State::Confirmed if bound => 3,
-                State::Expired | State::Rejected => if bound { 3 } else { 2 },
+                State::Expired | State::Rejected => {
+                    if bound {
+                        3
+                    } else {
+                        2
+                    }
+                }
                 _ => return Err(unavailable("invalid pairing attempt binding")),
             };
             issued += usize::from(active);
@@ -317,8 +323,14 @@ pub(super) fn validate(attempts: &[Attempt]) -> Result<()> {
                 || status.attempt_revision != revision
                 || active != attempt.salt.is_some()
                 || active != attempt.secret_hash.is_some()
-                || attempt.salt.as_ref().is_some_and(|salt| blake3::Hash::from_hex(salt).is_err())
-                || attempt.secret_hash.as_ref().is_some_and(|hash| blake3::Hash::from_hex(hash).is_err())
+                || attempt
+                    .salt
+                    .as_ref()
+                    .is_some_and(|salt| blake3::Hash::from_hex(salt).is_err())
+                || attempt
+                    .secret_hash
+                    .as_ref()
+                    .is_some_and(|hash| blake3::Hash::from_hex(hash).is_err())
                 || (active && status.terminal_reason.is_some())
                 || (!active && bound && status.terminal_reason.is_none())
                 || status.terminal_reason.as_ref().is_some_and(|reason| {
@@ -338,7 +350,9 @@ pub(super) fn validate(attempts: &[Attempt]) -> Result<()> {
             confirm::validate_completion(attempt)?;
             if let Some(receipt) = &status.completion {
                 if !completion_ids.insert((&attempt.owner, &receipt.request_id)) {
-                    return Err(unavailable("duplicate pairing completion request_id for owner"));
+                    return Err(unavailable(
+                        "duplicate pairing completion request_id for owner",
+                    ));
                 }
             }
             Ok(())
@@ -382,8 +396,10 @@ pub(super) fn recover(stored: &mut Stored, timestamp: u64, restarted: bool) -> b
     let backwards = timestamp < stored.pairing_last_seen;
     let mut changed = false;
     for attempt in &mut stored.pairing {
-        if restarted && attempt.status.state == State::Pending
-            && !backwards && timestamp < attempt.status.deadline
+        if restarted
+            && attempt.status.state == State::Pending
+            && !backwards
+            && timestamp < attempt.status.deadline
         {
             attempt.terminate(State::Rejected, timestamp);
             attempt.status.terminal_reason = Some("exchange_lost".into());
@@ -447,13 +463,20 @@ impl RuntimePeers {
             | NetworkRequest::Send { attempt_id, .. }
             | NetworkRequest::Receive { attempt_id, .. } => (attempt_id, None),
         };
-        let attempt = self.stored.pairing.iter()
+        let attempt = self
+            .stored
+            .pairing
+            .iter()
             .find(|attempt| &attempt.status.attempt_id == attempt_id)
             .ok_or_else(refused)?;
         let status = &attempt.status;
         let active = matches!(status.state, State::Issued | State::Pending);
         let expired = active && timestamp >= status.deadline;
-        let terminal_at = if expired { Some(status.deadline) } else { status.terminal_at };
+        let terminal_at = if expired {
+            Some(status.deadline)
+        } else {
+            status.terminal_at
+        };
         if terminal_at.is_some_and(|ended| timestamp >= ended.saturating_add(RECEIPT_SECONDS))
             || status.bound_node_id.is_some_and(|bound| bound != node)
         {
@@ -507,13 +530,32 @@ impl RuntimePeers {
         timestamp: u64,
     ) -> Result<Reply> {
         match request {
-            NetworkRequest::Send { attempt_id, sequence, digest, payload } => {
-                return self.exchange_request(None, Some(node), &attempt_id,
-                    exchange::Operation::Send { sequence, digest, payload }, timestamp);
+            NetworkRequest::Send {
+                attempt_id,
+                sequence,
+                digest,
+                payload,
+            } => {
+                return self.exchange_request(
+                    None,
+                    Some(node),
+                    &attempt_id,
+                    exchange::Operation::Send {
+                        sequence,
+                        digest,
+                        payload,
+                    },
+                    timestamp,
+                );
             }
             NetworkRequest::Receive { attempt_id, ack } => {
-                return self.exchange_request(None, Some(node), &attempt_id,
-                    exchange::Operation::Receive { ack }, timestamp);
+                return self.exchange_request(
+                    None,
+                    Some(node),
+                    &attempt_id,
+                    exchange::Operation::Receive { ack },
+                    timestamp,
+                );
             }
             _ => {}
         }
@@ -524,7 +566,9 @@ impl RuntimePeers {
             unreachable!("only an authenticated presentation needs a bind");
         };
         let mut next = self.stored.clone();
-        let attempt = next.pairing.iter_mut()
+        let attempt = next
+            .pairing
+            .iter_mut()
             .find(|attempt| attempt.status.attempt_id == attempt_id)
             .expect("prevalidated attempt");
         attempt.status.state = State::Pending;
@@ -532,8 +576,13 @@ impl RuntimePeers {
         attempt.status.attempt_revision = 2;
         let status = attempt.status.clone();
         self.commit_pairing(next, timestamp)?;
-        Ok(Reply { status: Some(status), secret: None, error: None, exchange: None,
-            access: self.access_for(&[node]) })
+        Ok(Reply {
+            status: Some(status),
+            secret: None,
+            error: None,
+            exchange: None,
+            access: self.access_for(&[node]),
+        })
     }
 
     /// Read-only projection: even logical expiry never writes durable state.
@@ -546,15 +595,29 @@ impl RuntimePeers {
         self.ensure_available()?;
         validate_token(owner, "owner")?;
         validate_token(creation_id, "creation_id")?;
-        let attempt = self.stored.pairing.iter()
+        let attempt = self
+            .stored
+            .pairing
+            .iter()
             .find(|attempt| attempt.owner == owner && attempt.status.creation_id == creation_id)
             .ok_or_else(|| invalid("unknown or expired creation_id"))?;
         let status = attempt.project_status(timestamp);
-        if status.terminal_at.is_some_and(|ended| timestamp >= ended.saturating_add(RECEIPT_SECONDS)) {
+        if status
+            .terminal_at
+            .is_some_and(|ended| timestamp >= ended.saturating_add(RECEIPT_SECONDS))
+        {
             return Err(invalid("unknown or expired creation_id"));
         }
-        let access = status.bound_node_id.map_or_else(Vec::new, |node| self.access_for(&[node]));
-        Ok(Reply { status: Some(status), secret: None, error: None, exchange: None, access })
+        let access = status
+            .bound_node_id
+            .map_or_else(Vec::new, |node| self.access_for(&[node]));
+        Ok(Reply {
+            status: Some(status),
+            secret: None,
+            error: None,
+            exchange: None,
+            access,
+        })
     }
 
     pub(crate) fn pairing_request(&mut self, request: Request) -> Result<Reply> {
@@ -664,7 +727,11 @@ impl RuntimePeers {
                         ));
                     }
                     if next.pairing.len() >= MAX_ATTEMPTS
-                        || next.pairing.iter().filter(|attempt| attempt.owner == owner).count()
+                        || next
+                            .pairing
+                            .iter()
+                            .filter(|attempt| attempt.owner == owner)
+                            .count()
                             >= MAX_OWNER_ATTEMPTS
                         || next
                             .pairing
@@ -738,20 +805,24 @@ impl RuntimePeers {
     }
 
     pub(crate) fn pairing_has_active_attempts(&self) -> bool {
-        self.stored.pairing.iter().any(|attempt|
-            matches!(attempt.status.state, State::Issued | State::Pending))
+        self.stored
+            .pairing
+            .iter()
+            .any(|attempt| matches!(attempt.status.state, State::Issued | State::Pending))
     }
 
     pub(crate) fn pairing_node_bound(&self, node: EndpointId) -> bool {
-        self.stored.pairing.iter().any(|attempt|
-            attempt.status.state == State::Pending && attempt.status.bound_node_id == Some(node))
+        self.stored.pairing.iter().any(|attempt| {
+            attempt.status.state == State::Pending && attempt.status.bound_node_id == Some(node)
+        })
     }
 
     pub(crate) fn pairing_expiry_due(&mut self) -> bool {
         let timestamp = self.pairing_timestamp();
-        self.stored.pairing.iter().any(|attempt|
+        self.stored.pairing.iter().any(|attempt| {
             matches!(attempt.status.state, State::Issued | State::Pending)
-                && timestamp >= attempt.status.deadline)
+                && timestamp >= attempt.status.deadline
+        })
     }
 
     /// Proactive cleanup under the same daemon commit barrier as pairing IO.
@@ -1032,7 +1103,11 @@ mod tests {
             let reply = store.pairing_request_at(query("read"), timestamp).unwrap();
             assert_eq!(
                 reply.status.unwrap().state,
-                if timestamp < 700 { State::Issued } else { State::Expired }
+                if timestamp < 700 {
+                    State::Issued
+                } else {
+                    State::Expired
+                }
             );
             assert_eq!(store.stored.pairing[0].status.state, State::Issued);
             assert_eq!(store.stored.pairing_last_seen, 100);
@@ -1042,7 +1117,11 @@ mod tests {
         store.pairing_request_at(issue("read", 700), 102).unwrap();
         assert_eq!(fs::read(&store.path).unwrap(), disk);
         assert!(store.pairing_request_at(query("unknown"), 700).is_err());
-        assert!(store.pairing_request_at(query("read"), 700 + RECEIPT_SECONDS).is_err());
+        assert!(
+            store
+                .pairing_request_at(query("read"), 700 + RECEIPT_SECONDS)
+                .is_err()
+        );
         assert_eq!(fs::read(&store.path).unwrap(), disk);
     }
 
@@ -1056,9 +1135,15 @@ mod tests {
         assert_eq!(store.stored.pairing_last_seen, 700);
         let disk = fs::read(&store.path).unwrap();
         store.fail_directory_sync = true;
-        store.pairing_request_at(Request::Cancel {
-            owner: "fleet".into(), creation_id: "old".into(),
-        }, 701).unwrap();
+        store
+            .pairing_request_at(
+                Request::Cancel {
+                    owner: "fleet".into(),
+                    creation_id: "old".into(),
+                },
+                701,
+            )
+            .unwrap();
         assert_eq!(store.stored.pairing_last_seen, 700);
         assert_eq!(fs::read(&store.path).unwrap(), disk);
     }
@@ -1070,10 +1155,17 @@ mod tests {
         let mut store = open(&dir);
         // The real wall clock is behind this previously observed clock floor.
         let t0 = now() + 3600;
-        store.pairing_request_at(issue("expired", t0 + 600), t0).unwrap();
+        store
+            .pairing_request_at(issue("expired", t0 + 600), t0)
+            .unwrap();
         store.pairing_clock = (t0 + 600, std::time::Instant::now());
         assert_eq!(
-            store.pairing_request(query("expired")).unwrap().status.unwrap().state,
+            store
+                .pairing_request(query("expired"))
+                .unwrap()
+                .status
+                .unwrap()
+                .state,
             State::Expired
         );
         assert_eq!(store.stored.pairing[0].status.state, State::Issued);
@@ -1081,7 +1173,12 @@ mod tests {
         assert_eq!(store.stored.pairing[0].status.state, State::Expired);
         assert!(store.pairing_timestamp() >= t0 + 600);
         assert_eq!(
-            store.pairing_request(query("expired")).unwrap().status.unwrap().state,
+            store
+                .pairing_request(query("expired"))
+                .unwrap()
+                .status
+                .unwrap()
+                .state,
             State::Expired
         );
         assert!(open(&dir).fault().is_none());
@@ -1093,14 +1190,19 @@ mod tests {
         let home = FabricHome::new(dir.path());
         let mut store = open(&dir);
         let t0 = now() + 3600;
-        store.pairing_request_at(issue("cancel", t0 + 600), t0).unwrap();
+        store
+            .pairing_request_at(issue("cancel", t0 + 600), t0)
+            .unwrap();
         store.pairing_clock = (t0 + 590, std::time::Instant::now());
         store.reconcile(&home).unwrap();
         assert_eq!(store.stored.pairing[0].status.state, State::Issued);
         assert!(store.pairing_timestamp() >= t0 + 590);
-        let reply = store.pairing_request(Request::Cancel {
-            owner: "fleet".into(), creation_id: "cancel".into(),
-        }).unwrap();
+        let reply = store
+            .pairing_request(Request::Cancel {
+                owner: "fleet".into(),
+                creation_id: "cancel".into(),
+            })
+            .unwrap();
         let status = reply.status.unwrap();
         assert_eq!(status.state, State::Rejected);
         assert!(status.terminal_at.unwrap() >= t0 + 590);
@@ -1113,10 +1215,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut store = open(&dir);
         let t0 = 100;
-        store.pairing_request_at(issue("rollback-gap", t0 + 600), t0).unwrap();
-        store.pairing_request_at(query("rollback-gap"), t0 + 590).unwrap();
+        store
+            .pairing_request_at(issue("rollback-gap", t0 + 600), t0)
+            .unwrap();
+        store
+            .pairing_request_at(query("rollback-gap"), t0 + 590)
+            .unwrap();
         assert_eq!(store.stored.pairing_last_seen, t0);
-        let mut recovered: Stored = toml::from_str(&fs::read_to_string(&store.path).unwrap()).unwrap();
+        let mut recovered: Stored =
+            toml::from_str(&fs::read_to_string(&store.path).unwrap()).unwrap();
         assert!(!recover(&mut recovered, t0 + 5, false));
         assert_eq!(recovered.pairing[0].status.state, State::Issued);
         assert!(recover(&mut recovered, t0 + 5, true));
@@ -1140,29 +1247,57 @@ mod tests {
             store.stored.pairing.push(terminal.clone());
         }
         validate(&store.stored.pairing).unwrap();
-        assert!(store.pairing_request_at(issue("blocked", 700), 100).is_err());
-        let Request::Issue { creation_id, deadline, policy, .. } = issue("other", 700) else {
+        assert!(
+            store
+                .pairing_request_at(issue("blocked", 700), 100)
+                .is_err()
+        );
+        let Request::Issue {
+            creation_id,
+            deadline,
+            policy,
+            ..
+        } = issue("other", 700)
+        else {
             unreachable!()
         };
-        store.pairing_request_at(Request::Issue {
-            owner: "other".into(), creation_id, deadline, policy,
-        }, 100).unwrap();
-        store.pairing_request_at(Request::Cancel {
-            owner: "fleet".into(), creation_id: "active".into(),
-        }, 101).unwrap();
+        store
+            .pairing_request_at(
+                Request::Issue {
+                    owner: "other".into(),
+                    creation_id,
+                    deadline,
+                    policy,
+                },
+                100,
+            )
+            .unwrap();
+        store
+            .pairing_request_at(
+                Request::Cancel {
+                    owner: "fleet".into(),
+                    creation_id: "active".into(),
+                },
+                101,
+            )
+            .unwrap();
         assert_eq!(store.stored.pairing[0].status.state, State::Rejected);
         terminal.status.creation_id = "over-cap".into();
         terminal.status.attempt_id = "over-cap".into();
         store.stored.pairing.push(terminal);
-        assert!(format!("{:#}", validate(&store.stored.pairing).unwrap_err())
-            .contains("too many retained pairing attempts for owner"));
+        assert!(
+            format!("{:#}", validate(&store.stored.pairing).unwrap_err())
+                .contains("too many retained pairing attempts for owner")
+        );
     }
 
     #[test]
     fn validation_identifies_bad_deadline_and_terminal_time_without_leaking_credentials() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = open(&dir);
-        store.pairing_request_at(issue("validate", 700), 100).unwrap();
+        store
+            .pairing_request_at(issue("validate", 700), 100)
+            .unwrap();
         let attempt = store.stored.pairing[0].clone();
         let debug = format!("{attempt:?}");
         assert!(!debug.contains(attempt.salt.as_ref().unwrap()));
@@ -1194,17 +1329,31 @@ mod tests {
     #[test]
     fn policy_digest_uses_versioned_explicit_fields() {
         let policy = Policy {
-            grants: vec!["st3-client-v0".into()], name: None, direction: Direction::Normal,
+            grants: vec!["st3-client-v0".into()],
+            name: None,
+            direction: Direction::Normal,
         };
         let bytes = br#"["fabric-pairing-policy-v1",["st3-client-v0"],null,"normal"]"#;
-        assert_eq!(digest(&policy).unwrap(), format!("v1:{}", blake3::hash(bytes).to_hex()));
+        assert_eq!(
+            digest(&policy).unwrap(),
+            format!("v1:{}", blake3::hash(bytes).to_hex())
+        );
         for direction in [Direction::InboundOnly, Direction::DialOnly] {
-            let changed = Policy { direction, ..policy.clone() };
+            let changed = Policy {
+                direction,
+                ..policy.clone()
+            };
             assert_ne!(digest(&policy).unwrap(), digest(&changed).unwrap());
         }
-        let changed = Policy { name: Some("label".into()), ..policy.clone() };
+        let changed = Policy {
+            name: Some("label".into()),
+            ..policy.clone()
+        };
         assert_ne!(digest(&policy).unwrap(), digest(&changed).unwrap());
-        let changed = Policy { grants: vec![], ..policy.clone() };
+        let changed = Policy {
+            grants: vec![],
+            ..policy.clone()
+        };
         assert_ne!(digest(&policy).unwrap(), digest(&changed).unwrap());
     }
 
@@ -1470,7 +1619,9 @@ mod tests {
                 assert_eq!(open(&dir).stored.pairing[0].status, terminal);
             } else {
                 // A read projects expiry; a later writer makes it durable.
-                store.pairing_request_at(issue("expiry-writer", timestamp + 600), timestamp).unwrap();
+                store
+                    .pairing_request_at(issue("expiry-writer", timestamp + 600), timestamp)
+                    .unwrap();
                 assert_eq!(store.stored.pairing[0].status, terminal);
                 assert!(store.stored.pairing[0].secret_hash.is_none());
             }
@@ -1940,9 +2091,12 @@ mod tests {
             .unwrap()
             .status
             .unwrap();
-        assert_eq!(crate::error::code_of(
-            &exchange_send(&mut store, &issued, true, 1, vec![1], t).unwrap_err()),
-            ErrorCode::PairingExchangeInactive);
+        assert_eq!(
+            crate::error::code_of(
+                &exchange_send(&mut store, &issued, true, 1, vec![1], t).unwrap_err()
+            ),
+            ErrorCode::PairingExchangeInactive
+        );
         assert!(exchange_receive(&mut store, &issued, false, None, t).is_err());
         assert!(store.exchanges.is_empty());
         let status = pending_exchange(&mut store, "bound", t);
@@ -2077,9 +2231,12 @@ mod tests {
                     .exchange
                     .is_none()
             );
-            assert_eq!(crate::error::code_of(
-                &exchange_send(&mut store, &status, true, 2, vec![44], time).unwrap_err()),
-                ErrorCode::PairingExchangeInactive);
+            assert_eq!(
+                crate::error::code_of(
+                    &exchange_send(&mut store, &status, true, 2, vec![44], time).unwrap_err()
+                ),
+                ErrorCode::PairingExchangeInactive
+            );
         }
         let dir = tempfile::tempdir().unwrap();
         let mut store = open(&dir);
@@ -2283,15 +2440,27 @@ mod tests {
     fn network_validation_reads_and_replays_never_persist() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = open(&dir);
-        let issued = store.pairing_request_at(issue("read-network", 700), 100).unwrap();
+        let issued = store
+            .pairing_request_at(issue("read-network", 700), 100)
+            .unwrap();
         let status = issued.status.unwrap();
         let request = presentation(&status, &issued.secret.unwrap());
         let disk = fs::read(&store.path).unwrap();
         store.fail_directory_sync = true;
-        assert!(store.pairing_network_read_at(node(1), &request, 101).unwrap().is_none());
+        assert!(
+            store
+                .pairing_network_read_at(node(1), &request, 101)
+                .unwrap()
+                .is_none()
+        );
         for request in [
-            NetworkRequest::Status { attempt_id: "unknown".into() },
-            NetworkRequest::Present { attempt_id: "unknown".into(), secret: Secret::new("wrong") },
+            NetworkRequest::Status {
+                attempt_id: "unknown".into(),
+            },
+            NetworkRequest::Present {
+                attempt_id: "unknown".into(),
+                secret: Secret::new("wrong"),
+            },
             restricted_status(&status),
             presentation(&status, &Secret::new("wrong")),
         ] {
@@ -2303,19 +2472,46 @@ mod tests {
         assert!(store.fault().is_none());
 
         store.fail_directory_sync = false;
-        store.pairing_network_request_at(node(1), request.clone(), 101).unwrap();
+        store
+            .pairing_network_request_at(node(1), request.clone(), 101)
+            .unwrap();
         let disk = fs::read(&store.path).unwrap();
         store.fail_directory_sync = true;
         for timestamp in [102, 699] {
-            assert!(store.pairing_network_read_at(node(1), &request, timestamp).unwrap().is_some());
-            assert_eq!(store.pairing_network_request_at(node(1), request.clone(), timestamp)
-                .unwrap().status.unwrap().state, State::Pending);
+            assert!(
+                store
+                    .pairing_network_read_at(node(1), &request, timestamp)
+                    .unwrap()
+                    .is_some()
+            );
+            assert_eq!(
+                store
+                    .pairing_network_request_at(node(1), request.clone(), timestamp)
+                    .unwrap()
+                    .status
+                    .unwrap()
+                    .state,
+                State::Pending
+            );
             assert_refused(store.pairing_network_request_at(node(2), request.clone(), timestamp));
-            assert_refused(store.pairing_network_request_at(node(2), restricted_status(&status), timestamp));
+            assert_refused(store.pairing_network_request_at(
+                node(2),
+                restricted_status(&status),
+                timestamp,
+            ));
         }
         for timestamp in [102, 700, 701] {
-            let reply = store.pairing_network_request_at(node(1), restricted_status(&status), timestamp).unwrap();
-            assert_eq!(reply.status.unwrap().state, if timestamp < 700 { State::Pending } else { State::Expired });
+            let reply = store
+                .pairing_network_request_at(node(1), restricted_status(&status), timestamp)
+                .unwrap();
+            assert_eq!(
+                reply.status.unwrap().state,
+                if timestamp < 700 {
+                    State::Pending
+                } else {
+                    State::Expired
+                }
+            );
         }
         assert_refused(store.pairing_network_request_at(node(1), request, 700));
         assert_eq!(fs::read(&store.path).unwrap(), disk);
@@ -2331,13 +2527,26 @@ mod tests {
             let mut store = open(&dir);
             let issued = store.pairing_request_at(issue("race", 700), 100).unwrap();
             let request = presentation(&issued.status.unwrap(), &issued.secret.unwrap());
-            assert!(store.pairing_network_read_at(node(1), &request, 101).unwrap().is_none());
+            assert!(
+                store
+                    .pairing_network_read_at(node(1), &request, 101)
+                    .unwrap()
+                    .is_none()
+            );
             if cancel {
-                store.pairing_request_at(Request::Cancel {
-                    owner: "fleet".into(), creation_id: "race".into(),
-                }, 102).unwrap();
+                store
+                    .pairing_request_at(
+                        Request::Cancel {
+                            owner: "fleet".into(),
+                            creation_id: "race".into(),
+                        },
+                        102,
+                    )
+                    .unwrap();
             } else {
-                store.pairing_network_request_at(node(2), request.clone(), 102).unwrap();
+                store
+                    .pairing_network_request_at(node(2), request.clone(), 102)
+                    .unwrap();
             }
             let disk = fs::read(&store.path).unwrap();
             store.fail_directory_sync = true;
@@ -2356,23 +2565,61 @@ mod tests {
         let highwater = store.stored.pairing_last_seen;
         store.fail_directory_sync = true;
         let send = NetworkRequest::Send {
-            attempt_id: status.attempt_id.clone(), sequence: 1,
-            digest: blake3::hash(&[42]).to_hex().to_string(), payload: Payload::new(vec![42]),
+            attempt_id: status.attempt_id.clone(),
+            sequence: 1,
+            digest: blake3::hash(&[42]).to_hex().to_string(),
+            payload: Payload::new(vec![42]),
         };
-        assert!(store.pairing_network_read(node(1), &send).unwrap().is_some());
+        assert!(
+            store
+                .pairing_network_read(node(1), &send)
+                .unwrap()
+                .is_some()
+        );
         assert!(store.exchanges.is_empty());
-        assert_eq!(store.pairing_exchange_network_read(node(1), &send).unwrap()
-            .unwrap().exchange.unwrap().total_messages, 1);
+        assert_eq!(
+            store
+                .pairing_exchange_network_read(node(1), &send)
+                .unwrap()
+                .unwrap()
+                .exchange
+                .unwrap()
+                .total_messages,
+            1
+        );
         let receive = Request::PairReceive {
-            owner: "fleet".into(), attempt_id: status.attempt_id.clone(), ack: None,
+            owner: "fleet".into(),
+            attempt_id: status.attempt_id.clone(),
+            ack: None,
         };
-        assert_eq!(store.pairing_exchange_owner_read(&receive).unwrap().unwrap()
-            .exchange.unwrap().message.unwrap().payload.as_bytes(), &[42]);
+        assert_eq!(
+            store
+                .pairing_exchange_owner_read(&receive)
+                .unwrap()
+                .unwrap()
+                .exchange
+                .unwrap()
+                .message
+                .unwrap()
+                .payload
+                .as_bytes(),
+            &[42]
+        );
         let ack = Request::PairReceive {
-            owner: "fleet".into(), attempt_id: status.attempt_id.clone(), ack: Some(1),
+            owner: "fleet".into(),
+            attempt_id: status.attempt_id.clone(),
+            ack: Some(1),
         };
-        assert!(store.pairing_exchange_owner_read(&ack).unwrap().unwrap()
-            .exchange.unwrap().message.is_none());
+        assert!(
+            store
+                .pairing_exchange_owner_read(&ack)
+                .unwrap()
+                .unwrap()
+                .exchange
+                .unwrap()
+                .message
+                .is_none()
+        );
         assert!(store.pairing_exchange_owner_read(&ack).unwrap().is_some());
         assert_eq!(store.stored.pairing_last_seen, highwater);
         assert_eq!(fs::read(&store.path).unwrap(), disk);
@@ -2386,17 +2633,32 @@ mod tests {
         let t = now();
         let status = pending_exchange(&mut store, "defer", t);
         let request = NetworkRequest::Send {
-            attempt_id: status.attempt_id.clone(), sequence: 1,
-            digest: String::new(), payload: Payload::new(vec![0; 65537]),
+            attempt_id: status.attempt_id.clone(),
+            sequence: 1,
+            digest: String::new(),
+            payload: Payload::new(vec![0; 65537]),
         };
         let disk = fs::read(&store.path).unwrap();
-        assert!(store.pairing_network_read(node(1), &request).unwrap().is_some());
-        assert!(store.pairing_exchange_network_read(node(1), &request).unwrap().is_none());
+        assert!(
+            store
+                .pairing_network_read(node(1), &request)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store
+                .pairing_exchange_network_read(node(1), &request)
+                .unwrap()
+                .is_none()
+        );
         assert!(store.exchanges.is_empty());
         assert_eq!(store.stored.pairing[0].status.state, State::Pending);
         assert_eq!(fs::read(&store.path).unwrap(), disk);
         let rejected = store.pairing_network_request(node(1), request).unwrap();
-        assert_eq!(rejected.status.unwrap().terminal_reason.as_deref(), Some("exchange_limit"));
+        assert_eq!(
+            rejected.status.unwrap().terminal_reason.as_deref(),
+            Some("exchange_limit")
+        );
         assert!(!store.pairing_has_active_attempts());
         assert!(!store.pairing_expiry_due());
 
@@ -2404,8 +2666,16 @@ mod tests {
         store.pairing_clock = (t + 600, std::time::Instant::now());
         assert!(store.pairing_has_active_attempts());
         assert!(store.pairing_expiry_due());
-        let receive = NetworkRequest::Receive { attempt_id: status.attempt_id, ack: None };
-        assert!(store.pairing_exchange_network_read(node(1), &receive).unwrap().is_none());
+        let receive = NetworkRequest::Receive {
+            attempt_id: status.attempt_id,
+            ack: None,
+        };
+        assert!(
+            store
+                .pairing_exchange_network_read(node(1), &receive)
+                .unwrap()
+                .is_none()
+        );
         store.pairing_expire().unwrap();
         assert!(!store.pairing_has_active_attempts());
         assert!(!store.pairing_expiry_due());
@@ -2421,19 +2691,40 @@ mod tests {
         assert!(store.pairing_node_bound(node(1)));
         assert!(!store.pairing_node_bound(node(2)));
         let disk = fs::read(&store.path).unwrap();
-        assert!(store.reject_pairing_frame(node(2), &first.attempt_id).is_err());
+        assert!(
+            store
+                .reject_pairing_frame(node(2), &first.attempt_id)
+                .is_err()
+        );
         assert_eq!(fs::read(&store.path).unwrap(), disk);
-        let reply = store.reject_pairing_frame(node(1), &first.attempt_id).unwrap();
-        assert_eq!(reply.status.unwrap().terminal_reason.as_deref(), Some("exchange_limit"));
-        assert_eq!(store.pairing_query("fleet", &second.creation_id).unwrap()
-            .status.unwrap().state, State::Pending);
+        let reply = store
+            .reject_pairing_frame(node(1), &first.attempt_id)
+            .unwrap();
+        assert_eq!(
+            reply.status.unwrap().terminal_reason.as_deref(),
+            Some("exchange_limit")
+        );
+        assert_eq!(
+            store
+                .pairing_query("fleet", &second.creation_id)
+                .unwrap()
+                .status
+                .unwrap()
+                .state,
+            State::Pending
+        );
         let disk = fs::read(&store.path).unwrap();
         store.fail_directory_sync = true;
-        store.reject_pairing_frame(node(1), &first.attempt_id).unwrap();
+        store
+            .reject_pairing_frame(node(1), &first.attempt_id)
+            .unwrap();
         assert_eq!(fs::read(&store.path).unwrap(), disk);
-        assert_eq!(crate::error::code_of(&exchange_send(
-            &mut store, &first, true, 1, vec![1], t).unwrap_err()),
-            ErrorCode::PairingExchangeInactive);
+        assert_eq!(
+            crate::error::code_of(
+                &exchange_send(&mut store, &first, true, 1, vec![1], t).unwrap_err()
+            ),
+            ErrorCode::PairingExchangeInactive
+        );
     }
     #[test]
     fn transient_budget_exhaustion_defers_without_erasing_or_replenishing() {
@@ -2446,28 +2737,81 @@ mod tests {
         }
         let disk = fs::read(&store.path).unwrap();
         let replay = Request::PairSend {
-            owner: "fleet".into(), attempt_id: status.attempt_id.clone(), sequence: 16,
-            digest: blake3::hash(&[]).to_hex().to_string(), payload: Payload::new(vec![]),
+            owner: "fleet".into(),
+            attempt_id: status.attempt_id.clone(),
+            sequence: 16,
+            digest: blake3::hash(&[]).to_hex().to_string(),
+            payload: Payload::new(vec![]),
         };
-        assert_eq!(store.pairing_exchange_owner_read(&replay).unwrap().unwrap()
-            .exchange.unwrap().total_messages, 16);
+        assert_eq!(
+            store
+                .pairing_exchange_owner_read(&replay)
+                .unwrap()
+                .unwrap()
+                .exchange
+                .unwrap()
+                .total_messages,
+            16
+        );
         let extra = Request::PairSend {
-            owner: "fleet".into(), attempt_id: status.attempt_id.clone(), sequence: 17,
-            digest: blake3::hash(&[]).to_hex().to_string(), payload: Payload::new(vec![]),
+            owner: "fleet".into(),
+            attempt_id: status.attempt_id.clone(),
+            sequence: 17,
+            digest: blake3::hash(&[]).to_hex().to_string(),
+            payload: Payload::new(vec![]),
         };
         assert!(store.pairing_exchange_owner_read(&extra).unwrap().is_none());
         assert_eq!(fs::read(&store.path).unwrap(), disk);
-        let receive = NetworkRequest::Receive { attempt_id: status.attempt_id.clone(), ack: None };
-        assert_eq!(store.pairing_exchange_network_read(node(1), &receive).unwrap()
-            .unwrap().exchange.unwrap().message.unwrap().sequence, 1);
-        let ack = NetworkRequest::Receive { attempt_id: status.attempt_id.clone(), ack: Some(1) };
+        let receive = NetworkRequest::Receive {
+            attempt_id: status.attempt_id.clone(),
+            ack: None,
+        };
+        assert_eq!(
+            store
+                .pairing_exchange_network_read(node(1), &receive)
+                .unwrap()
+                .unwrap()
+                .exchange
+                .unwrap()
+                .message
+                .unwrap()
+                .sequence,
+            1
+        );
+        let ack = NetworkRequest::Receive {
+            attempt_id: status.attempt_id.clone(),
+            ack: Some(1),
+        };
         assert!(store.pairing_network_read(node(1), &ack).unwrap().is_some());
         // Authentication preflight must not acknowledge the first message.
-        assert_eq!(store.pairing_exchange_network_read(node(1), &receive).unwrap()
-            .unwrap().exchange.unwrap().message.unwrap().sequence, 1);
-        assert_eq!(store.pairing_exchange_network_read(node(1), &ack).unwrap()
-            .unwrap().exchange.unwrap().message.unwrap().sequence, 2);
+        assert_eq!(
+            store
+                .pairing_exchange_network_read(node(1), &receive)
+                .unwrap()
+                .unwrap()
+                .exchange
+                .unwrap()
+                .message
+                .unwrap()
+                .sequence,
+            1
+        );
+        assert_eq!(
+            store
+                .pairing_exchange_network_read(node(1), &ack)
+                .unwrap()
+                .unwrap()
+                .exchange
+                .unwrap()
+                .message
+                .unwrap()
+                .sequence,
+            2
+        );
         assert_eq!(fs::read(&store.path).unwrap(), disk);
-        assert_eq!(store.pairing_request(extra).unwrap().status.unwrap().state, State::Rejected);
+        assert_eq!(
+            store.pairing_request(extra).unwrap().status.unwrap().state,
+            State::Rejected
+        );
     }
 }

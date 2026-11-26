@@ -39,12 +39,14 @@ pub enum Source {
 /// asset that gets installed must match the binary doing the installing, and a
 /// runtime lookup could disagree with the compile that produced it.
 pub fn target_triple() -> Result<&'static str> {
-    Ok(match (cfg!(target_os = "macos"), cfg!(target_arch = "aarch64")) {
-        (true, true) => "aarch64-apple-darwin",
-        (false, true) => "aarch64-unknown-linux-gnu",
-        (false, false) => "x86_64-unknown-linux-gnu",
-        (true, false) => bail!("fabric publishes no release for this platform"),
-    })
+    Ok(
+        match (cfg!(target_os = "macos"), cfg!(target_arch = "aarch64")) {
+            (true, true) => "aarch64-apple-darwin",
+            (false, true) => "aarch64-unknown-linux-gnu",
+            (false, false) => "x86_64-unknown-linux-gnu",
+            (true, false) => bail!("fabric publishes no release for this platform"),
+        },
+    )
 }
 
 pub fn asset_name(target: &str) -> String {
@@ -320,9 +322,7 @@ fn version_for_tag_commit(tag: &str, commit: &str) -> Result<String> {
         release_commit(version)?;
         return Ok(version.to_string());
     }
-    if !(7..=40).contains(&commit.len())
-        || !commit.bytes().all(|byte| byte.is_ascii_hexdigit())
-    {
+    if !(7..=40).contains(&commit.len()) || !commit.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         bail!("the release tag did not resolve to a Git commit: {commit}");
     }
     Ok(format!("{version}+{}", &commit[..7]))
@@ -621,7 +621,14 @@ fn managed_binary_path_from_service_manager() -> Option<PathBuf> {
 #[cfg(target_os = "linux")]
 fn managed_binary_path_from_service_manager() -> Option<PathBuf> {
     let out = std::process::Command::new("systemctl")
-        .args(["--user", "show", "-p", "ExecStart", "--value", "fabric.service"])
+        .args([
+            "--user",
+            "show",
+            "-p",
+            "ExecStart",
+            "--value",
+            "fabric.service",
+        ])
         .output()
         .ok()?;
     if !out.status.success() {
@@ -825,12 +832,11 @@ pub fn newest_rollback(path: &Path) -> Result<Option<PathBuf>> {
     let dir = path.parent().context("no directory to search")?;
     let prefix = format!(
         "{}.rollback-",
-        path.file_name()
-            .context("no file name")?
-            .to_string_lossy()
+        path.file_name().context("no file name")?.to_string_lossy()
     );
     let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
-    for entry in std::fs::read_dir(dir).with_context(|| format!("failed to read {}", dir.display()))?
+    for entry in
+        std::fs::read_dir(dir).with_context(|| format!("failed to read {}", dir.display()))?
     {
         let entry = entry?;
         if !entry.file_name().to_string_lossy().starts_with(&prefix) {
@@ -863,9 +869,8 @@ fn remove_with_rollback(path: &Path, stamp: &str) -> Result<PathBuf> {
             .to_string_lossy()
     ));
     if path.exists() {
-        std::fs::rename(path, &rollback).with_context(|| {
-            format!("failed to preserve {} before removing it", path.display())
-        })?;
+        std::fs::rename(path, &rollback)
+            .with_context(|| format!("failed to preserve {} before removing it", path.display()))?;
     }
     Ok(rollback)
 }
@@ -890,7 +895,9 @@ fn new_update_generation() -> String {
 
 fn write_update_generation(home: &crate::config::FabricHome, generation: &str) -> Result<()> {
     let path = update_generation_path(home);
-    let parent = path.parent().context("the generation file has no directory")?;
+    let parent = path
+        .parent()
+        .context("the generation file has no directory")?;
     std::fs::create_dir_all(parent)
         .with_context(|| format!("failed to create {}", parent.display()))?;
     let temporary = parent.join(format!(".{UPDATE_GENERATION_FILE}-{}", std::process::id()));
@@ -1014,12 +1021,8 @@ fn restore_rollback_binaries(installed_path: &Path, rollback: &Path) -> Result<b
         None
     };
     let previous_companion = match staged_companion {
-        Some(staged) => {
-            commit_staged(&staged, &companion_path, &stamp)?
-        }
-        None => {
-            remove_with_rollback(&companion_path, &stamp)?
-        }
+        Some(staged) => commit_staged(&staged, &companion_path, &stamp)?,
+        None => remove_with_rollback(&companion_path, &stamp)?,
     };
     if let Err(error) = commit_staged(&staged, &installed_path, &stamp) {
         restore_after_pair_commit_failure(&companion_path, &previous_companion)?;
@@ -2006,12 +2009,7 @@ async fn roll_back(
 }
 
 /// Re-render the unit and restart, unless told not to.
-fn recovery_command(
-    home: &Path,
-    rollback: &Path,
-    generation: &str,
-    expect: &str,
-) -> String {
+fn recovery_command(home: &Path, rollback: &Path, generation: &str, expect: &str) -> String {
     [
         rollback.display().to_string(),
         "--home".into(),
@@ -2034,8 +2032,7 @@ fn recovery_command(
 fn shell_word(word: &str) -> String {
     if !word.is_empty()
         && word.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric()
-                || matches!(byte, b'/' | b'.' | b'_' | b'-' | b'+' | b':')
+            byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'_' | b'-' | b'+' | b':')
         })
     {
         return word.to_string();
@@ -2628,8 +2625,12 @@ mod tests {
     #[test]
     fn naming_two_sources_at_once_is_refused() {
         assert!(
-            resolve_source(Some("v0.2.0".into()), Some("file:///f".into()), Some(HASH.into()))
-                .is_err(),
+            resolve_source(
+                Some("v0.2.0".into()),
+                Some("file:///f".into()),
+                Some(HASH.into())
+            )
+            .is_err(),
             "--tag and --url name different artifacts and must not combine"
         );
     }
@@ -2663,7 +2664,10 @@ mod tests {
     fn a_checksum_mismatch_is_an_error_that_names_both_sides() {
         let error = verify_sha256(b"not the release", HASH).expect_err("a mismatch was accepted");
         let message = format!("{error}");
-        assert!(message.contains(HASH), "the expected hash is missing: {message}");
+        assert!(
+            message.contains(HASH),
+            "the expected hash is missing: {message}"
+        );
         assert!(
             message.contains("nothing was installed"),
             "a mismatch must say that it changed nothing: {message}"
@@ -2730,8 +2734,7 @@ mod tests {
         tar.extend_from_slice(&[0u8; 1024]);
 
         use std::io::Write;
-        let mut encoder =
-            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         encoder.write_all(&tar).unwrap();
         encoder.finish().unwrap()
     }
@@ -2794,8 +2797,7 @@ mod tests {
     #[test]
     fn a_suffix_free_tag_names_the_tagged_commit_build() {
         assert_eq!(
-            version_for_tag_commit("v0.2.5", "4dc0cac80674c3996dd546b5979e59b5b0316773")
-                .unwrap(),
+            version_for_tag_commit("v0.2.5", "4dc0cac80674c3996dd546b5979e59b5b0316773").unwrap(),
             "0.2.5+4dc0cac"
         );
     }
@@ -2803,9 +2805,7 @@ mod tests {
     #[tokio::test]
     async fn a_commit_suffixed_tag_keeps_its_exact_version() {
         assert_eq!(
-            expected_version_for_tag("v0.2.4+9b425d6")
-                .await
-                .unwrap(),
+            expected_version_for_tag("v0.2.4+9b425d6").await.unwrap(),
             "0.2.4+9b425d6"
         );
     }
@@ -3034,7 +3034,10 @@ mod io_tests {
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
             .filter(|name| name.starts_with(".fabric-"))
             .collect();
-        assert!(leftovers.is_empty(), "temporary files were left: {leftovers:?}");
+        assert!(
+            leftovers.is_empty(),
+            "temporary files were left: {leftovers:?}"
+        );
     }
 
     #[test]
@@ -3120,10 +3123,7 @@ mod supervisor_tests {
         true
     }
 
-    fn real_pair_fixture(
-        dir: &Path,
-        test_name: &str,
-    ) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+    fn real_pair_fixture(dir: &Path, test_name: &str) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
         let installed = dir.join("fabric");
         let companion = dir.join("fabric-sync");
         let rollback = dir.join("fabric.rollback-real");
@@ -3320,22 +3320,12 @@ mod supervisor_tests {
                 Ok(())
             },
             |restored, companion_exists| {
-                let spec = crate::service::ServiceSpec::new(
-                    restored,
-                    home.root(),
-                    false,
-                    false,
-                    None,
-                )?;
-                let systemd = crate::service::rollback_systemd_definitions(
-                    &spec,
-                    companion_exists,
-                )?;
-                let launchd = crate::service::rollback_launchd_definitions(
-                    &home,
-                    &spec,
-                    companion_exists,
-                )?;
+                let spec =
+                    crate::service::ServiceSpec::new(restored, home.root(), false, false, None)?;
+                let systemd =
+                    crate::service::rollback_systemd_definitions(&spec, companion_exists)?;
+                let launchd =
+                    crate::service::rollback_launchd_definitions(&home, &spec, companion_exists)?;
                 assert!(systemd.companion.is_none());
                 assert!(launchd.companion.is_none());
                 std::fs::write(&main_definition, systemd.main)?;
@@ -3347,7 +3337,10 @@ mod supervisor_tests {
 
         assert!(!companion_restored);
         assert_eq!(std::fs::read(&installed).unwrap(), expected);
-        assert!(!companion.exists(), "the new companion binary survived rollback");
+        assert!(
+            !companion.exists(),
+            "the new companion binary survived rollback"
+        );
         assert!(
             !companion_definition.exists(),
             "the new companion service survived rollback"
@@ -3376,13 +3369,8 @@ mod supervisor_tests {
         executable(&rollback, "#!/bin/sh\n# old main\nexit 0\n");
         executable(&companion_rollback, "#!/bin/sh\n# old companion\nexit 0\n");
 
-        let companion_restored = restore_rollback_machine(
-            &installed,
-            &rollback,
-            |_| Ok(()),
-            |_, _| Ok(()),
-        )
-        .unwrap();
+        let companion_restored =
+            restore_rollback_machine(&installed, &rollback, |_| Ok(()), |_, _| Ok(())).unwrap();
 
         assert!(companion_restored);
         assert_eq!(
@@ -3767,9 +3755,7 @@ mod supervisor_failure_tests {
                     max_dial_handlers: 32,
                     dial_restore_failures: Vec::new(),
                 };
-                let _ = stream
-                    .write_all(&serde_json::to_vec(&reply).unwrap())
-                    .await;
+                let _ = stream.write_all(&serde_json::to_vec(&reply).unwrap()).await;
                 let _ = stream.shutdown().await;
             }
         });

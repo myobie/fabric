@@ -468,10 +468,12 @@ pub struct DaemonState {
     peer_book: Arc<RwLock<PeerBook>>,
     expiry_policy: RwLock<PeerBook>,
     #[cfg(test)]
-    expiry_sweep_pause: std::sync::Mutex<Option<(
-        tokio::sync::oneshot::Sender<()>,
-        tokio::sync::oneshot::Receiver<()>,
-    )>>,
+    expiry_sweep_pause: std::sync::Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
     policy_update: Arc<Mutex<()>>,
     runtime_peers: Option<Arc<std::sync::Mutex<crate::runtime_peers::RuntimePeers>>>,
     pairing_gate: Arc<pairing::Gate>,
@@ -755,12 +757,16 @@ enum Exposure {
 impl Exposure {
     fn persisted(&self) -> bool {
         match self {
-            Self::Socket { persist, .. } | Self::Tcp { persist, .. } | Self::Exec { persist, .. } => *persist,
+            Self::Socket { persist, .. }
+            | Self::Tcp { persist, .. }
+            | Self::Exec { persist, .. } => *persist,
         }
     }
     fn to_server_target(&self, peer: &PeerIdentity) -> tunnel::ServerTarget {
         match self {
-            Self::Socket { path, peer_header, .. } => tunnel::ServerTarget::UnixSocket {
+            Self::Socket {
+                path, peer_header, ..
+            } => tunnel::ServerTarget::UnixSocket {
                 path: path.clone(),
                 header: peer_header.then(|| peer_header_line(peer)),
             },
@@ -780,7 +786,12 @@ fn load_persisted_exposures(
     let mut exposures = HashMap::new();
     let config = FabricConfig::load(home)?;
     let inherited = crate::identity::inherited_exposures(home)?;
-    for (expose, persist) in config.exposes().iter().map(|entry| (entry, true)).chain(inherited.iter().map(|entry| (entry, false))) {
+    for (expose, persist) in config
+        .exposes()
+        .iter()
+        .map(|entry| (entry, true))
+        .chain(inherited.iter().map(|entry| (entry, false)))
+    {
         let alpn = validate_protocol(&expose.protocol)?;
         if matches_reserved_alpn(services, &alpn) {
             bail!(
@@ -805,7 +816,10 @@ fn load_persisted_exposures(
             }
             PersistedExposeTarget::Tcp { addr } => {
                 validate_tcp_addr(addr)?;
-                Exposure::Tcp { addr: addr.clone(), persist }
+                Exposure::Tcp {
+                    addr: addr.clone(),
+                    persist,
+                }
             }
             PersistedExposeTarget::Exec { argv, max_children } => {
                 if argv.is_empty() {
@@ -3604,8 +3618,12 @@ async fn serve(state: Arc<DaemonState>) -> Result<()> {
     // Cancellation stops future sweeps but never drops an in-flight durable commit.
     // The existing policy drain owns its shutdown barrier.
     let _pairing_expiry = tokio::spawn(pairing::expire_loop(state.clone()));
-    let _runtime_peer_expiry = tokio::spawn(runtime_control::runtime_peer_expiry_loop(state.clone()));
-    let _retired_keys = tokio::spawn(crate::identity::retired_key_cleanup(state.home.clone(), state.cancel.clone()));
+    let _runtime_peer_expiry =
+        tokio::spawn(runtime_control::runtime_peer_expiry_loop(state.clone()));
+    let _retired_keys = tokio::spawn(crate::identity::retired_key_cleanup(
+        state.home.clone(),
+        state.cancel.clone(),
+    ));
 
     let result = tokio::select! {
         result = run_control_socket(control_listener, state.clone()) => result,
@@ -4526,28 +4544,47 @@ async fn process_control_request(
         },
         ControlRequest::IdentitySnapshot { current, next } => {
             if state.id() != current {
-                return Err(FabricError::new(ErrorCode::IdentityMismatch, "running daemon identity does not match activation guard").into());
+                return Err(FabricError::new(
+                    ErrorCode::IdentityMismatch,
+                    "running daemon identity does not match activation guard",
+                )
+                .into());
             }
             let mut handoff = state.exposure_update.lock().await;
             let exposures = state.exposures.read().await;
             let mut snapshot = Vec::with_capacity(exposures.len());
             for (alpn, exposure) in exposures.iter() {
-                if exposure.persisted() { continue; }
+                if exposure.persisted() {
+                    continue;
+                }
                 let protocol = String::from_utf8(alpn.clone())?;
                 snapshot.push(match exposure {
-                    Exposure::Socket { path, peer_header, .. } => PersistedExpose::socket(protocol, path.clone(), *peer_header),
+                    Exposure::Socket {
+                        path, peer_header, ..
+                    } => PersistedExpose::socket(protocol, path.clone(), *peer_header),
                     Exposure::Tcp { addr, .. } => PersistedExpose::tcp(protocol, addr.clone()),
-                    Exposure::Exec { argv, limit, .. } => PersistedExpose::exec(protocol, argv.clone(), limit.max_children()),
+                    Exposure::Exec { argv, limit, .. } => {
+                        PersistedExpose::exec(protocol, argv.clone(), limit.max_children())
+                    }
                 });
             }
             let home = state.home.clone();
-            tokio::task::spawn_blocking(move || crate::identity::write_runtime_snapshot(&home, next, snapshot)).await??;
+            tokio::task::spawn_blocking(move || {
+                crate::identity::write_runtime_snapshot(&home, next, snapshot)
+            })
+            .await??;
             *handoff = true;
-            ControlResponse::IdentitySnapshot { runtime_peers: state.runtime_peers.is_some() }
+            ControlResponse::IdentitySnapshot {
+                runtime_peers: state.runtime_peers.is_some(),
+            }
         }
         ControlRequest::IdentityAbort { current } => {
             if state.id() != current {
-                return Err(FabricError::new(ErrorCode::IdentityMismatch, "running daemon identity changed; cannot abort its handoff").into());
+                return Err(FabricError::new(
+                    ErrorCode::IdentityMismatch,
+                    "running daemon identity changed; cannot abort its handoff",
+                )
+                .into());
             }
             let mut handoff = state.exposure_update.lock().await;
             crate::identity::discard_runtime_snapshot(&state.home)?;
@@ -4924,8 +4961,7 @@ struct IncomingIdentity {
 
 impl IncomingIdentity {
     fn backoff_key(&self) -> BackoffKey {
-        if self.alpn.as_deref().map(str::as_bytes)
-            == Some(crate::runtime_peers::pairing::PAIR_ALPN)
+        if self.alpn.as_deref().map(str::as_bytes) == Some(crate::runtime_peers::pairing::PAIR_ALPN)
         {
             return BackoffKey::dial("<pairing>", crate::runtime_peers::pairing::PAIR_ALPN);
         }
@@ -5088,9 +5124,10 @@ async fn process_incoming_iroh(
         // authentication. Never read data or dispatch work before authentication.
         let restricted = accepting.into_0rtt();
         pairing::restrict_transport(&restricted);
-        let connection = tokio::time::timeout(
-            Duration::from_secs(3), restricted.handshake_completed(),
-        ).await.context("pairing handshake timed out")??;
+        let connection =
+            tokio::time::timeout(Duration::from_secs(3), restricted.handshake_completed())
+                .await
+                .context("pairing handshake timed out")??;
         identity.peer = Some(connection.remote_id().to_string());
         // Authentication must complete before capacity refusal, so the peer
         // receives an explicit application close rather than a handshake abort.
@@ -5128,7 +5165,10 @@ async fn process_incoming_iroh(
     // Flag-off already owns the ordinary permit reserved before accept().
     let _handler_permit = if state.runtime_peers.is_some() {
         let Ok(permit) = state.incoming_slots.clone().try_acquire_owned() else {
-            connection.close(VarInt::from_u32(503), b"incoming handler capacity exhausted");
+            connection.close(
+                VarInt::from_u32(503),
+                b"incoming handler capacity exhausted",
+            );
             return Ok(());
         };
         drop(handshake_permit);
@@ -10259,26 +10299,39 @@ mod tests {
         assert!(state.runtime_peers.is_none());
         // The accept loop already owns one ordinary slot. Reserve the rest,
         // then let its one pending accept become a long-lived trusted handler.
-        let slots = state.incoming_slots.clone()
-            .acquire_many_owned((MAX_INCOMING_HANDLERS - 1) as u32).await?;
+        let slots = state
+            .incoming_slots
+            .clone()
+            .acquire_many_owned((MAX_INCOMING_HANDLERS - 1) as u32)
+            .await?;
         let connection = tokio::time::timeout(
-            Duration::from_secs(3), trusted.connect(server.addr(), BUILTIN_ECHO_ALPN),
-        ).await??;
+            Duration::from_secs(3),
+            trusted.connect(server.addr(), BUILTIN_ECHO_ALPN),
+        )
+        .await??;
         let (mut send, mut recv) = connection.open_bi().await?;
         send.write_all(b"queued").await?;
         assert_eq!(state.incoming_slots.available_permits(), 0);
-        assert_eq!(state.handshake_slots.available_permits(), MAX_INCOMING_HANDLERS);
+        assert_eq!(
+            state.handshake_slots.available_permits(),
+            MAX_INCOMING_HANDLERS
+        );
         let next = trusted.connect(server.addr(), BUILTIN_ECHO_ALPN);
         tokio::pin!(next);
-        assert!(tokio::time::timeout(Duration::from_millis(50), &mut next).await.is_err(),
-            "flag-off accepted another handshake with every ordinary slot held");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut next)
+                .await
+                .is_err(),
+            "flag-off accepted another handshake with every ordinary slot held"
+        );
         drop(slots);
         let next = tokio::time::timeout(Duration::from_secs(3), next).await??;
         next.close(0u32.into(), b"done");
         send.finish()?;
-        assert_eq!(tokio::time::timeout(
-            Duration::from_secs(3), recv.read_to_end(16),
-        ).await??, b"queued");
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), recv.read_to_end(16),).await??,
+            b"queued"
+        );
         connection.close(0u32.into(), b"done");
         trusted.close().await;
         server.shutdown().await?;
@@ -10290,16 +10343,21 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let home = FabricHome::new(dir.path());
         let server = FabricNode::start_with_daemon_options(
-            home.clone(), DaemonOptions {
+            home.clone(),
+            DaemonOptions {
                 runtime_peers: true,
                 ..DaemonOptions::default()
             },
-        ).await?;
+        )
+        .await?;
         let trusted = Endpoint::bind(presets::N0).await?;
         trust_test_peer(&home, &server, trusted.id(), "trusted", trusted.addr()).await?;
         let state = server.state();
-        let _slots = state.incoming_slots.clone()
-            .acquire_many_owned(MAX_INCOMING_HANDLERS as u32).await?;
+        let _slots = state
+            .incoming_slots
+            .clone()
+            .acquire_many_owned(MAX_INCOMING_HANDLERS as u32)
+            .await?;
         let mut attempts = tokio::task::JoinSet::new();
         for _ in 0..(MAX_INCOMING_HANDLERS * 2) {
             let trusted = trusted.clone();
@@ -10316,17 +10374,22 @@ mod tests {
                 result??;
             }
             Ok::<_, anyhow::Error>(())
-        }).await??;
+        })
+        .await??;
         // All ordinary connections were refused, not parked holding handshakes.
         // Only the loop's pending accept can retain a handshake slot.
         let _barrier = tokio::time::timeout(
-            Duration::from_secs(3), state.handshake_slots.clone()
+            Duration::from_secs(3),
+            state
+                .handshake_slots
+                .clone()
                 .acquire_many_owned((MAX_INCOMING_HANDLERS - 1) as u32),
-        ).await??;
+        )
+        .await??;
         // Pairing must still be accepted while ordinary capacity remains zero.
-        let pairing = trusted.connect(
-            server.addr(), crate::runtime_peers::pairing::PAIR_ALPN,
-        ).await?;
+        let pairing = trusted
+            .connect(server.addr(), crate::runtime_peers::pairing::PAIR_ALPN)
+            .await?;
         pairing.close(0u32.into(), b"done");
         trusted.close().await;
         server.shutdown().await?;
@@ -10336,24 +10399,34 @@ mod tests {
     #[tokio::test]
     async fn rotating_pairing_identities_share_one_failure_record() {
         let backoff = FailureBackoff::new(
-            INCOMING_FAILURE_INITIAL_BACKOFF, INCOMING_FAILURE_MAX_BACKOFF,
+            INCOMING_FAILURE_INITIAL_BACKOFF,
+            INCOMING_FAILURE_MAX_BACKOFF,
             FAILURE_LOG_INTERVAL,
         );
         for seed in 0..64u8 {
             let identity = IncomingIdentity {
-                alpn: Some(String::from_utf8_lossy(
-                    crate::runtime_peers::pairing::PAIR_ALPN,
-                ).into_owned()),
-                peer: Some(iroh::SecretKey::from_bytes(&[seed; 32]).public().to_string()),
+                alpn: Some(
+                    String::from_utf8_lossy(crate::runtime_peers::pairing::PAIR_ALPN).into_owned(),
+                ),
+                peer: Some(
+                    iroh::SecretKey::from_bytes(&[seed; 32])
+                        .public()
+                        .to_string(),
+                ),
             };
-            backoff.record_failure_for_diagnostics(
-                &identity.backoff_key(), "test pairing failure", &"refused",
-            ).await;
+            backoff
+                .record_failure_for_diagnostics(
+                    &identity.backoff_key(),
+                    "test pairing failure",
+                    &"refused",
+                )
+                .await;
         }
         let records = backoff.states.lock().await;
         assert_eq!(records.len(), 1);
         assert!(records.contains_key(&BackoffKey::dial(
-            "<pairing>", crate::runtime_peers::pairing::PAIR_ALPN,
+            "<pairing>",
+            crate::runtime_peers::pairing::PAIR_ALPN,
         )));
     }
 
@@ -10376,9 +10449,15 @@ mod tests {
         // without credentials intentionally expire after three seconds and
         // cannot serve as stable capacity leases on slow CI runners.
         let _connection_capacity = state.pairing_gate.reserve_connection_capacity_for_test();
-        let _handler_capacity = state.pairing_slots.clone()
-            .acquire_many_owned(pairing::MAX_CONNECTIONS as u32).await?;
-        assert_eq!(state.incoming_slots.available_permits(), MAX_INCOMING_HANDLERS);
+        let _handler_capacity = state
+            .pairing_slots
+            .clone()
+            .acquire_many_owned(pairing::MAX_CONNECTIONS as u32)
+            .await?;
+        assert_eq!(
+            state.incoming_slots.available_permits(),
+            MAX_INCOMING_HANDLERS
+        );
         // Trusted work must proceed while both pairing pools remain saturated.
         tokio::time::timeout(Duration::from_secs(3), async {
             let connection = trusted.connect(server.addr(), BUILTIN_ECHO_ALPN).await?;
@@ -10407,11 +10486,13 @@ mod tests {
         let server_dir = tempfile::tempdir()?;
         let server_home = FabricHome::new(server_dir.path());
         let server = FabricNode::start_with_daemon_options(
-            server_home.clone(), DaemonOptions {
+            server_home.clone(),
+            DaemonOptions {
                 runtime_peers: true,
                 ..DaemonOptions::default()
             },
-        ).await?;
+        )
+        .await?;
         let state = server.state();
 
         let intruder = Endpoint::bind(iroh::endpoint::presets::N0).await?;

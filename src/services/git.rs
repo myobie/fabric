@@ -469,7 +469,12 @@ where
     if let Some(protocol) = request.git_protocol {
         command.env("GIT_PROTOCOL", protocol);
     }
-    let mut child = match fabric_service_api::child_spawn::spawn(&format!("git {} for {peer}", request.operation.name()), command).await {
+    let mut child = match fabric_service_api::child_spawn::spawn(
+        &format!("git {} for {peer}", request.operation.name()),
+        command,
+    )
+    .await
+    {
         Ok(child) => child,
         Err(error) => {
             write_json(

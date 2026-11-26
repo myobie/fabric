@@ -282,7 +282,10 @@ async fn a_staged_file_does_not_reach_a_peer_until_published() -> Result<()> {
         wait_for_file(&b_bus.join("control-one.md"), b"crosses").await,
         "the control file did not cross, so this window proves nothing"
     );
-    assert!(!b_bus.join("draft.md").exists(), "the staged file reached the peer");
+    assert!(
+        !b_bus.join("draft.md").exists(),
+        "the staged file reached the peer"
+    );
     assert_stays_missing(&b_bus.join("draft.md")).await;
 
     // Restart A with the file still staged. Nothing may publish it.
@@ -318,7 +321,8 @@ async fn a_staged_file_does_not_reach_a_peer_until_published() -> Result<()> {
             .collect(),
         force: false,
     };
-    let ControlResponse::SyncPublished { files: published } = send_control(&a_home, request).await?
+    let ControlResponse::SyncPublished { files: published } =
+        send_control(&a_home, request).await?
     else {
         anyhow::bail!("unexpected response to SyncPublish");
     };
@@ -330,7 +334,10 @@ async fn a_staged_file_does_not_reach_a_peer_until_published() -> Result<()> {
         wait_for_file(&b_bus.join("draft.md"), b"held").await,
         "the published file did not reach the peer"
     );
-    assert!(!staged.staged_path.exists(), "a published file must leave the staging tree");
+    assert!(
+        !staged.staged_path.exists(),
+        "a published file must leave the staging tree"
+    );
 
     node_b.shutdown().await?;
     node_a.shutdown().await?;

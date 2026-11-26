@@ -62,7 +62,10 @@ impl RuntimePeers {
         };
         if let Some(prior) = self.stored.pairing.iter().filter(retained).find(|attempt| {
             attempt.owner == owner
-                && attempt.status.completion.as_ref()
+                && attempt
+                    .status
+                    .completion
+                    .as_ref()
                     .is_some_and(|r| r.request_id == request_id)
         }) {
             if prior.status.attempt_id != attempt_id
@@ -140,7 +143,6 @@ impl RuntimePeers {
         })
     }
 
-
     pub(crate) fn prepare_pairing_confirmation(
         &mut self,
         request: &ConfirmRequest,
@@ -180,13 +182,18 @@ impl RuntimePeers {
                 )
                 .into());
             }
-            if next.records.iter().any(|record| record.peer.id == request.expected_node_id)
-                || self.static_input.book.peers().iter()
+            if next
+                .records
+                .iter()
+                .any(|record| record.peer.id == request.expected_node_id)
+                || self
+                    .static_input
+                    .book
+                    .peers()
+                    .iter()
                     .any(|peer| peer.id == request.expected_node_id)
             {
-                return Err(invalid(
-                    "pairing cannot confirm an already trusted NodeID",
-                ));
+                return Err(invalid("pairing cannot confirm an already trusted NodeID"));
             }
             if next.records.len() >= MAX_RECORDS {
                 return Err(invalid(
@@ -217,7 +224,11 @@ impl RuntimePeers {
             book,
             replay,
             replay_reply: if replay {
-                Some(self.pairing_attempt_reply_at(&request.owner, &request.attempt_id, timestamp)?)
+                Some(self.pairing_attempt_reply_at(
+                    &request.owner,
+                    &request.attempt_id,
+                    timestamp,
+                )?)
             } else {
                 None
             },
@@ -875,12 +886,21 @@ mod tests {
             let mut request = pending(&mut store, "static-conflict", t);
             fs::write(
                 &store.static_input.path,
-                format!("format = 2\n[[peers]]\nid = \"{}\"\n{fields}allow = [\"residual\"]\n", node(1)),
-            ).unwrap();
-            store.reload_static(StaticInput::load(&FabricHome::new(dir.path())).unwrap()).unwrap();
+                format!(
+                    "format = 2\n[[peers]]\nid = \"{}\"\n{fields}allow = [\"residual\"]\n",
+                    node(1)
+                ),
+            )
+            .unwrap();
+            store
+                .reload_static(StaticInput::load(&FabricHome::new(dir.path())).unwrap())
+                .unwrap();
             request.expected_policy_revision = store.stored.revision;
             let disk = fs::read(&store.path).unwrap();
-            let error = store.prepare_pairing_confirmation_at(&request, t).err().unwrap();
+            let error = store
+                .prepare_pairing_confirmation_at(&request, t)
+                .err()
+                .unwrap();
             assert!(error.to_string().contains("already trusted"));
             assert_eq!(fs::read(&store.path).unwrap(), disk);
             assert!(store.stored.records.is_empty());
@@ -923,23 +943,46 @@ mod tests {
             let replay = if first_confirm {
                 store.reject_pairing_at(&reject(&second), t + 1).unwrap()
             } else {
-                let prepared = store.prepare_pairing_confirmation_at(&second, t + 1).unwrap();
+                let prepared = store
+                    .prepare_pairing_confirmation_at(&second, t + 1)
+                    .unwrap();
                 assert!(prepared.replay);
-                assert_eq!(prepared.replay_reply.as_ref().unwrap().status.as_ref()
-                    .unwrap().completion.as_ref(), Some(&second_receipt));
-                store.commit_pairing_confirmation_at(prepared, t + 1).unwrap()
+                assert_eq!(
+                    prepared
+                        .replay_reply
+                        .as_ref()
+                        .unwrap()
+                        .status
+                        .as_ref()
+                        .unwrap()
+                        .completion
+                        .as_ref(),
+                    Some(&second_receipt)
+                );
+                store
+                    .commit_pairing_confirmation_at(prepared, t + 1)
+                    .unwrap()
             };
-            assert_eq!(replay.status.unwrap().completion.as_ref(), Some(&second_receipt));
+            assert_eq!(
+                replay.status.unwrap().completion.as_ref(),
+                Some(&second_receipt)
+            );
             assert_eq!(fs::read(&store.path).unwrap(), disk);
             let first_replay = if first_confirm {
                 confirm(&mut store, &first, t + 1)
             } else {
                 store.reject_pairing_at(&reject(&first), t + 1).unwrap()
             };
-            assert_eq!(first_replay.status.unwrap().completion.unwrap().attempt_id, first.attempt_id);
+            assert_eq!(
+                first_replay.status.unwrap().completion.unwrap().attempt_id,
+                first.attempt_id
+            );
             let mut wrong_owner = first.clone();
             wrong_owner.owner = "unrelated".into();
-            let error = store.prepare_pairing_confirmation_at(&wrong_owner, t + 1).err().unwrap();
+            let error = store
+                .prepare_pairing_confirmation_at(&wrong_owner, t + 1)
+                .err()
+                .unwrap();
             assert_ne!(crate::error::code_of(&error), ErrorCode::RequestIdConflict);
         }
     }

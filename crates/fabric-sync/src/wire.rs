@@ -730,9 +730,12 @@ mod tests {
     async fn a_stalled_cursor_grows_the_payload_and_the_fallback_counter_stays_zero() {
         let node = Arc::new(Mutex::new(SyncNode::new(author(1))));
         for i in 0..200 {
-            node.lock()
-                .await
-                .local_write(&format!("f{i:03}.md"), format!("body {i}").as_bytes(), 0, 0);
+            node.lock().await.local_write(
+                &format!("f{i:03}.md"),
+                format!("body {i}").as_bytes(),
+                0,
+                0,
+            );
         }
 
         // One clean exchange first, so a cursor exists to stall.
@@ -745,7 +748,9 @@ mod tests {
                 run_client(client_end, for_client, "cat", "peer-under-test").await
             });
 
-            let hello_frame = read_len_bytes(&mut server_end, MAX_JSON_FRAME).await.unwrap();
+            let hello_frame = read_len_bytes(&mut server_end, MAX_JSON_FRAME)
+                .await
+                .unwrap();
             let hello: HelloHeader = serde_json::from_slice(&hello_frame).unwrap();
             sizes.push(hello.manifest.len());
 
@@ -782,7 +787,9 @@ mod tests {
                 server_end.read_exact(&mut hash).await.unwrap();
                 let _ = read_len_bytes(&mut server_end, MAX_BLOB).await.unwrap();
             }
-            let _landed = read_len_bytes(&mut server_end, MAX_JSON_FRAME).await.unwrap();
+            let _landed = read_len_bytes(&mut server_end, MAX_JSON_FRAME)
+                .await
+                .unwrap();
             write_u32(&mut server_end, 1).await.unwrap();
             server_end.flush().await.unwrap();
 
@@ -913,7 +920,9 @@ mod tests {
             .unwrap();
         client_end.flush().await.unwrap();
 
-        let reply_frame = read_len_bytes(&mut client_end, MAX_JSON_FRAME).await.unwrap();
+        let reply_frame = read_len_bytes(&mut client_end, MAX_JSON_FRAME)
+            .await
+            .unwrap();
         let reply: ReplyHeader = serde_json::from_slice(&reply_frame).unwrap();
         assert!(!reply.digest.is_empty(), "the responder reported no digest");
         // Consume the responder's content bundle. Converged, so it is empty.
@@ -987,7 +996,9 @@ mod tests {
         });
 
         // Read the Hello, then move the initiator before answering.
-        let hello_frame = read_len_bytes(&mut server_end, MAX_JSON_FRAME).await.unwrap();
+        let hello_frame = read_len_bytes(&mut server_end, MAX_JSON_FRAME)
+            .await
+            .unwrap();
         let hello: HelloHeader = serde_json::from_slice(&hello_frame).unwrap();
         let moved_to = {
             let mut node = client_node.lock().await;
@@ -1020,7 +1031,9 @@ mod tests {
             server_end.read_exact(&mut hash).await.unwrap();
             let _ = read_len_bytes(&mut server_end, MAX_BLOB).await.unwrap();
         }
-        let _landed = read_len_bytes(&mut server_end, MAX_JSON_FRAME).await.unwrap();
+        let _landed = read_len_bytes(&mut server_end, MAX_JSON_FRAME)
+            .await
+            .unwrap();
         write_u32(&mut server_end, 1).await.unwrap();
         server_end.flush().await.unwrap();
 
@@ -1069,7 +1082,9 @@ mod tests {
             })
             .await
         });
-        let client = run_client(client_end, a.clone(), "cat", "test-server").await.unwrap();
+        let client = run_client(client_end, a.clone(), "cat", "test-server")
+            .await
+            .unwrap();
         let (name, _server_stats, ()) = server.await.unwrap().unwrap();
         assert_eq!(name, "cat");
         assert!(!client.is_noop());
@@ -1093,7 +1108,9 @@ mod tests {
             let srv = tokio::spawn(async move {
                 run_server(s, "test-peer", move |_| async move { Ok(Some((b2, ()))) }).await
             });
-            run_client(c, a.clone(), "cat", "test-server").await.unwrap();
+            run_client(c, a.clone(), "cat", "test-server")
+                .await
+                .unwrap();
             srv.await.unwrap().unwrap();
         }
         // Second session after convergence transfers no content.
@@ -1102,7 +1119,9 @@ mod tests {
         let srv = tokio::spawn(async move {
             run_server(s, "test-peer", move |_| async move { Ok(Some((b2, ()))) }).await
         });
-        let stats = run_client(c, a.clone(), "cat", "test-server").await.unwrap();
+        let stats = run_client(c, a.clone(), "cat", "test-server")
+            .await
+            .unwrap();
         srv.await.unwrap().unwrap();
         assert_eq!(
             stats.bytes, 0,
@@ -1124,7 +1143,9 @@ mod tests {
         let srv = tokio::spawn(async move {
             run_server(s, "test-peer", move |_| async move { Ok(Some((b2, ()))) }).await
         });
-        run_client(c, a.clone(), "cat", "test-server").await.unwrap();
+        run_client(c, a.clone(), "cat", "test-server")
+            .await
+            .unwrap();
         srv.await.unwrap().unwrap();
 
         let folder = b.lock().await.folder_state();
@@ -1143,7 +1164,12 @@ mod tests {
         let reconcile = |a: Arc<Mutex<SyncNode>>, b: Arc<Mutex<SyncNode>>| async move {
             let (client, server) = tokio::io::duplex(1 << 20);
             let task = tokio::spawn(async move {
-                run_server(server, "test-peer", move |_| async move { Ok(Some((b, ()))) }).await
+                run_server(
+                    server,
+                    "test-peer",
+                    move |_| async move { Ok(Some((b, ()))) },
+                )
+                .await
             });
             let client_stats = run_client(client, a, "bus", "test-server").await.unwrap();
             let (_, server_stats, ()) = task.await.unwrap().unwrap();
@@ -1178,10 +1204,7 @@ mod wire_cost_tests {
         super::super::manifest::Author([n; 32])
     }
 
-    async fn reconcile_once(
-        a: Arc<Mutex<SyncNode>>,
-        b: Arc<Mutex<SyncNode>>,
-    ) -> Reconciled {
+    async fn reconcile_once(a: Arc<Mutex<SyncNode>>, b: Arc<Mutex<SyncNode>>) -> Reconciled {
         let (client_end, server_end) = tokio::io::duplex(1 << 22);
         let b_for_server = b.clone();
         let server = tokio::spawn(async move {
@@ -1215,9 +1238,7 @@ mod wire_cost_tests {
             let name = format!("file-{i:03}.md");
             a.lock().await.local_write(&name, b"x", 0, 0);
         }
-        let manifest_bytes = serde_json::to_vec(a.lock().await.manifest())
-            .unwrap()
-            .len();
+        let manifest_bytes = serde_json::to_vec(a.lock().await.manifest()).unwrap().len();
         assert!(
             manifest_bytes > 4_000,
             "the fixture manifest is only {manifest_bytes} bytes, too small to \
@@ -1264,7 +1285,10 @@ mod wire_cost_tests {
         a.lock().await.local_write("big.bin", &payload, 0, 0);
 
         let stats = reconcile_once(a, b).await;
-        assert!(stats.bytes >= payload.len(), "the content was not transferred");
+        assert!(
+            stats.bytes >= payload.len(),
+            "the content was not transferred"
+        );
         assert!(
             stats.wire_bytes >= payload.len(),
             "wire bytes {} excludes the {} byte payload",

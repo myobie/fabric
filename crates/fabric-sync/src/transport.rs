@@ -238,7 +238,9 @@ mod tests {
     #[tokio::test]
     async fn a_detached_transport_resolves_nothing_and_says_why() -> Result<()> {
         let transport = IpcSyncTransport::detached();
-        let peers = transport.peers_for(&SyncPeers::List(vec!["a".into()])).await;
+        let peers = transport
+            .peers_for(&SyncPeers::List(vec!["a".into()]))
+            .await;
         assert_eq!(peers.unresolved, vec!["a".to_string()]);
         let local = Arc::new(Mutex::new(SyncNode::new(Author([1; 32]))));
         let error = transport

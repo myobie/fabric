@@ -189,7 +189,10 @@ impl Request {
                 owner,
                 request_id,
                 expected_revision,
-                Operation::SetExpiry { node_id, expires_at },
+                Operation::SetExpiry {
+                    node_id,
+                    expires_at,
+                },
             ),
             Self::RemovePeer {
                 owner,
@@ -216,7 +219,9 @@ impl Request {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Source {
-    Static { path: PathBuf },
+    Static {
+        path: PathBuf,
+    },
     Runtime {
         owner: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -492,7 +497,8 @@ impl RuntimePeers {
             static_input: placeholder,
             fault: None,
             pairing_clock,
-            expiry_clock: expiry_clock.unwrap_or_else(|| std::sync::Arc::new(ExpiryClock::new(pairing_clock))),
+            expiry_clock: expiry_clock
+                .unwrap_or_else(|| std::sync::Arc::new(ExpiryClock::new(pairing_clock))),
             exchanges: BTreeMap::new(),
             #[cfg(test)]
             fail_directory_sync: false,
@@ -560,12 +566,20 @@ impl RuntimePeers {
             let timestamp = store.pairing_timestamp();
             changed |= pairing::recover(&mut store.stored, timestamp, restarted);
             if now() < store.stored.expiry_last_seen {
-                let deadline = store.stored.records.iter().filter_map(|record| record.expires_at)
-                    .filter_map(|deadline| u64::try_from(deadline).ok()).max().unwrap_or(0);
+                let deadline = store
+                    .stored
+                    .records
+                    .iter()
+                    .filter_map(|record| record.expires_at)
+                    .filter_map(|deadline| u64::try_from(deadline).ok())
+                    .max()
+                    .unwrap_or(0);
                 store.expiry_clock.timestamp(deadline);
             }
             loop {
-                let Some(transaction) = store.expired_transactions()?.into_iter().next() else { break; };
+                let Some(transaction) = store.expired_transactions()?.into_iter().next() else {
+                    break;
+                };
                 let prepared = store.prepare_expiry(&transaction)?;
                 store.commit(prepared, &transaction.request_id, Cancellation::empty())?;
             }
@@ -604,24 +618,42 @@ impl RuntimePeers {
                     deadline.saturating_sub(self.stored.expiry_last_seen) > MAX_EXPIRY_SECONDS
                 })
             }) {
-                return Err(unavailable("runtime expiry exceeds its persisted 600-second bound"));
+                return Err(unavailable(
+                    "runtime expiry exceeds its persisted 600-second bound",
+                ));
             }
             if record.expires_at.is_some() != record.expiry_request_id.is_some() {
-                return Err(unavailable("runtime expiry requires its reserved cancellation receipt ID"));
+                return Err(unavailable(
+                    "runtime expiry requires its reserved cancellation receipt ID",
+                ));
             }
             if let Some(request_id) = &record.expiry_request_id {
                 validate_token(request_id, "expiry_request_id")?;
-                if self.stored.receipts.iter().any(|receipt| &receipt.request_id == request_id) {
-                    return Err(unavailable("runtime expiry receipt ID is already committed"));
+                if self
+                    .stored
+                    .receipts
+                    .iter()
+                    .any(|receipt| &receipt.request_id == request_id)
+                {
+                    return Err(unavailable(
+                        "runtime expiry receipt ID is already committed",
+                    ));
                 }
             }
             if !records.insert((record.owner.clone(), record.peer.id)) {
                 return Err(unavailable("duplicate owner/node runtime record"));
             }
         }
-        let reserved = self.stored.records.iter().filter(|record| record.expires_at.is_some()).count();
+        let reserved = self
+            .stored
+            .records
+            .iter()
+            .filter(|record| record.expires_at.is_some())
+            .count();
         if self.stored.receipts.len().saturating_add(reserved) > MAX_RECEIPTS {
-            return Err(unavailable("too many retained or reserved runtime receipts"));
+            return Err(unavailable(
+                "too many retained or reserved runtime receipts",
+            ));
         }
         let mut receipts = BTreeSet::new();
         for receipt in &self.stored.receipts {
@@ -651,7 +683,10 @@ impl RuntimePeers {
         // Reconciliation is still the same daemon lifetime. Carry the original
         // monotonic anchor into recovery, before it decides whether permits expired.
         let (mut loaded, book) = Self::open_with_ended_work(
-            home, false, self.pairing_clock, Some(self.expiry_clock.clone()),
+            home,
+            false,
+            self.pairing_clock,
+            Some(self.expiry_clock.clone()),
         );
         if let Some(error) = loaded.fault.take() {
             self.fault = Some(error.clone());
@@ -730,17 +765,33 @@ impl RuntimePeers {
     fn compose(&self, stored: &Stored) -> Result<(PeerBook, Vec<EffectivePeer>)> {
         let timestamp = self.expiry_timestamp();
         let (book, views) = self.compose_at(stored, timestamp)?;
-        let deadlines: BTreeSet<_> = stored.records.iter()
-            .filter_map(|record| record.expires_at.and_then(|value| u64::try_from(value).ok()))
+        let deadlines: BTreeSet<_> = stored
+            .records
+            .iter()
+            .filter_map(|record| {
+                record
+                    .expires_at
+                    .and_then(|value| u64::try_from(value).ok())
+            })
             .collect();
-        let generations = deadlines.into_iter().map(|deadline| {
-            self.compose_at(stored, deadline)
-                .map(|(book, _)| (deadline, book.into_effective_peers()))
-        }).collect::<Result<Vec<_>>>()?;
-        Ok((book.with_expiry_generations(self.expiry_clock.clone(), generations), views))
+        let generations = deadlines
+            .into_iter()
+            .map(|deadline| {
+                self.compose_at(stored, deadline)
+                    .map(|(book, _)| (deadline, book.into_effective_peers()))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok((
+            book.with_expiry_generations(self.expiry_clock.clone(), generations),
+            views,
+        ))
     }
 
-    fn compose_at(&self, stored: &Stored, timestamp: u64) -> Result<(PeerBook, Vec<EffectivePeer>)> {
+    fn compose_at(
+        &self,
+        stored: &Stored,
+        timestamp: u64,
+    ) -> Result<(PeerBook, Vec<EffectivePeer>)> {
         let mut nodes: BTreeMap<EndpointId, Vec<(&Peer, Source)>> = BTreeMap::new();
         for peer in self.static_input.book.peers() {
             nodes.entry(peer.id).or_default().push((
@@ -829,13 +880,27 @@ impl RuntimePeers {
     }
 
     fn expiry_timestamp(&self) -> u64 {
-        self.expiry_clock.timestamp(self.stored.pairing_last_seen.max(self.stored.expiry_last_seen))
+        self.expiry_clock.timestamp(
+            self.stored
+                .pairing_last_seen
+                .max(self.stored.expiry_last_seen),
+        )
     }
 
     /// Deterministic IDs let a caller find automatic revocation receipts.
-    pub(crate) fn expiry_request_id(owner: &str, node_id: EndpointId, deadline: i64, request_id: &str) -> String {
+    pub(crate) fn expiry_request_id(
+        owner: &str,
+        node_id: EndpointId,
+        deadline: i64,
+        request_id: &str,
+    ) -> String {
         let mut digest = blake3::Hasher::new();
-        for value in [owner, &node_id.to_string(), &deadline.to_string(), request_id] {
+        for value in [
+            owner,
+            &node_id.to_string(),
+            &deadline.to_string(),
+            request_id,
+        ] {
             digest.update(&(value.len() as u64).to_le_bytes());
             digest.update(value.as_bytes());
         }
@@ -845,18 +910,25 @@ impl RuntimePeers {
     pub(crate) fn expired_transactions(&self) -> Result<Vec<Transaction>> {
         self.ensure_available()?;
         let timestamp = self.expiry_timestamp();
-        Ok(self.stored.records.iter().filter_map(|record| {
-            let deadline = record.expires_at?;
-            if u64::try_from(deadline).ok()? > timestamp {
-                return None;
-            }
-            Some(Transaction {
-                owner: record.owner.clone(),
-                request_id: record.expiry_request_id.clone()?,
-                expected_revision: self.stored.revision,
-                operations: vec![Operation::RemovePeer { node_id: record.peer.id }],
+        Ok(self
+            .stored
+            .records
+            .iter()
+            .filter_map(|record| {
+                let deadline = record.expires_at?;
+                if u64::try_from(deadline).ok()? > timestamp {
+                    return None;
+                }
+                Some(Transaction {
+                    owner: record.owner.clone(),
+                    request_id: record.expiry_request_id.clone()?,
+                    expected_revision: self.stored.revision,
+                    operations: vec![Operation::RemovePeer {
+                        node_id: record.peer.id,
+                    }],
+                })
             })
-        }).collect())
+            .collect())
     }
     pub fn prepare(&self, tx: &Transaction) -> Result<Prepared> {
         self.prepare_transaction(tx, false)
@@ -871,17 +943,27 @@ impl RuntimePeers {
         validate_token(&tx.owner, "owner")?;
         validate_token(&tx.request_id, "request_id")?;
         if tx.request_id.starts_with("expiry:") != automatic_expiry {
-            return Err(invalid("the expiry: request_id prefix is reserved for automatic expiry"));
+            return Err(invalid(
+                "the expiry: request_id prefix is reserved for automatic expiry",
+            ));
         }
-        if let Some(record) = self.stored.records.iter().find(|record| {
-            record.expiry_request_id.as_deref() == Some(tx.request_id.as_str())
-        }) {
-            let due = record.expires_at.and_then(|deadline| u64::try_from(deadline).ok())
+        if let Some(record) = self
+            .stored
+            .records
+            .iter()
+            .find(|record| record.expiry_request_id.as_deref() == Some(tx.request_id.as_str()))
+        {
+            let due = record
+                .expires_at
+                .and_then(|deadline| u64::try_from(deadline).ok())
                 .is_some_and(|deadline| deadline <= self.expiry_timestamp());
-            if !due || record.owner != tx.owner || !matches!(
-                tx.operations.as_slice(),
-                [Operation::RemovePeer { node_id }] if *node_id == record.peer.id
-            ) {
+            if !due
+                || record.owner != tx.owner
+                || !matches!(
+                    tx.operations.as_slice(),
+                    [Operation::RemovePeer { node_id }] if *node_id == record.peer.id
+                )
+            {
                 return Err(invalid("request_id is reserved for automatic expiry"));
             }
         }
@@ -1019,7 +1101,12 @@ impl RuntimePeers {
                             return Err(invalid("expires_at must be within the next 600 seconds"));
                         }
                         record.expires_at = Some(*expires_at);
-                        record.expiry_request_id = Some(Self::expiry_request_id(&tx.owner, id, *expires_at, &tx.request_id));
+                        record.expiry_request_id = Some(Self::expiry_request_id(
+                            &tx.owner,
+                            id,
+                            *expires_at,
+                            &tx.request_id,
+                        ));
                     }
                 }
                 Operation::RemovePeer { .. } => {
@@ -1045,12 +1132,16 @@ impl RuntimePeers {
             if let Some(request_id) = &record.expiry_request_id {
                 if !expiry_ids.insert(request_id)
                     || request_id == &tx.request_id
-                    || next.receipts.iter().any(|receipt| &receipt.request_id == request_id)
+                    || next
+                        .receipts
+                        .iter()
+                        .any(|receipt| &receipt.request_id == request_id)
                 {
                     return Err(FabricError::new(
                         ErrorCode::RequestIdConflict,
                         "automatic expiry request_id conflicts with a retained or reserved receipt",
-                    ).into());
+                    )
+                    .into());
                 }
             }
         }
@@ -1117,7 +1208,11 @@ impl RuntimePeers {
         } else {
             MAX_RECEIPTS - WITHDRAWAL_RECEIPTS
         };
-        let reserved = next.records.iter().filter(|record| record.expires_at.is_some()).count();
+        let reserved = next
+            .records
+            .iter()
+            .filter(|record| record.expires_at.is_some())
+            .count();
         if next.receipts.len().saturating_add(reserved) >= limit {
             return Err(FabricError::new(
                 ErrorCode::RuntimeReceiptCapacity,
@@ -1179,7 +1274,11 @@ impl RuntimePeers {
             return Ok(reply);
         }
         if !next.replay {
-            if next.stored.records.iter().any(|record| record.expires_at.is_some())
+            if next
+                .stored
+                .records
+                .iter()
+                .any(|record| record.expires_at.is_some())
                 || next.stored.expiry_last_seen != 0
             {
                 next.stored.expiry_last_seen = self.expiry_timestamp();
@@ -1566,7 +1665,11 @@ mod tests {
         );
         assert_eq!(
             result.affected[0].services["exec"],
-            vec![Source::Runtime { owner: "b".into(), expires_at: None, expiry_request_id: None }]
+            vec![Source::Runtime {
+                owner: "b".into(),
+                expires_at: None,
+                expiry_request_id: None
+            }]
         );
         assert_eq!(
             crate::error::code_of(
@@ -2033,15 +2136,27 @@ mod tests {
             let timestamp = now() + 3_600;
             store.advance_expiry_for_test(timestamp);
             commit(&mut store, &tx("owner", "fresh", 0, vec![add(1, "one")]))?;
-            let request = tx("owner", "schedule", 1, vec![
-                Operation::SetExpiry { node_id: id(1), expires_at: i64::try_from(timestamp + offset)? },
-            ]);
+            let request = tx(
+                "owner",
+                "schedule",
+                1,
+                vec![Operation::SetExpiry {
+                    node_id: id(1),
+                    expires_at: i64::try_from(timestamp + offset)?,
+                }],
+            );
             if accepted {
                 let receipt = commit(&mut store, &request)?;
                 assert_eq!(receipt.committed_revision, 2);
-                assert_eq!(store.stored.records[0].expires_at, Some(i64::try_from(timestamp + offset)?));
+                assert_eq!(
+                    store.stored.records[0].expires_at,
+                    Some(i64::try_from(timestamp + offset)?)
+                );
             } else {
-                let error = store.prepare(&request).err().context("out-of-bounds deadline was accepted")?;
+                let error = store
+                    .prepare(&request)
+                    .err()
+                    .context("out-of-bounds deadline was accepted")?;
                 assert_eq!(crate::error::code_of(&error), ErrorCode::InvalidArgument);
                 assert_eq!(store.revision(), 1);
                 assert!(store.stored.records[0].expires_at.is_none());
@@ -2053,38 +2168,109 @@ mod tests {
     fn expiry_is_bounded_immutable_and_overlap_batch_replays_without_extension() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut store = open(&dir);
-        commit(&mut store, &tx("owner", "old", 0, vec![add(1, "old"), grants(1, &["exec", "echo"])]))?;
+        commit(
+            &mut store,
+            &tx(
+                "owner",
+                "old",
+                0,
+                vec![add(1, "old"), grants(1, &["exec", "echo"])],
+            ),
+        )?;
         let deadline = i64::try_from(store.expiry_timestamp() + 600)?;
-        let overlap = tx("owner", "overlap", 1, vec![
-            add(2, "next"), grants(2, &["exec", "echo"]),
-            Operation::SetExpiry { node_id: id(1), expires_at: deadline },
-        ]);
+        let overlap = tx(
+            "owner",
+            "overlap",
+            1,
+            vec![
+                add(2, "next"),
+                grants(2, &["exec", "echo"]),
+                Operation::SetExpiry {
+                    node_id: id(1),
+                    expires_at: deadline,
+                },
+            ],
+        );
         let installed = commit(&mut store, &overlap)?;
         assert_eq!(installed.committed_revision, 2);
-        assert_eq!(store.stored.records.iter().find(|record| record.peer.id == id(1)).unwrap().expires_at, Some(deadline));
+        assert_eq!(
+            store
+                .stored
+                .records
+                .iter()
+                .find(|record| record.peer.id == id(1))
+                .unwrap()
+                .expires_at,
+            Some(deadline)
+        );
         assert_eq!(commit(&mut store, &overlap)?.committed_revision, 2);
         let mut changed_deadline = overlap.clone();
         if let Operation::SetExpiry { expires_at, .. } = &mut changed_deadline.operations[2] {
             *expires_at -= 1;
         }
-        let error = store.prepare(&changed_deadline).err().context("changed deadline replay was accepted")?;
+        let error = store
+            .prepare(&changed_deadline)
+            .err()
+            .context("changed deadline replay was accepted")?;
         assert_eq!(crate::error::code_of(&error), ErrorCode::RequestIdConflict);
         for value in [deadline - 1, deadline + 1, 0, -1, i64::MAX] {
-            assert!(store.prepare(&tx("owner", &format!("change-{value}"), 2, vec![
-                Operation::SetExpiry { node_id: id(1), expires_at: value },
-            ])).is_err());
+            assert!(
+                store
+                    .prepare(&tx(
+                        "owner",
+                        &format!("change-{value}"),
+                        2,
+                        vec![Operation::SetExpiry {
+                            node_id: id(1),
+                            expires_at: value
+                        },]
+                    ))
+                    .is_err()
+            );
         }
-        assert!(store.prepare(&tx("other", "wrong-owner", 2, vec![
-            Operation::SetExpiry { node_id: id(1), expires_at: deadline },
-        ])).is_err());
-        assert!(store.prepare(&tx("owner", "too-far", 2, vec![
-            Operation::SetExpiry { node_id: id(2), expires_at: deadline + 10 },
-        ])).is_err());
+        assert!(
+            store
+                .prepare(&tx(
+                    "other",
+                    "wrong-owner",
+                    2,
+                    vec![Operation::SetExpiry {
+                        node_id: id(1),
+                        expires_at: deadline
+                    },]
+                ))
+                .is_err()
+        );
+        assert!(
+            store
+                .prepare(&tx(
+                    "owner",
+                    "too-far",
+                    2,
+                    vec![Operation::SetExpiry {
+                        node_id: id(2),
+                        expires_at: deadline + 10
+                    },]
+                ))
+                .is_err()
+        );
         let unchanged = fs::read(&store.path)?;
-        assert!(store.prepare(&tx("owner", "bad-atomic", 2, vec![
-            add(3, "third"),
-            Operation::SetExpiry { node_id: id(1), expires_at: deadline + 1 },
-        ])).is_err());
+        assert!(
+            store
+                .prepare(&tx(
+                    "owner",
+                    "bad-atomic",
+                    2,
+                    vec![
+                        add(3, "third"),
+                        Operation::SetExpiry {
+                            node_id: id(1),
+                            expires_at: deadline + 1
+                        },
+                    ]
+                ))
+                .is_err()
+        );
         assert_eq!(fs::read(&store.path)?, unchanged);
         store.advance_expiry_for_test(u64::try_from(deadline)?);
         let expired = store.expired_transactions()?.remove(0);
@@ -2105,14 +2291,42 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let mut store = open(&dir);
         store.static_input.book.add_with_allow(
-            id(1), Some("one".into()), None, Some(vec!["static/0".into()]),
+            id(1),
+            Some("one".into()),
+            None,
+            Some(vec!["static/0".into()]),
         );
-        commit(&mut store, &tx("expiring", "install", 0, vec![add(1, "one"), grants(1, &["exec"])]))?;
-        commit(&mut store, &tx("residual", "residual", 1, vec![add(1, "one"), grants(1, &["echo"])]))?;
+        commit(
+            &mut store,
+            &tx(
+                "expiring",
+                "install",
+                0,
+                vec![add(1, "one"), grants(1, &["exec"])],
+            ),
+        )?;
+        commit(
+            &mut store,
+            &tx(
+                "residual",
+                "residual",
+                1,
+                vec![add(1, "one"), grants(1, &["echo"])],
+            ),
+        )?;
         let deadline = i64::try_from(store.expiry_timestamp() + 600)?;
-        commit(&mut store, &tx("expiring", "deadline", 2, vec![
-            Operation::SetExpiry { node_id: id(1), expires_at: deadline },
-        ]))?;
+        commit(
+            &mut store,
+            &tx(
+                "expiring",
+                "deadline",
+                2,
+                vec![Operation::SetExpiry {
+                    node_id: id(1),
+                    expires_at: deadline,
+                }],
+            ),
+        )?;
         let book = store.compose(&store.stored)?.0;
         assert!(book.may(&id(1), "exec").is_ok());
         assert!(book.may(&id(1), "echo").is_ok());
@@ -2136,10 +2350,22 @@ mod tests {
             let dir = tempfile::tempdir()?;
             let mut store = open(&dir);
             let deadline = i64::try_from(store.expiry_timestamp() + 600)?;
-            commit(&mut store, &tx("owner", "install", 0, vec![
-                add(1, "one"), grants(1, &["echo"]),
-                Operation::SetExpiry { node_id: id(1), expires_at: deadline },
-            ]))?;
+            commit(
+                &mut store,
+                &tx(
+                    "owner",
+                    "install",
+                    0,
+                    vec![
+                        add(1, "one"),
+                        grants(1, &["echo"]),
+                        Operation::SetExpiry {
+                            node_id: id(1),
+                            expires_at: deadline,
+                        },
+                    ],
+                ),
+            )?;
             if rollback {
                 store.stored.expiry_last_seen = u64::try_from(deadline)?;
             } else {
@@ -2169,23 +2395,55 @@ mod tests {
         let mut store = open(&dir);
         let deadline = i64::try_from(store.expiry_timestamp() + 600)?;
         for value in [-1, 0, i64::try_from(store.expiry_timestamp())?, i64::MAX] {
-            assert!(store.prepare(&tx("owner", &format!("invalid-{value}"), 0, vec![
-                add(1, "one"), Operation::SetExpiry { node_id: id(1), expires_at: value },
-            ])).is_err());
+            assert!(
+                store
+                    .prepare(&tx(
+                        "owner",
+                        &format!("invalid-{value}"),
+                        0,
+                        vec![
+                            add(1, "one"),
+                            Operation::SetExpiry {
+                                node_id: id(1),
+                                expires_at: value
+                            },
+                        ]
+                    ))
+                    .is_err()
+            );
         }
-        let receipt = commit(&mut store, &tx("owner", "install", 0, vec![
-            add(1, "one"), Operation::SetExpiry { node_id: id(1), expires_at: deadline },
-        ]))?;
+        let receipt = commit(
+            &mut store,
+            &tx(
+                "owner",
+                "install",
+                0,
+                vec![
+                    add(1, "one"),
+                    Operation::SetExpiry {
+                        node_id: id(1),
+                        expires_at: deadline,
+                    },
+                ],
+            ),
+        )?;
         let reserved = store.stored.records[0].expiry_request_id.clone().unwrap();
         assert!(matches!(&receipt.affected[0].trust_sources[0],
             Source::Runtime { expires_at: Some(value), expiry_request_id: Some(request_id), .. }
                 if *value == deadline && request_id == &reserved));
-        assert!(store.prepare(&tx("owner", &reserved, 1, vec![grants(1, &[])])).is_err());
+        assert!(
+            store
+                .prepare(&tx("owner", &reserved, 1, vec![grants(1, &[])]))
+                .is_err()
+        );
         let raw = fs::read_to_string(&store.path)?;
         assert!(raw.contains("expires_at"));
         let restarted = open(&dir);
         assert_eq!(restarted.stored.records[0].expires_at, Some(deadline));
-        assert_eq!(restarted.stored.records[0].expiry_request_id.as_deref(), Some(reserved.as_str()));
+        assert_eq!(
+            restarted.stored.records[0].expiry_request_id.as_deref(),
+            Some(reserved.as_str())
+        );
         Ok(())
     }
 
@@ -2196,14 +2454,27 @@ mod tests {
         let deadline = i64::try_from(store.expiry_timestamp() + 600)?;
         let reserved = RuntimePeers::expiry_request_id("owner", id(1), deadline, "schedule");
         for request_id in ["expiry:", "expiry:arbitrary", reserved.as_str()] {
-            let error = store.prepare(&tx("other", request_id, 0, vec![add(2, "two")]))
-                .err().context("external expiry prefix was accepted")?;
+            let error = store
+                .prepare(&tx("other", request_id, 0, vec![add(2, "two")]))
+                .err()
+                .context("external expiry prefix was accepted")?;
             assert_eq!(crate::error::code_of(&error), ErrorCode::InvalidArgument);
         }
-        commit(&mut store, &tx("owner", "schedule", 0, vec![
-            add(1, "one"),
-            Operation::SetExpiry { node_id: id(1), expires_at: deadline },
-        ]))?;
+        commit(
+            &mut store,
+            &tx(
+                "owner",
+                "schedule",
+                0,
+                vec![
+                    add(1, "one"),
+                    Operation::SetExpiry {
+                        node_id: id(1),
+                        expires_at: deadline,
+                    },
+                ],
+            ),
+        )?;
         store.advance_expiry_for_test(u64::try_from(deadline)?);
         let expiry = store.expired_transactions()?.remove(0);
         assert_eq!(expiry.request_id, reserved);
@@ -2217,22 +2488,41 @@ mod tests {
     }
 
     #[test]
-    fn expiry_reservation_collision_rejects_the_entire_batch_and_remains_restartable() -> Result<()> {
+    fn expiry_reservation_collision_rejects_the_entire_batch_and_remains_restartable() -> Result<()>
+    {
         let dir = tempfile::tempdir()?;
         let mut store = open(&dir);
         let deadline = i64::try_from(store.expiry_timestamp() + 600)?;
         let reserved = RuntimePeers::expiry_request_id("owner", id(1), deadline, "schedule");
-        commit(&mut store, &tx("owner", "install", 0, vec![
-            add(1, "one"), grants(1, &["echo"]),
-        ]))?;
+        commit(
+            &mut store,
+            &tx(
+                "owner",
+                "install",
+                0,
+                vec![add(1, "one"), grants(1, &["echo"])],
+            ),
+        )?;
         // Retained state from before the prefix reservation remains collision-safe.
         store.stored.receipts[0].request_id = reserved;
         store.persist(&store.stored)?;
         let before = fs::read(&store.path)?;
-        let error = store.prepare(&tx("owner", "schedule", 1, vec![
-            add(2, "next"), grants(2, &["echo"]),
-            Operation::SetExpiry { node_id: id(1), expires_at: deadline },
-        ])).err().context("colliding expiry reservation was accepted")?;
+        let error = store
+            .prepare(&tx(
+                "owner",
+                "schedule",
+                1,
+                vec![
+                    add(2, "next"),
+                    grants(2, &["echo"]),
+                    Operation::SetExpiry {
+                        node_id: id(1),
+                        expires_at: deadline,
+                    },
+                ],
+            ))
+            .err()
+            .context("colliding expiry reservation was accepted")?;
         assert_eq!(crate::error::code_of(&error), ErrorCode::RequestIdConflict);
         assert_eq!(store.revision(), 1);
         assert_eq!(store.stored.records.len(), 1);
@@ -2250,10 +2540,22 @@ mod tests {
         let mut store = open(&dir);
         store.advance_expiry_for_test(now() + 3_600);
         let deadline = i64::try_from(store.expiry_timestamp() + 600)?;
-        commit(&mut store, &tx("owner", "schedule", 0, vec![
-            add(1, "one"), grants(1, &["echo"]),
-            Operation::SetExpiry { node_id: id(1), expires_at: deadline },
-        ]))?;
+        commit(
+            &mut store,
+            &tx(
+                "owner",
+                "schedule",
+                0,
+                vec![
+                    add(1, "one"),
+                    grants(1, &["echo"]),
+                    Operation::SetExpiry {
+                        node_id: id(1),
+                        expires_at: deadline,
+                    },
+                ],
+            ),
+        )?;
         let book = store.compose(&store.stored)?.0;
         assert!(book.may(&id(1), "echo").is_ok());
         // The real wall clock remains behind the injected forward observation.
@@ -2267,32 +2569,79 @@ mod tests {
     }
 
     #[test]
-    fn expiry_receipt_capacity_accounts_for_reservations_and_preserves_withdrawal_reserve() -> Result<()> {
+    fn expiry_receipt_capacity_accounts_for_reservations_and_preserves_withdrawal_reserve()
+    -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut store = open(&dir);
         let deadline = i64::try_from(store.expiry_timestamp() + 600)?;
-        commit(&mut store, &tx("owner", "install", 0, vec![
-            add(1, "one"), add(2, "two"), add(3, "three"),
-            Operation::SetExpiry { node_id: id(1), expires_at: deadline },
-        ]))?;
+        commit(
+            &mut store,
+            &tx(
+                "owner",
+                "install",
+                0,
+                vec![
+                    add(1, "one"),
+                    add(2, "two"),
+                    add(3, "three"),
+                    Operation::SetExpiry {
+                        node_id: id(1),
+                        expires_at: deadline,
+                    },
+                ],
+            ),
+        )?;
         let template = store.stored.receipts[0].clone();
-        store.stored.receipts = (0..MAX_RECEIPTS - 1).map(|index| Receipt {
-            request_id: format!("receipt-{index}"), ..template.clone()
-        }).collect();
+        store.stored.receipts = (0..MAX_RECEIPTS - 1)
+            .map(|index| Receipt {
+                request_id: format!("receipt-{index}"),
+                ..template.clone()
+            })
+            .collect();
         assert!(store.stored.receipts.len() < MAX_RECEIPTS);
         assert_eq!(store.stored.receipts.len() + 1, MAX_RECEIPTS);
-        let error = store.prepare(&tx("owner", "remove", 1, vec![
-            Operation::RemovePeer { node_id: id(2) },
-        ])).err().context("withdrawal entered the full receipt pool")?;
-        assert_eq!(crate::error::code_of(&error), ErrorCode::RuntimeReceiptCapacity);
-        store.stored.receipts.truncate(MAX_RECEIPTS - WITHDRAWAL_RECEIPTS - 2);
-        let error = store.prepare(&tx("owner", "schedule", 1, vec![
-            Operation::SetExpiry { node_id: id(2), expires_at: deadline },
-        ])).err().context("expiry scheduling entered the withdrawal reserve")?;
-        assert_eq!(crate::error::code_of(&error), ErrorCode::RuntimeReceiptCapacity);
-        commit(&mut store, &tx("owner", "remove", 1, vec![
-            Operation::RemovePeer { node_id: id(3) },
-        ]))?;
+        let error = store
+            .prepare(&tx(
+                "owner",
+                "remove",
+                1,
+                vec![Operation::RemovePeer { node_id: id(2) }],
+            ))
+            .err()
+            .context("withdrawal entered the full receipt pool")?;
+        assert_eq!(
+            crate::error::code_of(&error),
+            ErrorCode::RuntimeReceiptCapacity
+        );
+        store
+            .stored
+            .receipts
+            .truncate(MAX_RECEIPTS - WITHDRAWAL_RECEIPTS - 2);
+        let error = store
+            .prepare(&tx(
+                "owner",
+                "schedule",
+                1,
+                vec![Operation::SetExpiry {
+                    node_id: id(2),
+                    expires_at: deadline,
+                }],
+            ))
+            .err()
+            .context("expiry scheduling entered the withdrawal reserve")?;
+        assert_eq!(
+            crate::error::code_of(&error),
+            ErrorCode::RuntimeReceiptCapacity
+        );
+        commit(
+            &mut store,
+            &tx(
+                "owner",
+                "remove",
+                1,
+                vec![Operation::RemovePeer { node_id: id(3) }],
+            ),
+        )?;
         Ok(())
     }
 }

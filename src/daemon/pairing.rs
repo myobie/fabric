@@ -172,7 +172,11 @@ impl Gate {
     /// request still undergoes the runtime's credential and identity checks.
     fn reserve_request(&self, node: EndpointId, now: Instant) -> Option<bool> {
         let mut rates = self.rates.lock();
-        if rates.bound.get(&node).is_some_and(|hint| hint.expires <= now) {
+        if rates
+            .bound
+            .get(&node)
+            .is_some_and(|hint| hint.expires <= now)
+        {
             rates.bound.remove(&node);
         }
         if let Some(hint) = rates.bound.get_mut(&node) {
@@ -195,16 +199,25 @@ impl Gate {
         }
         rates.bound.retain(|_, hint| hint.expires > now);
         if rates.bound.len() < MAX_RATE_NODES {
-            rates.bound.insert(node, BoundHint {
-                bucket: Bucket { tokens: BOUND_BURST, last: now },
-                expires: now + BOUND_HINT_TTL,
-            });
+            rates.bound.insert(
+                node,
+                BoundHint {
+                    bucket: Bucket {
+                        tokens: BOUND_BURST,
+                        last: now,
+                    },
+                    expires: now + BOUND_HINT_TTL,
+                },
+            );
         }
     }
 
     #[cfg(test)]
     pub(super) fn reserve_connection_capacity_for_test(&self) -> tokio::sync::OwnedSemaphorePermit {
-        self.connections.clone().try_acquire_many_owned(MAX_CONNECTIONS as u32).unwrap()
+        self.connections
+            .clone()
+            .try_acquire_many_owned(MAX_CONNECTIONS as u32)
+            .unwrap()
     }
     fn lease(&self, attempt: &str) -> Option<AttemptLease<'_>> {
         if attempt.is_empty() || attempt.len() > 128 {
@@ -245,16 +258,30 @@ fn decode_request(bytes: &[u8]) -> Result<NetworkRequest> {
         ack: Option<u64>,
     }
     let frame: Frame = serde_json::from_slice(bytes).map_err(|_| refused())?;
-    let Frame { operation, attempt_id, secret, sequence, digest, payload, ack } = frame;
+    let Frame {
+        operation,
+        attempt_id,
+        secret,
+        sequence,
+        digest,
+        payload,
+        ack,
+    } = frame;
     match operation {
         Operation::Present
             if sequence.is_none() && digest.is_none() && payload.is_none() && ack.is_none() =>
         {
-            Ok(NetworkRequest::Present { attempt_id, secret: secret.ok_or_else(refused)? })
+            Ok(NetworkRequest::Present {
+                attempt_id,
+                secret: secret.ok_or_else(refused)?,
+            })
         }
         Operation::Status
-            if secret.is_none() && sequence.is_none() && digest.is_none()
-                && payload.is_none() && ack.is_none() =>
+            if secret.is_none()
+                && sequence.is_none()
+                && digest.is_none()
+                && payload.is_none()
+                && ack.is_none() =>
         {
             Ok(NetworkRequest::Status { attempt_id })
         }
@@ -277,9 +304,7 @@ async fn reject_frame(state: &Arc<DaemonState>, node: EndpointId, attempt: &str)
     let state = state.clone();
     let attempt = attempt.to_owned();
     // A socket close or timeout cannot abandon durable rejection/quarantine.
-    let rejection = tokio::spawn(async move {
-        state.reject_pairing_frame(node, attempt).await
-    });
+    let rejection = tokio::spawn(async move { state.reject_pairing_frame(node, attempt).await });
     let _ = tokio::time::timeout(FIRST_HEADER, rejection).await;
 }
 
@@ -421,7 +446,10 @@ pub(super) async fn remote(
         })?;
         let operation = async {
             let (mut send, mut recv) = connection.open_bi().await?;
-            if matches!(&request, NetworkRequest::Send { .. } | NetworkRequest::Receive { .. }) {
+            if matches!(
+                &request,
+                NetworkRequest::Send { .. } | NetworkRequest::Receive { .. }
+            ) {
                 // Reconnect authenticates a small frame before a large exchange.
                 let prime = serde_json::to_vec(&NetworkRequest::Status {
                     attempt_id: attempt.clone(),
@@ -429,7 +457,10 @@ pub(super) async fn remote(
                 send.write_all(&(prime.len() as u32).to_be_bytes()).await?;
                 send.write_all(&prime).await?;
                 let prime = read_remote_reply(&mut recv, attempt, endpoint.id()).await?;
-                if !matches!(prime.status.as_ref().expect("validated status").state, State::Pending) {
+                if !matches!(
+                    prime.status.as_ref().expect("validated status").state,
+                    State::Pending
+                ) {
                     send.finish()?;
                     let _ = connection.closed().await;
                     return Ok(if matches!(&request, NetworkRequest::Send { .. }) {
@@ -442,7 +473,8 @@ pub(super) async fn remote(
                                 &FabricError::new(
                                     ErrorCode::PairingExchangeInactive,
                                     "pairing exchange is not pending",
-                                ).into(),
+                                )
+                                .into(),
                             )),
                         }
                     } else {
@@ -561,7 +593,11 @@ async fn serve_stream(
         // Reconnect authenticates a small frame before using the larger cap.
         let bound = lease.is_some();
         let length = u32::from_be_bytes(length) as usize;
-        let cap = if bound { MAX_REQUEST } else { MAX_PREAUTH_REQUEST };
+        let cap = if bound {
+            MAX_REQUEST
+        } else {
+            MAX_PREAUTH_REQUEST
+        };
         if length == 0 || length > cap {
             if let Some(lease) = &lease {
                 reject_frame(state, connection.remote_id(), &lease.attempt).await;
@@ -570,7 +606,8 @@ async fn serve_stream(
         }
         // Unknown identities need global credit before parsing or runtime work;
         // known bound identities reserve their independent token first.
-        let charged = state.pairing_gate
+        let charged = state
+            .pairing_gate
             .reserve_request(connection.remote_id(), Instant::now())
             .ok_or_else(refused)?;
         let mut bytes = vec![0u8; length];
@@ -581,8 +618,10 @@ async fn serve_stream(
         .await??;
         let request = decode_request(&bytes)?;
         drop(bytes);
-        if matches!(&request, NetworkRequest::Present { .. } | NetworkRequest::Status { .. })
-            && length > MAX_PREAUTH_REQUEST
+        if matches!(
+            &request,
+            NetworkRequest::Present { .. } | NetworkRequest::Status { .. }
+        ) && length > MAX_PREAUTH_REQUEST
         {
             if let Some(lease) = &lease {
                 reject_frame(state, connection.remote_id(), &lease.attempt).await;
@@ -592,10 +631,10 @@ async fn serve_stream(
         let validated = tokio::time::timeout_at(
             deadline.min(tokio::time::Instant::now() + IDLE),
             state.pairing_network_read(connection.remote_id(), &request),
-        ).await??;
+        )
+        .await??;
         if charged {
             state.pairing_gate.refund();
-
         }
         let attempt = match &request {
             NetworkRequest::Present { attempt_id, .. }
@@ -610,7 +649,10 @@ async fn serve_stream(
         } else {
             lease = Some(state.pairing_gate.lease(attempt).ok_or_else(refused)?);
         }
-        let exchange = matches!(&request, NetworkRequest::Send { .. } | NetworkRequest::Receive { .. });
+        let exchange = matches!(
+            &request,
+            NetworkRequest::Send { .. } | NetworkRequest::Receive { .. }
+        );
         let reply = if !exchange && validated.is_some() {
             validated.expect("checked read-only reply")
         } else {
@@ -618,9 +660,8 @@ async fn serve_stream(
             // quarantine after its off-thread worker has persisted a bind.
             let state = state.clone();
             let node = connection.remote_id();
-            let commit = tokio::spawn(async move {
-                state.pairing_network_request(node, request).await
-            });
+            let commit =
+                tokio::spawn(async move { state.pairing_network_request(node, request).await });
             tokio::time::timeout(FIRST_HEADER, commit).await??
         };
         // The restricted path never reports fault internals or any unbound attempt.
@@ -629,7 +670,9 @@ async fn serve_stream(
         }
         let status = reply.status.as_ref().ok_or_else(refused)?;
         if status.bound_node_id == Some(connection.remote_id()) {
-            state.pairing_gate.remember_bound(connection.remote_id(), Instant::now());
+            state
+                .pairing_gate
+                .remember_bound(connection.remote_id(), Instant::now());
         }
         let terminal = !matches!(status.state, State::Pending);
         let wall = std::time::SystemTime::now()
@@ -638,13 +681,10 @@ async fn serve_stream(
         deadline = tokio::time::Instant::now()
             + Duration::from_secs(status.deadline.saturating_sub(wall).min(600));
         let bytes = serde_json::to_vec(&reply.restricted())?;
-        tokio::time::timeout_at(
-            deadline.min(tokio::time::Instant::now() + IDLE),
-            async {
-                send.write_all(&(bytes.len() as u32).to_be_bytes()).await?;
-                send.write_all(&bytes).await
-            },
-        )
+        tokio::time::timeout_at(deadline.min(tokio::time::Instant::now() + IDLE), async {
+            send.write_all(&(bytes.len() as u32).to_be_bytes()).await?;
+            send.write_all(&bytes).await
+        })
         .await??;
         if terminal {
             send.finish()?;
@@ -737,7 +777,10 @@ mod tests {
         }
         assert_eq!(gate.reserve_request(node(1), now), None);
         assert_eq!(gate.reserve_request(node(2), now), Some(false));
-        assert_eq!(gate.reserve_request(node(1), now + Duration::from_secs(BOUND_REFILL_SECONDS)), Some(false));
+        assert_eq!(
+            gate.reserve_request(node(1), now + Duration::from_secs(BOUND_REFILL_SECONDS)),
+            Some(false)
+        );
         assert_eq!(gate.rates.lock().global.tokens, 0);
         for _ in 0..20 {
             gate.refund();
@@ -756,15 +799,20 @@ mod tests {
         assert_eq!(gate.rates.lock().bound.len(), MAX_RATE_NODES);
         // Expired hints no longer grant the independent lane; after the global
         // refill this reservation must charge the global bucket instead.
-        assert_eq!(gate.reserve_request(
-            iroh::SecretKey::from_bytes(&[0; 32]).public(), now + BOUND_HINT_TTL,
-        ), Some(true));
+        assert_eq!(
+            gate.reserve_request(
+                iroh::SecretKey::from_bytes(&[0; 32]).public(),
+                now + BOUND_HINT_TTL,
+            ),
+            Some(true)
+        );
         gate.remember_bound(node(250), now + BOUND_HINT_TTL);
         assert_eq!(gate.rates.lock().bound.len(), 1);
     }
 
     #[tokio::test]
-    async fn exhausted_global_lane_refuses_unknown_nodes_without_waiting_for_runtime() -> Result<()> {
+    async fn exhausted_global_lane_refuses_unknown_nodes_without_waiting_for_runtime() -> Result<()>
+    {
         use crate::runtime_peers::pairing::PAIR_ALPN;
         let dir = tempfile::tempdir()?;
         let gateway = gateway(FabricHome::new(dir.path())).await?;
@@ -788,19 +836,24 @@ mod tests {
         // Start a full refill interval at the barrier, independent of how long
         // endpoint startup took on the runner.
         state.pairing_gate.rates.lock().global.last = now;
-        let response = rpc(&mut send, &mut recv, NetworkRequest::Status {
-            attempt_id: "unknown".into(),
-        });
+        let response = rpc(
+            &mut send,
+            &mut recv,
+            NetworkRequest::Status {
+                attempt_id: "unknown".into(),
+            },
+        );
         let refused = tokio::time::timeout(Duration::from_millis(500), response).await;
         release.send(())?;
         blocker.await?;
-        assert!(matches!(refused, Ok(Err(_))),
-            "unknown traffic reached runtime validation despite exhausted admission");
+        assert!(
+            matches!(refused, Ok(Err(_))),
+            "unknown traffic reached runtime validation despite exhausted admission"
+        );
         client.close().await;
         gateway.shutdown().await?;
         Ok(())
     }
-
 
     #[tokio::test]
     async fn pairing_closes_connections_without_a_complete_first_header_in_three_seconds()
@@ -846,19 +899,15 @@ mod tests {
         // Initial transport credit cannot be retracted by the post-ALPN
         // setters. Exercise that credit, without sending a valid credential.
         if uni {
-            let mut send = tokio::time::timeout(
-                Duration::from_secs(1), connection.open_uni(),
-            ).await??;
+            let mut send =
+                tokio::time::timeout(Duration::from_secs(1), connection.open_uni()).await??;
             send.write_all(&[0]).await?;
         } else {
-            let (mut send, _recv) = tokio::time::timeout(
-                Duration::from_secs(1), connection.open_bi(),
-            ).await??;
+            let (mut send, _recv) =
+                tokio::time::timeout(Duration::from_secs(1), connection.open_bi()).await??;
             send.write_all(&[0]).await?;
         }
-        let closed = tokio::time::timeout(
-            Duration::from_secs(1), connection.closed(),
-        ).await?;
+        let closed = tokio::time::timeout(Duration::from_secs(1), connection.closed()).await?;
         let iroh::endpoint::ConnectionError::ApplicationClosed(close) = closed else {
             anyhow::bail!("expected stream-limit application close, got {closed}");
         };
@@ -890,13 +939,18 @@ mod tests {
         let request = serde_json::to_vec(&NetworkRequest::Status {
             attempt_id: "unknown".into(),
         })?;
-        send.write_all(&(request.len() as u32).to_be_bytes()).await?;
+        send.write_all(&(request.len() as u32).to_be_bytes())
+            .await?;
         send.write_all(&request).await?;
         let closed = tokio::time::timeout(Duration::from_secs(4), connection.closed()).await;
         let released_slots = tokio::time::timeout(
             Duration::from_secs(1),
-            state.pairing_slots.clone().acquire_many_owned(MAX_CONNECTIONS as u32),
-        ).await;
+            state
+                .pairing_slots
+                .clone()
+                .acquire_many_owned(MAX_CONNECTIONS as u32),
+        )
+        .await;
         // Always release the real blocking worker before asserting the outcome.
         release.send(())?;
         blocker.await?;
@@ -918,7 +972,9 @@ mod tests {
         let (entered, ready) = tokio::sync::oneshot::channel();
         let (release, blocked) = std::sync::mpsc::channel();
         let blocker = tokio::task::spawn_blocking(move || {
-            let _runtime = blocked_runtime.lock().unwrap_or_else(|poison| poison.into_inner());
+            let _runtime = blocked_runtime
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
             let _ = entered.send(());
             let _ = blocked.recv();
         });
@@ -927,7 +983,9 @@ mod tests {
         // the dedicated read semaphore: after each caller future is dropped,
         // its extra owners are the permits retained inside blocking workers.
         let owners_before = Arc::strong_count(&state.pairing_read_slots);
-        let request = NetworkRequest::Status { attempt_id: "unknown".into() };
+        let request = NetworkRequest::Status {
+            attempt_id: "unknown".into(),
+        };
         let mut observations = Vec::new();
         // The first pool's worth start real blocking workers. Later requests
         // time out waiting asynchronously for worker capacity, without spawning.
@@ -935,7 +993,9 @@ mod tests {
             let expired = tokio::time::timeout(
                 Duration::from_millis(10),
                 state.pairing_network_read(node(1), &request),
-            ).await.is_err();
+            )
+            .await
+            .is_err();
             observations.push((
                 expired,
                 state.pairing_read_slots.available_permits(),
@@ -947,20 +1007,36 @@ mod tests {
         blocker.await?;
         let recovered = tokio::time::timeout(
             Duration::from_secs(3),
-            state.pairing_read_slots.clone().acquire_many_owned(MAX_CONNECTIONS as u32),
-        ).await??;
+            state
+                .pairing_read_slots
+                .clone()
+                .acquire_many_owned(MAX_CONNECTIONS as u32),
+        )
+        .await??;
         for (index, (expired, available, owners)) in observations.into_iter().enumerate() {
             let workers = (index + 1).min(MAX_CONNECTIONS);
             assert!(expired, "a read escaped the held runtime mutex");
-            assert_eq!(available, MAX_CONNECTIONS - workers,
-                "timing out a caller released a live blocking worker's permit");
-            assert_eq!(owners, owners_before + workers,
-                "read timeouts retained more worker-owned permits than the dedicated bound");
+            assert_eq!(
+                available,
+                MAX_CONNECTIONS - workers,
+                "timing out a caller released a live blocking worker's permit"
+            );
+            assert_eq!(
+                owners,
+                owners_before + workers,
+                "read timeouts retained more worker-owned permits than the dedicated bound"
+            );
         }
         drop(recovered);
-        assert!(tokio::time::timeout(
-            Duration::from_secs(3), state.pairing_network_read(node(1), &request),
-        ).await?.is_err(), "unknown status must still be refused after recovery");
+        assert!(
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                state.pairing_network_read(node(1), &request),
+            )
+            .await?
+            .is_err(),
+            "unknown status must still be refused after recovery"
+        );
         gateway.shutdown().await?;
         Ok(())
     }
@@ -973,17 +1049,19 @@ mod tests {
             let gateway = gateway(FabricHome::new(dir.path())).await?;
             let state = gateway.state();
             let _capacity = if handler_pool {
-                state.pairing_slots.clone()
-                    .acquire_many_owned(MAX_CONNECTIONS as u32).await?
+                state
+                    .pairing_slots
+                    .clone()
+                    .acquire_many_owned(MAX_CONNECTIONS as u32)
+                    .await?
             } else {
                 state.pairing_gate.reserve_connection_capacity_for_test()
             };
             let client = client().await?;
             let closed = match client.connect(gateway.addr(), PAIR_ALPN).await {
                 Ok(connection) => {
-                    let closed = tokio::time::timeout(
-                        Duration::from_secs(3), connection.closed(),
-                    ).await?;
+                    let closed =
+                        tokio::time::timeout(Duration::from_secs(3), connection.closed()).await?;
                     let iroh::endpoint::ConnectionError::ApplicationClosed(close) = closed else {
                         anyhow::bail!("expected capacity application close, got {closed}");
                     };
@@ -991,12 +1069,15 @@ mod tests {
                 }
                 Err(error) => {
                     let error = anyhow::Error::new(error);
-                    error.chain().find_map(|cause| match cause.downcast_ref() {
-                        Some(iroh::endpoint::ConnectionError::ApplicationClosed(close)) => {
-                            Some(close.error_code.into_inner())
-                        }
-                        _ => None,
-                    }).with_context(|| format!("not an application close: {error:#}"))?
+                    error
+                        .chain()
+                        .find_map(|cause| match cause.downcast_ref() {
+                            Some(iroh::endpoint::ConnectionError::ApplicationClosed(close)) => {
+                                Some(close.error_code.into_inner())
+                            }
+                            _ => None,
+                        })
+                        .with_context(|| format!("not an application close: {error:#}"))?
                 }
             };
             assert_eq!(closed, 503);
@@ -1021,10 +1102,19 @@ mod tests {
         let mut bytes = vec![0; length];
         recv.read_exact(&mut bytes).await?;
         let wire: serde_json::Value = serde_json::from_slice(&bytes)?;
-        assert!(wire.get("access").is_none(), "restricted replies omit provenance");
+        assert!(
+            wire.get("access").is_none(),
+            "restricted replies omit provenance"
+        );
         if let Some(status) = wire.get("status").and_then(serde_json::Value::as_object) {
-            assert!(!status.contains_key("completion"), "owner completion metadata is private");
-            assert!(!status.contains_key("creation_id"), "owner creation identifier is private");
+            assert!(
+                !status.contains_key("completion"),
+                "owner completion metadata is private"
+            );
+            assert!(
+                !status.contains_key("creation_id"),
+                "owner creation identifier is private"
+            );
         }
         Ok(serde_json::from_slice(&bytes)?)
     }
@@ -1161,14 +1251,19 @@ mod tests {
                 attempt_id: "attempt".into(),
                 secret: Secret::new("secret"),
             },
-            NetworkRequest::Status { attempt_id: "attempt".into() },
+            NetworkRequest::Status {
+                attempt_id: "attempt".into(),
+            },
             NetworkRequest::Send {
                 attempt_id: "attempt".into(),
                 sequence: 1,
                 digest: "digest".into(),
                 payload: Payload::new(vec![255; 64 * 1024]),
             },
-            NetworkRequest::Receive { attempt_id: "attempt".into(), ack: Some(1) },
+            NetworkRequest::Receive {
+                attempt_id: "attempt".into(),
+                ack: Some(1),
+            },
         ] {
             let bytes = serde_json::to_vec(&request)?;
             assert_eq!(serde_json::to_vec(&decode_request(&bytes)?)?, bytes);
@@ -1192,19 +1287,23 @@ mod tests {
         let gateway = gateway(home.clone()).await?;
         let state = gateway.state();
         let deadline = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?.as_secs() + 600;
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs()
+            + 600;
         let mut permits = Vec::new();
         for creation_id in ["oversize", "unrelated"] {
-            let reply = state.pairing_request(Request::Issue {
-                owner: "test".into(),
-                creation_id: creation_id.into(),
-                deadline,
-                policy: Policy {
-                    grants: vec![],
-                    name: None,
-                    direction: crate::runtime_peers::Direction::Normal,
-                },
-            }).await;
+            let reply = state
+                .pairing_request(Request::Issue {
+                    owner: "test".into(),
+                    creation_id: creation_id.into(),
+                    deadline,
+                    policy: Policy {
+                        grants: vec![],
+                        name: None,
+                        direction: crate::runtime_peers::Direction::Normal,
+                    },
+                })
+                .await;
             assert!(reply.error.is_none());
             permits.push(reply);
         }
@@ -1212,26 +1311,47 @@ mod tests {
         let connection = client.connect(gateway.addr(), PAIR_ALPN).await?;
         let (mut send, mut recv) = connection.open_bi().await?;
         let first = permits.remove(0);
-        let status = rpc(&mut send, &mut recv, NetworkRequest::Present {
-            attempt_id: first.status.unwrap().attempt_id,
-            secret: first.secret.unwrap(),
-        }).await?.status.unwrap();
+        let status = rpc(
+            &mut send,
+            &mut recv,
+            NetworkRequest::Present {
+                attempt_id: first.status.unwrap().attempt_id,
+                secret: first.secret.unwrap(),
+            },
+        )
+        .await?
+        .status
+        .unwrap();
         assert_eq!(status.state, State::Pending);
         // The same node can hold another permit; a bad frame must not reject it.
         let other = client.connect(gateway.addr(), PAIR_ALPN).await?;
         let (mut other_send, mut other_recv) = other.open_bi().await?;
         let second = permits.remove(0);
-        assert_eq!(rpc(&mut other_send, &mut other_recv, NetworkRequest::Present {
-            attempt_id: second.status.unwrap().attempt_id,
-            secret: second.secret.unwrap(),
-        }).await?.status.unwrap().state, State::Pending);
+        assert_eq!(
+            rpc(
+                &mut other_send,
+                &mut other_recv,
+                NetworkRequest::Present {
+                    attempt_id: second.status.unwrap().attempt_id,
+                    secret: second.secret.unwrap(),
+                }
+            )
+            .await?
+            .status
+            .unwrap()
+            .state,
+            State::Pending
+        );
         // Only the header is sent: rejection must precede body allocation/read.
-        send.write_all(&((MAX_REQUEST + 1) as u32).to_be_bytes()).await?;
+        send.write_all(&((MAX_REQUEST + 1) as u32).to_be_bytes())
+            .await?;
         tokio::time::timeout(Duration::from_secs(3), connection.closed()).await?;
-        let unaffected = state.pairing_request(Request::Query {
-            owner: "test".into(),
-            creation_id: "unrelated".into(),
-        }).await;
+        let unaffected = state
+            .pairing_request(Request::Query {
+                owner: "test".into(),
+                creation_id: "unrelated".into(),
+            })
+            .await;
         assert_eq!(unaffected.status.unwrap().state, State::Pending);
         client.close().await;
         gateway.shutdown().await?;
@@ -1241,10 +1361,13 @@ mod tests {
             ("oversize", "exchange_limit"),
             ("unrelated", "exchange_lost"),
         ] {
-            let reply = restarted.state().pairing_request(Request::Query {
-                owner: "test".into(),
-                creation_id: creation_id.into(),
-            }).await;
+            let reply = restarted
+                .state()
+                .pairing_request(Request::Query {
+                    owner: "test".into(),
+                    creation_id: creation_id.into(),
+                })
+                .await;
             assert!(reply.error.is_none());
             let status = reply.status.unwrap();
             assert_eq!(status.state, State::Rejected);
@@ -1306,7 +1429,8 @@ mod tests {
             while Arc::strong_count(runtime) <= owners_before_request {
                 tokio::task::yield_now().await;
             }
-        }).await?;
+        })
+        .await?;
         assert!(state.peer_book.try_read().is_ok());
         connection.close(VarInt::from_u32(0), b"caller disconnected");
         // Give the old disconnect-select path a chance to abandon its commit future.
@@ -1761,8 +1885,12 @@ mod tests {
         let terminal = remote_request(
             &joining_home,
             &owner,
-            NetworkRequest::Receive { attempt_id: attempt_id.clone(), ack: None },
-        ).await?;
+            NetworkRequest::Receive {
+                attempt_id: attempt_id.clone(),
+                ack: None,
+            },
+        )
+        .await?;
         assert!(terminal.error.is_none());
         assert!(terminal.access.is_empty());
         let terminal = terminal.status.context("missing terminal status")?;
@@ -1777,8 +1905,12 @@ mod tests {
                 digest: blake3::hash(b"late").to_hex().to_string(),
                 payload: Payload::new(b"late".to_vec()),
             },
-        ).await?;
-        assert_eq!(inactive.error.context("missing inactive error")?.code, "pairing_exchange_inactive");
+        )
+        .await?;
+        assert_eq!(
+            inactive.error.context("missing inactive error")?.code,
+            "pairing_exchange_inactive"
+        );
         assert!(joining.state().peer_book.read().await.peers().is_empty());
         assert_eq!(joining.id(), original_id);
         let echo = joining
@@ -1853,111 +1985,118 @@ mod tests {
     async fn joining_control_sanitizes_bound_gateway_error_replies() -> Result<()> {
         use crate::runtime_peers::pairing::Status;
         for inject_error in [true, false] {
-        let joining_dir = tempfile::tempdir()?;
-        let joining_home = FabricHome::new(joining_dir.path());
-        let joining = gateway(joining_home.clone()).await?;
-        control_ready(&joining_home).await?;
-        let malicious = Endpoint::builder(presets::N0)
-            .alpns(vec![crate::runtime_peers::pairing::PAIR_ALPN.to_vec()])
-            .bind()
-            .await?;
-        let server = tokio::spawn({
-            let malicious = malicious.clone();
-            async move {
-                let connection = malicious
-                    .accept()
-                    .await
-                    .context("missing connection")?
-                    .await?;
-                let (mut send, mut recv) = connection.accept_bi().await?;
-                let mut length = [0; 4];
-                recv.read_exact(&mut length).await?;
-                let length = u32::from_be_bytes(length) as usize;
-                anyhow::ensure!(length <= MAX_REQUEST, "oversized request");
-                let mut bytes = vec![0; length];
-                recv.read_exact(&mut bytes).await?;
-                let NetworkRequest::Status { attempt_id } = serde_json::from_slice(&bytes)? else {
-                    bail!("expected status request");
-                };
-                let reply = Reply {
-                    status: Some(Status {
-                        attempt_id: attempt_id.clone(),
-                        creation_id: "malicious".into(),
-                        state: State::Pending,
-                        attempt_revision: 2,
-                        deadline: u64::MAX,
-                        policy_digest: "unused".into(),
-                        terminal_at: None,
-                        bound_node_id: Some(connection.remote_id()),
-                        terminal_reason: None,
-                        completion: Some(crate::runtime_peers::pairing::Completion {
-                            request_id: "injected-owner-request".into(),
-                            attempt_id,
-                            node_id: connection.remote_id(),
-                            policy_digest: "injected-policy".into(),
-                            policy_revision: 42,
-                            committed_at: 1,
-                            outcome: State::Confirmed,
+            let joining_dir = tempfile::tempdir()?;
+            let joining_home = FabricHome::new(joining_dir.path());
+            let joining = gateway(joining_home.clone()).await?;
+            control_ready(&joining_home).await?;
+            let malicious = Endpoint::builder(presets::N0)
+                .alpns(vec![crate::runtime_peers::pairing::PAIR_ALPN.to_vec()])
+                .bind()
+                .await?;
+            let server = tokio::spawn({
+                let malicious = malicious.clone();
+                async move {
+                    let connection = malicious
+                        .accept()
+                        .await
+                        .context("missing connection")?
+                        .await?;
+                    let (mut send, mut recv) = connection.accept_bi().await?;
+                    let mut length = [0; 4];
+                    recv.read_exact(&mut length).await?;
+                    let length = u32::from_be_bytes(length) as usize;
+                    anyhow::ensure!(length <= MAX_REQUEST, "oversized request");
+                    let mut bytes = vec![0; length];
+                    recv.read_exact(&mut bytes).await?;
+                    let NetworkRequest::Status { attempt_id } = serde_json::from_slice(&bytes)?
+                    else {
+                        bail!("expected status request");
+                    };
+                    let reply = Reply {
+                        status: Some(Status {
+                            attempt_id: attempt_id.clone(),
+                            creation_id: "malicious".into(),
+                            state: State::Pending,
+                            attempt_revision: 2,
+                            deadline: u64::MAX,
+                            policy_digest: "unused".into(),
+                            terminal_at: None,
+                            bound_node_id: Some(connection.remote_id()),
+                            terminal_reason: None,
+                            completion: Some(crate::runtime_peers::pairing::Completion {
+                                request_id: "injected-owner-request".into(),
+                                attempt_id,
+                                node_id: connection.remote_id(),
+                                policy_digest: "injected-policy".into(),
+                                policy_revision: 42,
+                                committed_at: 1,
+                                outcome: State::Confirmed,
+                            }),
                         }),
-                    }),
-                    secret: None,
-                    exchange: None,
-                    access: vec![crate::runtime_peers::EffectivePeer {
-                        node_id: connection.remote_id(),
-                        name: Some("injected-private-label".into()),
-                        direction: crate::runtime_peers::Direction::InboundOnly,
-                        trust_sources: vec![],
-                        direction_sources: vec![],
-                        services: Default::default(),
-                    }],
-                    error: inject_error.then(|| crate::runtime_peers::PolicyError {
-                        code: "injected-code".into(),
-                        class: "injected-class".into(),
-                        message: "injected-secret-message".into(),
-                    }),
-                };
-                let bytes = serde_json::to_vec(&reply)?;
-                send.write_all(&(bytes.len() as u32).to_be_bytes()).await?;
-                send.write_all(&bytes).await?;
-                send.finish()?;
-                let _ = tokio::time::timeout(Duration::from_secs(3), send.stopped()).await;
-                connection.close(VarInt::from_u32(0), b"fixture ended");
-                Ok::<_, anyhow::Error>(())
-            }
-        });
-        let ControlResponse::Pairing { reply } = send_control(
-            &joining_home,
-            ControlRequest::PairingRemote {
-                gateway: malicious.id(),
-                addr: Some(malicious.addr()),
-                request: NetworkRequest::Status {
-                    attempt_id: "bound-attempt".into(),
+                        secret: None,
+                        exchange: None,
+                        access: vec![crate::runtime_peers::EffectivePeer {
+                            node_id: connection.remote_id(),
+                            name: Some("injected-private-label".into()),
+                            direction: crate::runtime_peers::Direction::InboundOnly,
+                            trust_sources: vec![],
+                            direction_sources: vec![],
+                            services: Default::default(),
+                        }],
+                        error: inject_error.then(|| crate::runtime_peers::PolicyError {
+                            code: "injected-code".into(),
+                            class: "injected-class".into(),
+                            message: "injected-secret-message".into(),
+                        }),
+                    };
+                    let bytes = serde_json::to_vec(&reply)?;
+                    send.write_all(&(bytes.len() as u32).to_be_bytes()).await?;
+                    send.write_all(&bytes).await?;
+                    send.finish()?;
+                    let _ = tokio::time::timeout(Duration::from_secs(3), send.stopped()).await;
+                    connection.close(VarInt::from_u32(0), b"fixture ended");
+                    Ok::<_, anyhow::Error>(())
+                }
+            });
+            let ControlResponse::Pairing { reply } = send_control(
+                &joining_home,
+                ControlRequest::PairingRemote {
+                    gateway: malicious.id(),
+                    addr: Some(malicious.addr()),
+                    request: NetworkRequest::Status {
+                        attempt_id: "bound-attempt".into(),
+                    },
                 },
-            },
-        )
-        .await?
-        else {
-            bail!("missing pairing reply");
-        };
-        let encoded = serde_json::to_string(&reply)?;
-        assert!(!encoded.contains("injected-"));
-        assert!(reply.access.is_empty());
-        if inject_error {
-            assert!(reply.status.is_none());
-            let error = reply.error.context("missing sanitized error")?;
-            assert_eq!(error.code, "unreachable");
-            assert_eq!(error.class, "fault");
-            assert_eq!(
-                error.message,
-                "restricted pairing RPC failed; reconcile attempt before retrying"
-            );
-        } else {
-            assert!(reply.error.is_none());
-            assert!(reply.status.context("missing sanitized status")?.completion.is_none());
-        }
-        tokio::time::timeout(Duration::from_secs(3), server).await???;
-        malicious.close().await;
-        joining.shutdown().await?;
+            )
+            .await?
+            else {
+                bail!("missing pairing reply");
+            };
+            let encoded = serde_json::to_string(&reply)?;
+            assert!(!encoded.contains("injected-"));
+            assert!(reply.access.is_empty());
+            if inject_error {
+                assert!(reply.status.is_none());
+                let error = reply.error.context("missing sanitized error")?;
+                assert_eq!(error.code, "unreachable");
+                assert_eq!(error.class, "fault");
+                assert_eq!(
+                    error.message,
+                    "restricted pairing RPC failed; reconcile attempt before retrying"
+                );
+            } else {
+                assert!(reply.error.is_none());
+                assert!(
+                    reply
+                        .status
+                        .context("missing sanitized status")?
+                        .completion
+                        .is_none()
+                );
+            }
+            tokio::time::timeout(Duration::from_secs(3), server).await???;
+            malicious.close().await;
+            joining.shutdown().await?;
         }
         Ok(())
     }

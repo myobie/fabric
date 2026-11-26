@@ -36,7 +36,13 @@ pub(super) async fn runtime_peer_expiry_loop(state: Arc<DaemonState>) {
                 _ = writer_state.cancel.cancelled() => return,
                 _ = ticks.tick() => {}
             }
-            if writer_state.expiry_policy.read().await.expired_generation().is_none() {
+            if writer_state
+                .expiry_policy
+                .read()
+                .await
+                .expired_generation()
+                .is_none()
+            {
                 continue;
             }
             let _serial = writer_state.policy_update.lock().await;
@@ -46,7 +52,8 @@ pub(super) async fn runtime_peer_expiry_loop(state: Arc<DaemonState>) {
             loop {
                 let transaction = with_runtime(runtime.clone(), |runtime| {
                     Ok(runtime.expired_transactions()?.into_iter().next())
-                }).await;
+                })
+                .await;
                 let transaction = match transaction {
                     Ok(Some(transaction)) => transaction,
                     Ok(None) => break,
@@ -56,14 +63,24 @@ pub(super) async fn runtime_peer_expiry_loop(state: Arc<DaemonState>) {
                     }
                 };
                 let node_id = transaction.operations[0].node_id();
-                let result = writer_state.commit_runtime_transaction_with_revocations(
-                    runtime.clone(), transaction, Some(writer_pending.clone()),
-                ).await;
+                let result = writer_state
+                    .commit_runtime_transaction_with_revocations(
+                        runtime.clone(),
+                        transaction,
+                        Some(writer_pending.clone()),
+                    )
+                    .await;
                 match result {
                     Ok(receipt) => {
                         let mut pending = writer_pending.lock().unwrap();
-                        pending.admissions.retain(|entry| entry.peer != node_id || !receipt.cancellation.admissions.contains(&entry.id));
-                        pending.sessions.retain(|entry| entry.peer() != node_id || !receipt.cancellation.sessions.contains(&entry.id));
+                        pending.admissions.retain(|entry| {
+                            entry.peer != node_id
+                                || !receipt.cancellation.admissions.contains(&entry.id)
+                        });
+                        pending.sessions.retain(|entry| {
+                            entry.peer() != node_id
+                                || !receipt.cancellation.sessions.contains(&entry.id)
+                        });
                     }
                     Err(error) => {
                         warn!(%error, "runtime peer expiry persistence failed; expired access remains closed");
@@ -82,7 +99,9 @@ pub(super) async fn runtime_peer_expiry_loop(state: Arc<DaemonState>) {
             _ = state.cancel.cancelled() => break,
             _ = ticks.tick() => {}
         }
-        state.enforce_runtime_expiry(&mut book, &mut observed_generation, &pending).await;
+        state
+            .enforce_runtime_expiry(&mut book, &mut observed_generation, &pending)
+            .await;
     }
     // Do not abort an in-flight durable commit on shutdown.
     let _ = writer.await;
@@ -152,7 +171,9 @@ impl DaemonState {
             *book = current.clone();
             *observed_generation = None;
         }
-        let Some(generation) = book.expired_generation() else { return; };
+        let Some(generation) = book.expired_generation() else {
+            return;
+        };
         if *observed_generation == Some(generation) {
             return;
         }
@@ -177,7 +198,9 @@ impl DaemonState {
                 pending.deadline = selected.deadline;
                 pending.timed_out = selected.timed_out.clone();
             }
-            pending.admissions.extend(selected.admissions.iter().cloned());
+            pending
+                .admissions
+                .extend(selected.admissions.iter().cloned());
             pending.sessions.extend(selected.sessions.iter().cloned());
             pending.admissions.sort_by_key(|entry| entry.id);
             pending.admissions.dedup_by_key(|entry| entry.id);
@@ -185,7 +208,11 @@ impl DaemonState {
             pending.sessions.dedup_by(|a, b| a.id == b.id);
         }
         self.signal_runtime_revocations(&selected).await;
-        self.monitor_runtime_revocations(self.runtime_peers.as_ref().unwrap().clone(), None, selected);
+        self.monitor_runtime_revocations(
+            self.runtime_peers.as_ref().unwrap().clone(),
+            None,
+            selected,
+        );
     }
 
     async fn publish_runtime_policy(&self, published: &mut PeerBook, book: PeerBook) {
@@ -287,7 +314,9 @@ impl DaemonState {
         let policy = self.policy_update.clone();
         let quarantine = self.policy_quarantine.clone();
         tokio::spawn(async move {
-            let mut reported_timeout = selected.timed_out.load(std::sync::atomic::Ordering::Relaxed);
+            let mut reported_timeout = selected
+                .timed_out
+                .load(std::sync::atomic::Ordering::Relaxed);
             loop {
                 let mut status = selected
                     .status(tokio::time::Instant::now() >= deadline)
@@ -297,7 +326,9 @@ impl DaemonState {
                     status.state == CancellationState::TimedOut && !reported_timeout;
                 if first_timeout {
                     reported_timeout = true;
-                    selected.timed_out.store(true, std::sync::atomic::Ordering::Relaxed);
+                    selected
+                        .timed_out
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
                     warn!(event = "policy_cancellation_timeout", code = "cancellation_timeout", ?request_id, admissions = ?status.remaining_admissions, sessions = ?status.remaining_sessions, "revocation did not finish within two seconds");
                 }
                 // Keep the missed bound visible even after the remaining
@@ -396,23 +427,27 @@ impl DaemonState {
                 .read_pairing(move |runtime| runtime.pairing_request(request))
                 .await;
         }
-        if matches!(&request,
+        if matches!(
+            &request,
             runtime_peers::pairing::Request::PairSend { .. }
-            | runtime_peers::pairing::Request::PairReceive { .. }
+                | runtime_peers::pairing::Request::PairReceive { .. }
         ) {
             let checking = request.clone();
-            match self.read_pairing_result(move |runtime| {
-                runtime.pairing_exchange_owner_read(&checking)
-            }).await {
+            match self
+                .read_pairing_result(move |runtime| runtime.pairing_exchange_owner_read(&checking))
+                .await
+            {
                 Ok(Some(reply)) => return reply,
-                Ok(None) => {},
-                Err(error) => return runtime_peers::pairing::Reply {
-                    status: None,
-                    secret: None,
-                    exchange: None,
-                    access: vec![],
-                    error: Some(PolicyError::of(&error)),
-                },
+                Ok(None) => {}
+                Err(error) => {
+                    return runtime_peers::pairing::Reply {
+                        status: None,
+                        secret: None,
+                        exchange: None,
+                        access: vec![],
+                        error: Some(PolicyError::of(&error)),
+                    };
+                }
             }
         }
         self.commit_pairing(move |runtime| runtime.pairing_request(request))
@@ -424,25 +459,35 @@ impl DaemonState {
         node: EndpointId,
         request: runtime_peers::pairing::NetworkRequest,
     ) -> runtime_peers::pairing::Reply {
-        if matches!(&request,
+        if matches!(
+            &request,
             runtime_peers::pairing::NetworkRequest::Send { .. }
-            | runtime_peers::pairing::NetworkRequest::Receive { .. }
+                | runtime_peers::pairing::NetworkRequest::Receive { .. }
         ) {
             let checking = request.clone();
-            match self.read_pairing_result(move |runtime| {
-                runtime.pairing_exchange_network_read(node, &checking)
-            }).await {
+            match self
+                .read_pairing_result(move |runtime| {
+                    runtime.pairing_exchange_network_read(node, &checking)
+                })
+                .await
+            {
                 Ok(Some(reply)) => return reply,
-                Ok(None) => return self.commit_pairing(move |runtime| {
-                    runtime.pairing_network_request(node, request)
-                }).await,
-                Err(error) => return runtime_peers::pairing::Reply {
-                    status: None,
-                    secret: None,
-                    exchange: None,
-                    access: vec![],
-                    error: Some(PolicyError::of(&error)),
-                },
+                Ok(None) => {
+                    return self
+                        .commit_pairing(move |runtime| {
+                            runtime.pairing_network_request(node, request)
+                        })
+                        .await;
+                }
+                Err(error) => {
+                    return runtime_peers::pairing::Reply {
+                        status: None,
+                        secret: None,
+                        exchange: None,
+                        access: vec![],
+                        error: Some(PolicyError::of(&error)),
+                    };
+                }
             }
         }
         let checked = self.pairing_network_read(node, &request).await;
@@ -471,13 +516,18 @@ impl DaemonState {
         // before spawning and move ownership into the worker's access closure,
         // so even a timed-out worker waiting on the runtime mutex remains counted.
         // Waiting for capacity is async and cancellation drops only that waiter.
-        let permit = self.pairing_read_slots.clone().acquire_owned().await
+        let permit = self
+            .pairing_read_slots
+            .clone()
+            .acquire_owned()
+            .await
             .context("pairing runtime read semaphore closed")?;
         let request = request.clone();
         self.read_pairing_result(move |runtime| {
             let _permit = permit;
             runtime.pairing_network_read(node, &request)
-        }).await
+        })
+        .await
     }
 
     async fn confirm_pairing(
@@ -579,11 +629,13 @@ impl DaemonState {
     }
 
     pub(super) async fn has_active_pairing_attempts(&self) -> Result<bool> {
-        self.read_pairing_result(|runtime| Ok(runtime.pairing_has_active_attempts())).await
+        self.read_pairing_result(|runtime| Ok(runtime.pairing_has_active_attempts()))
+            .await
     }
 
     pub(super) async fn pairing_expiry_due(&self) -> Result<bool> {
-        self.read_pairing_result(|runtime| Ok(runtime.pairing_expiry_due())).await
+        self.read_pairing_result(|runtime| Ok(runtime.pairing_expiry_due()))
+            .await
     }
 
     pub(super) async fn reject_pairing_frame(
@@ -591,7 +643,8 @@ impl DaemonState {
         node: EndpointId,
         attempt_id: String,
     ) -> runtime_peers::pairing::Reply {
-        self.commit_pairing(move |runtime| runtime.reject_pairing_frame(node, &attempt_id)).await
+        self.commit_pairing(move |runtime| runtime.reject_pairing_frame(node, &attempt_id))
+            .await
     }
 
     pub(super) async fn read_pairing_result<T: Send + 'static>(
@@ -599,25 +652,31 @@ impl DaemonState {
         operation: impl FnOnce(&mut runtime_peers::RuntimePeers) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let runtime = self.runtime_peers.as_ref().ok_or_else(|| {
-            FabricError::new(ErrorCode::RuntimePeersDisabled, "pairing requires --runtime-peers")
+            FabricError::new(
+                ErrorCode::RuntimePeersDisabled,
+                "pairing requires --runtime-peers",
+            )
         })?;
         with_runtime(runtime.clone(), operation).await
     }
 
     async fn read_pairing(
         &self,
-        operation: impl FnOnce(&mut runtime_peers::RuntimePeers) -> Result<runtime_peers::pairing::Reply>
-            + Send + 'static,
+        operation: impl FnOnce(
+            &mut runtime_peers::RuntimePeers,
+        ) -> Result<runtime_peers::pairing::Reply>
+        + Send
+        + 'static,
     ) -> runtime_peers::pairing::Reply {
-        self.read_pairing_result(operation).await.unwrap_or_else(|error| {
-            runtime_peers::pairing::Reply {
+        self.read_pairing_result(operation)
+            .await
+            .unwrap_or_else(|error| runtime_peers::pairing::Reply {
                 status: None,
                 secret: None,
                 exchange: None,
                 access: vec![],
                 error: Some(PolicyError::of(&error)),
-            }
-        })
+            })
     }
 
     pub(super) async fn commit_pairing(
@@ -784,7 +843,8 @@ impl DaemonState {
         runtime: Arc<std::sync::Mutex<runtime_peers::RuntimePeers>>,
         transaction: runtime_peers::Transaction,
     ) -> Result<runtime_peers::MutationReply> {
-        self.commit_runtime_transaction_with_revocations(runtime, transaction, None).await
+        self.commit_runtime_transaction_with_revocations(runtime, transaction, None)
+            .await
     }
 
     async fn commit_runtime_transaction_with_revocations(
@@ -800,9 +860,7 @@ impl DaemonState {
             let transaction = transaction.clone();
             let home = self.home.clone();
             tokio::task::spawn_blocking(move || {
-                let runtime = runtime
-                    .lock()
-                    .unwrap_or_else(|poison| poison.into_inner());
+                let runtime = runtime.lock().unwrap_or_else(|poison| poison.into_inner());
                 let prepared = if automatic_expiry {
                     runtime.prepare_expiry(&transaction)?
                 } else {
@@ -848,15 +906,32 @@ impl DaemonState {
                 selected.deadline = selected.deadline.min(prior.deadline);
                 selected.timed_out = prior.timed_out.clone();
             }
-            selected.admissions.extend(prior.admissions.iter().filter(|entry| entry.peer == node_id).cloned());
-            selected.sessions.extend(prior.sessions.iter().filter(|entry| entry.peer() == node_id).cloned());
+            selected.admissions.extend(
+                prior
+                    .admissions
+                    .iter()
+                    .filter(|entry| entry.peer == node_id)
+                    .cloned(),
+            );
+            selected.sessions.extend(
+                prior
+                    .sessions
+                    .iter()
+                    .filter(|entry| entry.peer() == node_id)
+                    .cloned(),
+            );
             selected.admissions.sort_by_key(|entry| entry.id);
             selected.admissions.dedup_by_key(|entry| entry.id);
             selected.sessions.sort_by(|a, b| a.id.cmp(&b.id));
             selected.sessions.dedup_by(|a, b| a.id == b.id);
         }
-        let mut cancellation = selected.status(tokio::time::Instant::now() >= selected.deadline).await;
-        if selected.timed_out.load(std::sync::atomic::Ordering::Relaxed) {
+        let mut cancellation = selected
+            .status(tokio::time::Instant::now() >= selected.deadline)
+            .await;
+        if selected
+            .timed_out
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
             cancellation.state = CancellationState::TimedOut;
         }
         let book = prepared.book.clone();
@@ -1163,10 +1238,19 @@ mod tests {
         .await?
     }
 
-    async fn wait_expiry_receipt(home: &FabricHome, request_id: &str) -> Result<runtime_peers::MutationReply> {
+    async fn wait_expiry_receipt(
+        home: &FabricHome,
+        request_id: &str,
+    ) -> Result<runtime_peers::MutationReply> {
         tokio::time::timeout(Duration::from_secs(4), async {
             loop {
-                let reply = request(home, Request::Cancellation { request_id: request_id.into() }).await?;
+                let reply = request(
+                    home,
+                    Request::Cancellation {
+                        request_id: request_id.into(),
+                    },
+                )
+                .await?;
                 if let Some(receipt) = reply.mutation {
                     if receipt.cancellation.state != CancellationState::Pending {
                         return Ok::<_, anyhow::Error>(receipt);
@@ -1174,7 +1258,8 @@ mod tests {
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-        }).await?
+        })
+        .await?
     }
 
     #[tokio::test]
@@ -1189,20 +1274,44 @@ mod tests {
         trust_server(&client_home, &client, &server).await?;
         let (echo, task) = echo_server().await?;
         server.expose_tcp("work/0", echo).await?;
-        let deadline = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() + 600;
+        let deadline = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs()
+            + 600;
         let deadline_signed = i64::try_from(deadline)?;
-        mutate(&home, "expiring", 0, vec![
-            add(&client, "client"), grant(&client, &["work/0"]),
-            Operation::SetExpiry { node_id: client.id(), expires_at: deadline_signed },
-        ]).await?;
-        let addr = client.dial_tcp("server", "work/0", "127.0.0.1:0".into()).await?;
+        mutate(
+            &home,
+            "expiring",
+            0,
+            vec![
+                add(&client, "client"),
+                grant(&client, &["work/0"]),
+                Operation::SetExpiry {
+                    node_id: client.id(),
+                    expires_at: deadline_signed,
+                },
+            ],
+        )
+        .await?;
+        let addr = client
+            .dial_tcp("server", "work/0", "127.0.0.1:0".into())
+            .await?;
         let mut stream = tokio::net::TcpStream::connect(&addr).await?;
         round_trip(&mut stream, b"live-before-expiry").await?;
-        with_runtime(server.state().runtime_peers.as_ref().unwrap().clone(), move |runtime| {
-            runtime.advance_expiry_for_test(deadline);
-            Ok(())
-        }).await?;
-        let request_id = runtime_peers::RuntimePeers::expiry_request_id("controller", client.id(), deadline_signed, "expiring");
+        with_runtime(
+            server.state().runtime_peers.as_ref().unwrap().clone(),
+            move |runtime| {
+                runtime.advance_expiry_for_test(deadline);
+                Ok(())
+            },
+        )
+        .await?;
+        let request_id = runtime_peers::RuntimePeers::expiry_request_id(
+            "controller",
+            client.id(),
+            deadline_signed,
+            "expiring",
+        );
         let receipt = wait_expiry_receipt(&home, &request_id).await?;
         assert_eq!(receipt.committed_revision, 2);
         assert_eq!(receipt.cancellation.state, CancellationState::Complete);
@@ -1213,7 +1322,13 @@ mod tests {
         let mut byte = [0];
         let ended = tokio::time::timeout(Duration::from_secs(1), stream.read(&mut byte)).await?;
         assert!(!matches!(ended, Ok(1..)));
-        assert!(client.state().open_stream("server", b"work/0").await.is_err());
+        assert!(
+            client
+                .state()
+                .open_stream("server", b"work/0")
+                .await
+                .is_err()
+        );
         client.shutdown().await?;
         server.shutdown().await?;
         task.abort();
@@ -1221,27 +1336,69 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn expiry_cancellation_bypasses_blocked_policy_publication_and_disk_writers() -> Result<()> {
+    async fn expiry_cancellation_bypasses_blocked_policy_publication_and_disk_writers() -> Result<()>
+    {
         let _serial = SERIAL.lock().await;
         let dir = tempfile::tempdir()?;
         let home = FabricHome::new(dir.path());
         let server = FabricNode::start_with_daemon_options(home.clone(), options()).await?;
         let state = server.state();
         let peer = iroh::SecretKey::from_bytes(&[42; 32]).public();
-        let deadline = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() + 600;
+        let deadline = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs()
+            + 600;
         let deadline_signed = i64::try_from(deadline)?;
-        mutate(&home, "expiring", 0, vec![
-            Operation::AddPeer { node_id: peer, name: None, direction: None, addr: None },
-            Operation::SetGrants { node_id: peer, grants: vec!["exec".into(), "echo".into()] },
-            Operation::SetExpiry { node_id: peer, expires_at: deadline_signed },
-        ]).await?;
-        let residual = request(&home, transaction("residual", "residual", 1, vec![
-            Operation::AddPeer { node_id: peer, name: None, direction: None, addr: None },
-            Operation::SetGrants { node_id: peer, grants: vec!["echo".into()] },
-        ])).await?;
+        mutate(
+            &home,
+            "expiring",
+            0,
+            vec![
+                Operation::AddPeer {
+                    node_id: peer,
+                    name: None,
+                    direction: None,
+                    addr: None,
+                },
+                Operation::SetGrants {
+                    node_id: peer,
+                    grants: vec!["exec".into(), "echo".into()],
+                },
+                Operation::SetExpiry {
+                    node_id: peer,
+                    expires_at: deadline_signed,
+                },
+            ],
+        )
+        .await?;
+        let residual = request(
+            &home,
+            transaction(
+                "residual",
+                "residual",
+                1,
+                vec![
+                    Operation::AddPeer {
+                        node_id: peer,
+                        name: None,
+                        direction: None,
+                        addr: None,
+                    },
+                    Operation::SetGrants {
+                        node_id: peer,
+                        grants: vec!["echo".into()],
+                    },
+                ],
+            ),
+        )
+        .await?;
         assert!(residual.error.is_none());
-        let expiring = state.admissions.admit(peer, crate::admission::Grant::Service("exec".into()));
-        let residual = state.admissions.admit(peer, crate::admission::Grant::Service("echo".into()));
+        let expiring = state
+            .admissions
+            .admit(peer, crate::admission::Grant::Service("exec".into()));
+        let residual = state
+            .admissions
+            .admit(peer, crate::admission::Grant::Service("echo".into()));
         let connection = state.admissions.admit(peer, crate::admission::Grant::Trust);
         let book = state.peer_book.read().await.clone();
         let policy = state.policy_update.lock().await;
@@ -1266,7 +1423,12 @@ mod tests {
         disk_worker.await?;
         drop(publication);
         drop(policy);
-        let request_id = runtime_peers::RuntimePeers::expiry_request_id("controller", peer, deadline_signed, "expiring");
+        let request_id = runtime_peers::RuntimePeers::expiry_request_id(
+            "controller",
+            peer,
+            deadline_signed,
+            "expiring",
+        );
         let receipt = wait_expiry_receipt(&home, &request_id).await?;
         assert!(!receipt.removals[0].effective_trust_removed);
         assert!(!receipt.cancellation.admissions.is_empty());
@@ -1285,22 +1447,41 @@ mod tests {
         let server = FabricNode::start_with_daemon_options(home.clone(), options()).await?;
         let state = server.state();
         let peers = [44, 45].map(|byte| iroh::SecretKey::from_bytes(&[byte; 32]).public());
-        let deadline = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() + 600;
+        let deadline = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs()
+            + 600;
         let deadline_signed = i64::try_from(deadline)?;
         let mut operations = Vec::new();
         for peer in peers {
-            operations.push(Operation::AddPeer { node_id: peer, name: None, direction: None, addr: None });
-            operations.push(Operation::SetExpiry { node_id: peer, expires_at: deadline_signed });
+            operations.push(Operation::AddPeer {
+                node_id: peer,
+                name: None,
+                direction: None,
+                addr: None,
+            });
+            operations.push(Operation::SetExpiry {
+                node_id: peer,
+                expires_at: deadline_signed,
+            });
         }
         mutate(&home, "expiring-together", 0, operations).await?;
-        let first = state.admissions.admit(peers[0], crate::admission::Grant::Trust);
-        let second = state.admissions.admit(peers[1], crate::admission::Grant::Trust);
+        let first = state
+            .admissions
+            .admit(peers[0], crate::admission::Grant::Trust);
+        let second = state
+            .admissions
+            .admit(peers[1], crate::admission::Grant::Trust);
         // Hold cleanup until the sweeper has selected both records' work.
         let policy = state.policy_update.lock().await;
-        with_runtime(state.runtime_peers.as_ref().unwrap().clone(), move |runtime| {
-            runtime.advance_expiry_for_test(deadline);
-            Ok(())
-        }).await?;
+        with_runtime(
+            state.runtime_peers.as_ref().unwrap().clone(),
+            move |runtime| {
+                runtime.advance_expiry_for_test(deadline);
+                Ok(())
+            },
+        )
+        .await?;
         tokio::time::timeout(Duration::from_secs(2), first.revoked().cancelled()).await?;
         tokio::time::timeout(Duration::from_secs(2), second.revoked().cancelled()).await?;
         let book = state.peer_book.read().await.clone();
@@ -1311,7 +1492,10 @@ mod tests {
         drop(policy);
         for (peer, admission_id) in peers.into_iter().zip(ids) {
             let request_id = runtime_peers::RuntimePeers::expiry_request_id(
-                "controller", peer, deadline_signed, "expiring-together",
+                "controller",
+                peer,
+                deadline_signed,
+                "expiring-together",
             );
             let receipt = wait_expiry_receipt(&home, &request_id).await?;
             assert_eq!(receipt.cancellation.admissions, [admission_id]);
@@ -1332,35 +1516,68 @@ mod tests {
         let server = FabricNode::start_with_daemon_options(home.clone(), options()).await?;
         let state = server.state();
         let peer = iroh::SecretKey::from_bytes(&[43; 32]).public();
-        let deadline = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() + 600;
+        let deadline = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs()
+            + 600;
         let deadline_signed = i64::try_from(deadline)?;
-        mutate(&home, "expiring", 0, vec![
-            Operation::AddPeer { node_id: peer, name: None, direction: None, addr: None },
-            Operation::SetExpiry { node_id: peer, expires_at: deadline_signed },
-        ]).await?;
+        mutate(
+            &home,
+            "expiring",
+            0,
+            vec![
+                Operation::AddPeer {
+                    node_id: peer,
+                    name: None,
+                    direction: None,
+                    addr: None,
+                },
+                Operation::SetExpiry {
+                    node_id: peer,
+                    expires_at: deadline_signed,
+                },
+            ],
+        )
+        .await?;
         let admission = state.admissions.admit(peer, crate::admission::Grant::Trust);
         let policy = state.policy_update.lock().await;
-        with_runtime(state.runtime_peers.as_ref().unwrap().clone(), move |runtime| {
-            runtime.advance_expiry_for_test(deadline);
-            Ok(())
-        }).await?;
+        with_runtime(
+            state.runtime_peers.as_ref().unwrap().clone(),
+            move |runtime| {
+                runtime.advance_expiry_for_test(deadline);
+                Ok(())
+            },
+        )
+        .await?;
         tokio::time::timeout(Duration::from_secs(2), admission.revoked().cancelled()).await?;
         // Keep the real admission alive past its cancellation bound while the
         // durable sequencer is blocked. No mock completion or sleeping guess.
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
-                if state.pending_policy_revocations.lock().unwrap().iter()
-                    .any(|selected| selected.timed_out.load(std::sync::atomic::Ordering::Relaxed))
+                if state
+                    .pending_policy_revocations
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|selected| {
+                        selected
+                            .timed_out
+                            .load(std::sync::atomic::Ordering::Relaxed)
+                    })
                 {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-        }).await?;
+        })
+        .await?;
         drop(admission);
         drop(policy);
         let request_id = runtime_peers::RuntimePeers::expiry_request_id(
-            "controller", peer, deadline_signed, "expiring",
+            "controller",
+            peer,
+            deadline_signed,
+            "expiring",
         );
         let receipt = wait_expiry_receipt(&home, &request_id).await?;
         assert_eq!(receipt.cancellation.state, CancellationState::TimedOut);
@@ -1371,7 +1588,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn expiry_sweep_refreshes_stale_policy_and_preserves_new_residual_sessions() -> Result<()> {
+    async fn expiry_sweep_refreshes_stale_policy_and_preserves_new_residual_sessions() -> Result<()>
+    {
         let _serial = SERIAL.lock().await;
         let server_dir = tempfile::tempdir()?;
         let client_dir = tempfile::tempdir()?;
@@ -1384,28 +1602,59 @@ mod tests {
         let (echo, task) = echo_server().await?;
         server.expose_tcp("kept/0", echo.clone()).await?;
         server.expose_tcp("withdrawn/0", echo).await?;
-        let deadline = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() + 600;
-        mutate(&home, "expiring", 0, vec![
-            add(&client, "client"), grant(&client, &["kept/0", "withdrawn/0"]),
-            Operation::SetExpiry { node_id: client.id(), expires_at: i64::try_from(deadline)? },
-        ]).await?;
+        let deadline = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs()
+            + 600;
+        mutate(
+            &home,
+            "expiring",
+            0,
+            vec![
+                add(&client, "client"),
+                grant(&client, &["kept/0", "withdrawn/0"]),
+                Operation::SetExpiry {
+                    node_id: client.id(),
+                    expires_at: i64::try_from(deadline)?,
+                },
+            ],
+        )
+        .await?;
         // Deterministically pause the sweep with the exact stale generation it
         // would have cached before a concurrent residual-policy publication.
         let mut stale = state.expiry_policy.read().await.clone();
-        let reply = request(&home, transaction("residual", "residual", 1, vec![
-            add(&client, "client"), grant(&client, &["kept/0"]),
-        ])).await?;
+        let reply = request(
+            &home,
+            transaction(
+                "residual",
+                "residual",
+                1,
+                vec![add(&client, "client"), grant(&client, &["kept/0"])],
+            ),
+        )
+        .await?;
         assert!(reply.error.is_none());
-        let kept_addr = client.dial_tcp("server", "kept/0", "127.0.0.1:0".into()).await?;
-        let withdrawn_addr = client.dial_tcp("server", "withdrawn/0", "127.0.0.1:0".into()).await?;
+        let kept_addr = client
+            .dial_tcp("server", "kept/0", "127.0.0.1:0".into())
+            .await?;
+        let withdrawn_addr = client
+            .dial_tcp("server", "withdrawn/0", "127.0.0.1:0".into())
+            .await?;
         let mut kept_stream = tokio::net::TcpStream::connect(&kept_addr).await?;
         let mut withdrawn_stream = tokio::net::TcpStream::connect(&withdrawn_addr).await?;
         round_trip(&mut kept_stream, b"new-residual-session").await?;
         round_trip(&mut withdrawn_stream, b"last-expiring-source").await?;
-        let kept = state.admissions.admit(client.id(), crate::admission::Grant::Service("kept/0".into()));
-        let withdrawn = state.admissions.admit(client.id(), crate::admission::Grant::Service("withdrawn/0".into()));
+        let kept = state.admissions.admit(
+            client.id(),
+            crate::admission::Grant::Service("kept/0".into()),
+        );
+        let withdrawn = state.admissions.admit(
+            client.id(),
+            crate::admission::Grant::Service("withdrawn/0".into()),
+        );
         let pending = std::sync::Mutex::new(Revocations {
-            admissions: vec![], sessions: vec![],
+            admissions: vec![],
+            sessions: vec![],
             deadline: tokio::time::Instant::now() + Duration::from_secs(2),
             timed_out: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         });
@@ -1413,14 +1662,20 @@ mod tests {
         let (paused_tx, paused_rx) = tokio::sync::oneshot::channel();
         let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
         *state.expiry_sweep_pause.lock().unwrap() = Some((paused_tx, resume_rx));
-        with_runtime(state.runtime_peers.as_ref().unwrap().clone(), move |runtime| {
-            runtime.advance_expiry_for_test(deadline);
-            Ok(())
-        }).await?;
+        with_runtime(
+            state.runtime_peers.as_ref().unwrap().clone(),
+            move |runtime| {
+                runtime.advance_expiry_for_test(deadline);
+                Ok(())
+            },
+        )
+        .await?;
         let sweep_state = state.clone();
         let sweep = tokio::spawn(async move {
             let mut observed = None;
-            sweep_state.enforce_runtime_expiry(&mut stale, &mut observed, &pending).await;
+            sweep_state
+                .enforce_runtime_expiry(&mut stale, &mut observed, &pending)
+                .await;
         });
         tokio::time::timeout(Duration::from_secs(2), paused_rx).await??;
         // A publication cannot pass a sweep paused between refresh and signal.
@@ -1431,7 +1686,8 @@ mod tests {
         assert!(!kept.revoked().is_cancelled());
         round_trip(&mut kept_stream, b"still-permitted-after-expiry").await?;
         let mut byte = [0];
-        let ended = tokio::time::timeout(Duration::from_secs(2), withdrawn_stream.read(&mut byte)).await?;
+        let ended =
+            tokio::time::timeout(Duration::from_secs(2), withdrawn_stream.read(&mut byte)).await?;
         assert!(!matches!(ended, Ok(1..)));
         drop(withdrawn);
         drop(kept);
@@ -1443,36 +1699,62 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn expiry_forward_observation_then_rollback_cancels_live_work_after_600_elapsed_seconds() -> Result<()> {
+    async fn expiry_forward_observation_then_rollback_cancels_live_work_after_600_elapsed_seconds()
+    -> Result<()> {
         let _serial = SERIAL.lock().await;
         let dir = tempfile::tempdir()?;
         let home = FabricHome::new(dir.path());
         let server = FabricNode::start_with_daemon_options(home.clone(), options()).await?;
         let state = server.state();
         let peer = iroh::SecretKey::from_bytes(&[44; 32]).public();
-        let forward = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() + 3_600;
-        with_runtime(state.runtime_peers.as_ref().unwrap().clone(), move |runtime| {
-            runtime.advance_expiry_for_test(forward);
-            Ok(())
-        }).await?;
+        let forward = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs()
+            + 3_600;
+        with_runtime(
+            state.runtime_peers.as_ref().unwrap().clone(),
+            move |runtime| {
+                runtime.advance_expiry_for_test(forward);
+                Ok(())
+            },
+        )
+        .await?;
         let deadline = i64::try_from(forward + 600)?;
-        mutate(&home, "expiring", 0, vec![
-            Operation::AddPeer { node_id: peer, name: None, direction: None, addr: None },
-            Operation::SetExpiry { node_id: peer, expires_at: deadline },
-        ]).await?;
+        mutate(
+            &home,
+            "expiring",
+            0,
+            vec![
+                Operation::AddPeer {
+                    node_id: peer,
+                    name: None,
+                    direction: None,
+                    addr: None,
+                },
+                Operation::SetExpiry {
+                    node_id: peer,
+                    expires_at: deadline,
+                },
+            ],
+        )
+        .await?;
         let admission = state.admissions.admit(peer, crate::admission::Grant::Trust);
         let book = state.peer_book.read().await.clone();
         let policy = state.policy_update.lock().await;
         with_runtime(state.runtime_peers.as_ref().unwrap().clone(), |runtime| {
             runtime.elapse_expiry_for_test(Duration::from_secs(600));
             Ok(())
-        }).await?;
+        })
+        .await?;
         assert!(!book.accepts_inbound(&peer));
         tokio::time::timeout(Duration::from_secs(2), admission.revoked().cancelled()).await?;
         drop(admission);
         drop(policy);
         let request_id = runtime_peers::RuntimePeers::expiry_request_id(
-            "controller", peer, deadline, "expiring",
+            "controller",
+            peer,
+            deadline,
+            "expiring",
         );
         let receipt = wait_expiry_receipt(&home, &request_id).await?;
         assert!(receipt.removals[0].effective_trust_removed);
@@ -1487,27 +1769,48 @@ mod tests {
         peer: EndpointId,
         name: Option<String>,
     ) -> Result<runtime_peers::pairing::ConfirmRequest> {
-        use runtime_peers::pairing::{ConfirmRequest, NetworkRequest, Policy, Request as PairRequest};
-        let issued = state.pairing_request(PairRequest::Issue {
-            owner: "controller".into(),
-            creation_id: creation_id.into(),
-            deadline: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)?.as_secs() + 600,
-            policy: Policy { grants: vec!["echo".into()], name, direction: Direction::Normal },
-        }).await;
+        use runtime_peers::pairing::{
+            ConfirmRequest, NetworkRequest, Policy, Request as PairRequest,
+        };
+        let issued = state
+            .pairing_request(PairRequest::Issue {
+                owner: "controller".into(),
+                creation_id: creation_id.into(),
+                deadline: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)?
+                    .as_secs()
+                    + 600,
+                policy: Policy {
+                    grants: vec!["echo".into()],
+                    name,
+                    direction: Direction::Normal,
+                },
+            })
+            .await;
         assert!(issued.error.is_none(), "{:?}", issued.error);
         let attempt_id = issued.status.context("issued status")?.attempt_id;
-        let bound = state.pairing_network_request(peer, NetworkRequest::Present {
-            attempt_id: attempt_id.clone(),
-            secret: issued.secret.context("issued secret")?,
-        }).await;
+        let bound = state
+            .pairing_network_request(
+                peer,
+                NetworkRequest::Present {
+                    attempt_id: attempt_id.clone(),
+                    secret: issued.secret.context("issued secret")?,
+                },
+            )
+            .await;
         assert!(bound.error.is_none(), "{:?}", bound.error);
         Ok(ConfirmRequest {
             owner: "controller".into(),
             attempt_id,
             expected_node_id: peer,
             expected_attempt_revision: bound.status.context("bound status")?.attempt_revision,
-            expected_policy_revision: state.runtime_peers.as_ref().unwrap().lock().unwrap().revision(),
+            expected_policy_revision: state
+                .runtime_peers
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .revision(),
             request_id: format!("confirm-{creation_id}"),
         })
     }
@@ -1536,17 +1839,31 @@ mod tests {
         let mut other = confirmation.clone();
         other.request_id = "other-confirm-same-attempt".into();
         let first = state.pairing_request(PairRequest::Confirm { confirmation });
-        let second = state.pairing_request(PairRequest::Confirm { confirmation: other });
+        let second = state.pairing_request(PairRequest::Confirm {
+            confirmation: other,
+        });
         tokio::pin!(first, second);
         queue_policy_writer(first.as_mut()).await;
         queue_policy_writer(second.as_mut()).await;
         drop(barrier);
         let (first, second) = tokio::join!(first, second);
         assert!(first.error.is_none(), "{:?}", first.error);
-        assert!(second.error.is_some(), "distinct request must not replay the winner");
+        assert!(
+            second.error.is_some(),
+            "distinct request must not replay the winner"
+        );
         assert_eq!(first.status.unwrap().completion.unwrap().policy_revision, 1);
         assert_eq!(first.access.len(), 1, "owner reply lost provenance");
-        assert_eq!(state.runtime_peers.as_ref().unwrap().lock().unwrap().revision(), 1);
+        assert_eq!(
+            state
+                .runtime_peers
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .revision(),
+            1
+        );
         assert_eq!(state.peer_book.read().await.peers().len(), 1);
         node.shutdown().await?;
         Ok(())
@@ -1558,7 +1875,9 @@ mod tests {
         let _serial = SERIAL.lock().await;
         for confirm_first in [true, false] {
             let dir = tempfile::tempdir()?;
-            let node = FabricNode::start_with_daemon_options(FabricHome::new(dir.path()), options()).await?;
+            let node =
+                FabricNode::start_with_daemon_options(FabricHome::new(dir.path()), options())
+                    .await?;
             let state = node.state();
             let peer = iroh::SecretKey::from_bytes(&[82; 32]).public();
             let confirmation = pending_confirmation(&state, "reject-race", peer, None).await?;
@@ -1585,10 +1904,28 @@ mod tests {
             assert_eq!(confirm.error.is_none(), confirm_first);
             assert_eq!(reject.error.is_none(), !confirm_first);
             let winner = if confirm_first { confirm } else { reject };
-            assert_eq!(winner.status.unwrap().state,
-                if confirm_first { State::Confirmed } else { State::Rejected });
-            assert_eq!(state.peer_book.read().await.peers().len(), usize::from(confirm_first));
-            assert_eq!(state.runtime_peers.as_ref().unwrap().lock().unwrap().revision(), u64::from(confirm_first));
+            assert_eq!(
+                winner.status.unwrap().state,
+                if confirm_first {
+                    State::Confirmed
+                } else {
+                    State::Rejected
+                }
+            );
+            assert_eq!(
+                state.peer_book.read().await.peers().len(),
+                usize::from(confirm_first)
+            );
+            assert_eq!(
+                state
+                    .runtime_peers
+                    .as_ref()
+                    .unwrap()
+                    .lock()
+                    .unwrap()
+                    .revision(),
+                u64::from(confirm_first)
+            );
             node.shutdown().await?;
         }
         Ok(())
@@ -1600,14 +1937,22 @@ mod tests {
         let _serial = SERIAL.lock().await;
         for confirm_first in [true, false] {
             let dir = tempfile::tempdir()?;
-            let node = FabricNode::start_with_daemon_options(FabricHome::new(dir.path()), options()).await?;
+            let node =
+                FabricNode::start_with_daemon_options(FabricHome::new(dir.path()), options())
+                    .await?;
             let state = node.state();
             let peer = iroh::SecretKey::from_bytes(&[83; 32]).public();
             let confirmation = pending_confirmation(&state, "remove-race", peer, None).await?;
             let barrier = state.policy_update.lock().await;
-            let confirm = state.pairing_request(PairRequest::Confirm { confirmation: confirmation.clone() });
-            let remove = state.runtime_peer_request(transaction("controller", "remove-race", 1,
-                vec![Operation::RemovePeer { node_id: peer }]));
+            let confirm = state.pairing_request(PairRequest::Confirm {
+                confirmation: confirmation.clone(),
+            });
+            let remove = state.runtime_peer_request(transaction(
+                "controller",
+                "remove-race",
+                1,
+                vec![Operation::RemovePeer { node_id: peer }],
+            ));
             tokio::pin!(confirm, remove);
             if confirm_first {
                 queue_policy_writer(confirm.as_mut()).await;
@@ -1623,18 +1968,35 @@ mod tests {
             if !confirm_first {
                 // Removal at revision 1 cannot commit before confirmation creates it.
                 assert_eq!(remove.error.unwrap().code, "policy_revision_conflict");
-                let removed = state.runtime_peer_request(transaction("controller", "remove-after-race", 1,
-                    vec![Operation::RemovePeer { node_id: peer }])).await;
+                let removed = state
+                    .runtime_peer_request(transaction(
+                        "controller",
+                        "remove-after-race",
+                        1,
+                        vec![Operation::RemovePeer { node_id: peer }],
+                    ))
+                    .await;
                 assert!(removed.error.is_none(), "{:?}", removed.error);
             }
             assert!(state.peer_book.read().await.peers().is_empty());
             let durable = fs::read(dir.path().join("runtime-peers.toml"))?;
-            let replay = state.pairing_request(PairRequest::Confirm { confirmation }).await;
+            let replay = state
+                .pairing_request(PairRequest::Confirm { confirmation })
+                .await;
             assert!(replay.error.is_none(), "{:?}", replay.error);
             assert_eq!(replay.status, confirm.status);
             assert!(state.peer_book.read().await.peers().is_empty());
             assert_eq!(fs::read(dir.path().join("runtime-peers.toml"))?, durable);
-            assert_eq!(state.runtime_peers.as_ref().unwrap().lock().unwrap().revision(), 2);
+            assert_eq!(
+                state
+                    .runtime_peers
+                    .as_ref()
+                    .unwrap()
+                    .lock()
+                    .unwrap()
+                    .revision(),
+                2
+            );
             node.shutdown().await?;
         }
         Ok(())
@@ -1650,16 +2012,37 @@ mod tests {
         let state = node.state();
         let peer = iroh::SecretKey::from_bytes(&[84; 32]).public();
         let existing = iroh::SecretKey::from_bytes(&[85; 32]).public();
-        let added = state.runtime_peer_request(transaction("controller", "existing-before-fault", 0,
-            vec![
-                Operation::AddPeer { node_id: existing, name: None, direction: None, addr: None },
-                Operation::SetGrants { node_id: existing, grants: vec!["echo".into()] },
-            ])).await;
+        let added = state
+            .runtime_peer_request(transaction(
+                "controller",
+                "existing-before-fault",
+                0,
+                vec![
+                    Operation::AddPeer {
+                        node_id: existing,
+                        name: None,
+                        direction: None,
+                        addr: None,
+                    },
+                    Operation::SetGrants {
+                        node_id: existing,
+                        grants: vec!["echo".into()],
+                    },
+                ],
+            ))
+            .await;
         assert!(added.error.is_none(), "{:?}", added.error);
         let confirmation = pending_confirmation(&state, "indeterminate", peer, None).await?;
         let runtime = state.runtime_peers.as_ref().unwrap();
-        runtime.lock().unwrap().panic_confirmation_and_fault_for_test();
-        let failed = state.pairing_request(PairRequest::Confirm { confirmation: confirmation.clone() }).await;
+        runtime
+            .lock()
+            .unwrap()
+            .panic_confirmation_and_fault_for_test();
+        let failed = state
+            .pairing_request(PairRequest::Confirm {
+                confirmation: confirmation.clone(),
+            })
+            .await;
         assert_eq!(failed.error.unwrap().code, "runtime_commit_indeterminate");
         assert!(state.peer_book.read().await.peers().is_empty());
         assert!(state.policy_quarantine.lock().await.is_some());
@@ -1674,22 +2057,39 @@ mod tests {
         let mut retry = confirmation.clone();
         retry.expected_policy_revision = revision;
         retry.request_id = "non-replay-after-double-fault".into();
-        let refused = state.pairing_request(PairRequest::Confirm { confirmation: retry }).await;
+        let refused = state
+            .pairing_request(PairRequest::Confirm {
+                confirmation: retry,
+            })
+            .await;
         assert_eq!(refused.error.unwrap().code, "runtime_state_unavailable");
-        let refused = state.runtime_peer_request(transaction("controller", "set-after-double-fault", revision,
-            vec![Operation::SetGrants { node_id: existing, grants: vec![] }])).await;
+        let refused = state
+            .runtime_peer_request(transaction(
+                "controller",
+                "set-after-double-fault",
+                revision,
+                vec![Operation::SetGrants {
+                    node_id: existing,
+                    grants: vec![],
+                }],
+            ))
+            .await;
         assert_eq!(refused.error.unwrap().code, "runtime_state_unavailable");
-        let refused = state.pairing_request(PairRequest::Cancel {
-            owner: confirmation.owner.clone(),
-            creation_id: "indeterminate".into(),
-        }).await;
+        let refused = state
+            .pairing_request(PairRequest::Cancel {
+                owner: confirmation.owner.clone(),
+                creation_id: "indeterminate".into(),
+            })
+            .await;
         assert_eq!(refused.error.unwrap().code, "runtime_state_unavailable");
         assert!(state.peer_book.read().await.peers().is_empty());
         assert_eq!(fs::read(home.root().join("runtime-peers.toml"))?, durable);
         state.reload_peers().await?;
         assert!(state.policy_quarantine.lock().await.is_none());
         assert_eq!(state.peer_book.read().await.peers().len(), 2);
-        let replay = state.pairing_request(PairRequest::Confirm { confirmation }).await;
+        let replay = state
+            .pairing_request(PairRequest::Confirm { confirmation })
+            .await;
         assert!(replay.error.is_none(), "{:?}", replay.error);
         assert_eq!(replay.status.unwrap().state, State::Confirmed);
         assert_eq!(fs::read(home.root().join("runtime-peers.toml"))?, durable);
@@ -1710,43 +2110,70 @@ mod tests {
         let original = fs::read(home.peers_path())?;
         let node = FabricNode::start_with_daemon_options(home.clone(), options()).await?;
         let state = node.state();
-        let confirmation = pending_confirmation(&state, "static-conflict", peer, Some("permit-label".into())).await?;
+        let confirmation =
+            pending_confirmation(&state, "static-conflict", peer, Some("permit-label".into()))
+                .await?;
         let durable = fs::read(home.root().join("runtime-peers.toml"))?;
-        let reply = state.pairing_request(PairRequest::Confirm { confirmation }).await;
-        assert!(reply.error.is_some(), "confirmation replaced existing static trust");
+        let reply = state
+            .pairing_request(PairRequest::Confirm { confirmation })
+            .await;
+        assert!(
+            reply.error.is_some(),
+            "confirmation replaced existing static trust"
+        );
         assert_eq!(fs::read(home.peers_path())?, original);
         assert_eq!(fs::read(home.root().join("runtime-peers.toml"))?, durable);
-        assert_eq!(state.runtime_peers.as_ref().unwrap().lock().unwrap().revision(), 0);
+        assert_eq!(
+            state
+                .runtime_peers
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .revision(),
+            0
+        );
         assert_eq!(state.peer_book.read().await.peers().len(), 1);
         node.shutdown().await?;
         Ok(())
     }
 
     #[tokio::test]
-    async fn pairing_network_reads_and_invalid_credentials_bypass_admission_barriers() -> Result<()> {
+    async fn pairing_network_reads_and_invalid_credentials_bypass_admission_barriers() -> Result<()>
+    {
         use runtime_peers::pairing::{NetworkRequest, Policy, Request as PairRequest};
         let _serial = SERIAL.lock().await;
         let dir = tempfile::tempdir()?;
         let home = FabricHome::new(dir.path());
         let node = FabricNode::start_with_daemon_options(home.clone(), options()).await?;
         let state = node.state();
-        let created = state.pairing_request(PairRequest::Issue {
-            owner: "controller".into(),
-            creation_id: "read-barrier".into(),
-            deadline: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)?.as_secs() + 600,
-            policy: Policy {
-                grants: vec!["echo".into()],
-                name: None,
-                direction: Direction::Normal,
-            },
-        }).await;
+        let created = state
+            .pairing_request(PairRequest::Issue {
+                owner: "controller".into(),
+                creation_id: "read-barrier".into(),
+                deadline: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)?
+                    .as_secs()
+                    + 600,
+                policy: Policy {
+                    grants: vec!["echo".into()],
+                    name: None,
+                    direction: Direction::Normal,
+                },
+            })
+            .await;
         let attempt_id = created.status.context("issued status")?.attempt_id;
         let secret = created.secret.context("issued secret")?;
         let peer = iroh::SecretKey::from_bytes(&[79; 32]).public();
-        let bound = state.pairing_network_request(peer, NetworkRequest::Present {
-            attempt_id: attempt_id.clone(), secret,
-        }).await;
+        let bound = state
+            .pairing_network_request(
+                peer,
+                NetworkRequest::Present {
+                    attempt_id: attempt_id.clone(),
+                    secret,
+                },
+            )
+            .await;
         assert!(bound.error.is_none());
         let before = fs::read(home.root().join("runtime-peers.toml"))?;
         let _policy = state.policy_update.lock().await;
@@ -1755,34 +2182,44 @@ mod tests {
             let reply = tokio::time::timeout(
                 Duration::from_secs(1),
                 state.pairing_network_request(peer, NetworkRequest::Status { attempt_id: id }),
-            ).await?;
+            )
+            .await?;
             assert_eq!(reply.error.is_some(), expected_error);
         }
-        let sent = tokio::time::timeout(Duration::from_secs(1),
-            state.pairing_network_request(peer, NetworkRequest::Send {
-                attempt_id: attempt_id.clone(),
-                sequence: 1,
-                digest: blake3::hash(&[42]).to_hex().to_string(),
-                payload: runtime_peers::pairing::Payload::new(vec![42]),
-            }),
-        ).await?;
+        let sent = tokio::time::timeout(
+            Duration::from_secs(1),
+            state.pairing_network_request(
+                peer,
+                NetworkRequest::Send {
+                    attempt_id: attempt_id.clone(),
+                    sequence: 1,
+                    digest: blake3::hash(&[42]).to_hex().to_string(),
+                    payload: runtime_peers::pairing::Payload::new(vec![42]),
+                },
+            ),
+        )
+        .await?;
         assert!(sent.error.is_none(), "{:?}", sent.error);
-        let received = tokio::time::timeout(Duration::from_secs(1),
+        let received = tokio::time::timeout(
+            Duration::from_secs(1),
             state.pairing_request(PairRequest::PairReceive {
                 owner: "controller".into(),
                 attempt_id: attempt_id.clone(),
                 ack: None,
             }),
-        ).await?;
+        )
+        .await?;
         assert!(received.error.is_none(), "{:?}", received.error);
         assert!(received.exchange.is_some());
-        let acknowledged = tokio::time::timeout(Duration::from_secs(1),
+        let acknowledged = tokio::time::timeout(
+            Duration::from_secs(1),
             state.pairing_request(PairRequest::PairReceive {
                 owner: "controller".into(),
                 attempt_id,
                 ack: Some(1),
             }),
-        ).await?;
+        )
+        .await?;
         assert!(acknowledged.error.is_none(), "{:?}", acknowledged.error);
         assert_eq!(before, fs::read(home.root().join("runtime-peers.toml"))?);
         assert!(state.policy_quarantine.lock().await.is_none());

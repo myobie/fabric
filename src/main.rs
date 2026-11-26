@@ -9,7 +9,6 @@ use std::{
 use anyhow::{Context, Result, bail};
 use clap::{CommandFactory, Parser, Subcommand};
 use fabric::{
-    error::{ErrorCode, FabricError},
     config::{
         DEFAULT_EXEC_MAX_CHILDREN, DialOptions, FabricHome, GitAccess, PeerBook,
         generate_identity_file, load_or_create_identity, parse_addr_json, parse_node_id,
@@ -18,6 +17,7 @@ use fabric::{
     daemon::{
         DaemonOptions, FabricNode, init_daemon_tracing, run_daemon_with_options, send_control,
     },
+    error::{ErrorCode, FabricError},
     service::{self, ServiceInstallOptions},
     sync::cli::SyncCommands,
     sync::config::{SyncBook, SyncEntry, SyncPeers, SyncPolicy},
@@ -647,25 +647,47 @@ async fn run(cli: Cli) -> Result<()> {
             let home = FabricHome::resolve(cli.home)?;
             match command {
                 Commands::Key { .. } => unreachable!("key commands are handled before home setup"),
-                Commands::Identity { command } => {
-                    match command {
-                        IdentityCommands::Prepare => {
-                            let prepared = fabric::identity::prepare(&home)?;
-                            if json { print_json(&serde_json::to_value(&prepared)?)?; }
-                            else { println!("current\t{}\nnext\t{}", prepared.current, prepared.next); }
-                        }
-                        IdentityCommands::Status => {
-                            let status = fabric::identity::status(&home)?;
-                            if json { print_json(&serde_json::to_value(&status)?)?; }
-                            else { println!("current\t{}\nnext\t{}\nstate\t{}", status.current, status.next.map(|id| id.to_string()).unwrap_or_else(|| "-".into()), status.state); }
-                        }
-                        IdentityCommands::Activate { expect_current, expect_next } => {
-                            let activated = activate_identity(&home, expect_current, expect_next).await?;
-                            if json { print_json(&serde_json::to_value(&activated)?)?; }
-                            else { println!("previous\t{}\nactive\t{}\noutcome\t{}", activated.previous, activated.active, activated.outcome); }
+                Commands::Identity { command } => match command {
+                    IdentityCommands::Prepare => {
+                        let prepared = fabric::identity::prepare(&home)?;
+                        if json {
+                            print_json(&serde_json::to_value(&prepared)?)?;
+                        } else {
+                            println!("current\t{}\nnext\t{}", prepared.current, prepared.next);
                         }
                     }
-                }
+                    IdentityCommands::Status => {
+                        let status = fabric::identity::status(&home)?;
+                        if json {
+                            print_json(&serde_json::to_value(&status)?)?;
+                        } else {
+                            println!(
+                                "current\t{}\nnext\t{}\nstate\t{}",
+                                status.current,
+                                status
+                                    .next
+                                    .map(|id| id.to_string())
+                                    .unwrap_or_else(|| "-".into()),
+                                status.state
+                            );
+                        }
+                    }
+                    IdentityCommands::Activate {
+                        expect_current,
+                        expect_next,
+                    } => {
+                        let activated =
+                            activate_identity(&home, expect_current, expect_next).await?;
+                        if json {
+                            print_json(&serde_json::to_value(&activated)?)?;
+                        } else {
+                            println!(
+                                "previous\t{}\nactive\t{}\noutcome\t{}",
+                                activated.previous, activated.active, activated.outcome
+                            );
+                        }
+                    }
+                },
                 Commands::Id => {
                     let key = load_or_create_identity(&home)?;
                     if json {
@@ -681,11 +703,7 @@ async fn run(cli: Cli) -> Result<()> {
                     }
                     response => bail!("unexpected daemon response: {response:?}"),
                 },
-                Commands::Audit {
-                    since,
-                    peer,
-                    limit,
-                } => {
+                Commands::Audit { since, peer, limit } => {
                     let since = since
                         .as_deref()
                         .map(parse_audit_duration)
@@ -1191,8 +1209,14 @@ async fn run(cli: Cli) -> Result<()> {
                     } else {
                         match send_control(
                             &home,
-                            ControlRequest::Dial { peer, protocol, options },
-                        ).await? {
+                            ControlRequest::Dial {
+                                peer,
+                                protocol,
+                                options,
+                            },
+                        )
+                        .await?
+                        {
                             ControlResponse::Dial { socket } if json => {
                                 print_json(&serde_json::json!({ "socket": socket }))?;
                             }
@@ -1314,10 +1338,7 @@ async fn run(cli: Cli) -> Result<()> {
                     {
                         Ok(response) => response,
                         Err(error) => {
-                            probe_unanswerable(
-                                error.context("probe could not be answered"),
-                                json,
-                            );
+                            probe_unanswerable(error.context("probe could not be answered"), json);
                         }
                     };
                     match response {
@@ -1332,11 +1353,8 @@ async fn run(cli: Cli) -> Result<()> {
                             code,
                         } => {
                             if json {
-                                let code = probe_outcome_code(
-                                    &outcome,
-                                    error.as_deref(),
-                                    code.as_deref(),
-                                );
+                                let code =
+                                    probe_outcome_code(&outcome, error.as_deref(), code.as_deref());
                                 println!(
                                     "{}",
                                     serde_json::json!({
@@ -1787,14 +1805,13 @@ mod json_flag_tests {
             probe_outcome_code("unreachable", Some("no path"), None),
             Some(ErrorCode::Unreachable)
         );
-        assert_eq!(probe_outcome_code("timeout", None, None), Some(ErrorCode::Timeout));
+        assert_eq!(
+            probe_outcome_code("timeout", None, None),
+            Some(ErrorCode::Timeout)
+        );
         // The daemon's code wins over the text, which need not name one.
         assert_eq!(
-            probe_outcome_code(
-                "unreachable",
-                Some("peer is offline"),
-                Some("peer_offline")
-            ),
+            probe_outcome_code("unreachable", Some("peer is offline"), Some("peer_offline")),
             Some(ErrorCode::PeerOffline)
         );
     }
@@ -3016,11 +3033,7 @@ fn invalid_argument(message: String) -> anyhow::Error {
 /// The error code behind a probe answer other than `supported`: the one the
 /// daemon sent, else one the error text carries (or the text older peers
 /// send); a protocol nobody refused is one the peer does not expose.
-fn probe_outcome_code(
-    outcome: &str,
-    error: Option<&str>,
-    sent: Option<&str>,
-) -> Option<ErrorCode> {
+fn probe_outcome_code(outcome: &str, error: Option<&str>, sent: Option<&str>) -> Option<ErrorCode> {
     let carried = sent
         .and_then(|code| code.parse().ok())
         .or_else(|| error.and_then(fabric::error::code_in_text));
@@ -3123,7 +3136,14 @@ async fn identity_stop_lease(home: &FabricHome) -> Result<std::fs::File> {
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-    }).await.map_err(|_| FabricError::new(ErrorCode::DaemonStopTimeout, "daemon did not stop within 15 seconds"))?
+    })
+    .await
+    .map_err(|_| {
+        FabricError::new(
+            ErrorCode::DaemonStopTimeout,
+            "daemon did not stop within 15 seconds",
+        )
+    })?
 }
 
 /// Activation must finish its rename/restart or old-key recovery after stopping
@@ -3140,7 +3160,9 @@ impl IdentityActivationSignals {
     fn install() -> Result<Self> {
         extern "C" fn finish_activation(_: libc::c_int) {}
 
-        let mut guard = Self { previous: [None, None, None] };
+        let mut guard = Self {
+            previous: [None, None, None],
+        };
         // SAFETY: zero initializes the platform sigaction structure; its mask is
         // initialized below, and the handler neither accesses memory nor calls
         // anything that could violate async-signal safety.
@@ -3171,44 +3193,76 @@ impl Drop for IdentityActivationSignals {
             if let Some(previous) = previous {
                 // SAFETY: restore exactly the disposition returned by sigaction;
                 // the pointer is valid and no old-action output is requested.
-                unsafe { libc::sigaction(signal, previous, std::ptr::null_mut()); }
+                unsafe {
+                    libc::sigaction(signal, previous, std::ptr::null_mut());
+                }
             }
         }
     }
 }
 
-async fn activate_identity(home: &FabricHome, current: iroh::EndpointId, next: iroh::EndpointId) -> Result<fabric::identity::Activated> {
-    let _signals = IdentityActivationSignals::install().context("protect identity activation from cancellation signals")?;
+async fn activate_identity(
+    home: &FabricHome,
+    current: iroh::EndpointId,
+    next: iroh::EndpointId,
+) -> Result<fabric::identity::Activated> {
+    let _signals = IdentityActivationSignals::install()
+        .context("protect identity activation from cancellation signals")?;
     let snapshot_attempted = std::cell::Cell::new(false);
     let stop_attempted = std::cell::Cell::new(false);
-    fabric::identity::activate_with_restart(home, current, next, || async {
-        let live = identity_live_status(home).await?;
-        if live.is_none() {
-            return identity_stop_lease(home).await;
-        }
-        snapshot_attempted.set(true);
-        let response = identity_control(home, ControlRequest::IdentitySnapshot { current, next }).await?;
-        let ControlResponse::IdentitySnapshot { runtime_peers } = response else {
-            bail!("unexpected identity snapshot response: {response:?}");
-        };
-        fabric::identity::record_runtime_mode(home, runtime_peers)?;
-        stop_attempted.set(true);
-        identity_control(home, ControlRequest::Shutdown).await?;
-        identity_stop_lease(home).await
-    }, || reconcile_identity_daemon(home, next),
-       |error| recover_identity_activation(home, current, snapshot_attempted.get(), stop_attempted.get(), error),
-    ).await
+    fabric::identity::activate_with_restart(
+        home,
+        current,
+        next,
+        || async {
+            let live = identity_live_status(home).await?;
+            if live.is_none() {
+                return identity_stop_lease(home).await;
+            }
+            snapshot_attempted.set(true);
+            let response =
+                identity_control(home, ControlRequest::IdentitySnapshot { current, next }).await?;
+            let ControlResponse::IdentitySnapshot { runtime_peers } = response else {
+                bail!("unexpected identity snapshot response: {response:?}");
+            };
+            fabric::identity::record_runtime_mode(home, runtime_peers)?;
+            stop_attempted.set(true);
+            identity_control(home, ControlRequest::Shutdown).await?;
+            identity_stop_lease(home).await
+        },
+        || reconcile_identity_daemon(home, next),
+        |error| {
+            recover_identity_activation(
+                home,
+                current,
+                snapshot_attempted.get(),
+                stop_attempted.get(),
+                error,
+            )
+        },
+    )
+    .await
 }
 
-async fn recover_identity_activation(home: &FabricHome, current: iroh::EndpointId, snapshot_attempted: bool, stop_attempted: bool, error: anyhow::Error) -> anyhow::Error {
-    if !snapshot_attempted || load_or_create_identity(home).map_or(true, |key| key.public() != current) {
+async fn recover_identity_activation(
+    home: &FabricHome,
+    current: iroh::EndpointId,
+    snapshot_attempted: bool,
+    stop_attempted: bool,
+    error: anyhow::Error,
+) -> anyhow::Error {
+    if !snapshot_attempted
+        || load_or_create_identity(home).map_or(true, |key| key.public() != current)
+    {
         return error;
     }
     let cleanup = fabric::identity::discard_runtime_snapshot(home);
     // A live old daemon may have fenced exposures before a failed control
     // reply. Clear that fence even when the stop request was never sent.
     let abort = match identity_live_status(home).await {
-        Ok(Some(_)) => identity_control(home, ControlRequest::IdentityAbort { current }).await.map(|_| ()),
+        Ok(Some(_)) => identity_control(home, ControlRequest::IdentityAbort { current })
+            .await
+            .map(|_| ()),
         Ok(None) => Ok(()),
         Err(error) => Err(error),
     };
@@ -3241,7 +3295,9 @@ async fn reconcile_identity_daemon(home: &FabricHome, expected: iroh::EndpointId
         while tokio::time::Instant::now() < until {
             live = identity_live_status(home).await?;
             match &live {
-                Some(ControlResponse::Status { node_id, .. }) if node_id == &expected => return Ok(()),
+                Some(ControlResponse::Status { node_id, .. }) if node_id == &expected => {
+                    return Ok(());
+                }
                 Some(_) => break,
                 None => tokio::time::sleep(Duration::from_millis(50)).await,
             }
@@ -3264,8 +3320,24 @@ async fn reconcile_identity_daemon(home: &FabricHome, expected: iroh::EndpointId
         // A crash after rename may leave no daemon to accept a Restart request.
         // Preserve the daemon's opt-in runtime policy mode recorded before swap.
         let runtime_peers = home.root().join("identity.runtime-peers").exists();
-        tokio::time::timeout(Duration::from_secs(15), spawn_daemon_with_output(home, DaemonOptions { runtime_peers, ..DaemonOptions::default() }, false))
-            .await.map_err(|_| FabricError::new(ErrorCode::Timeout, "replacement daemon spawn/readiness timed out"))??;
+        tokio::time::timeout(
+            Duration::from_secs(15),
+            spawn_daemon_with_output(
+                home,
+                DaemonOptions {
+                    runtime_peers,
+                    ..DaemonOptions::default()
+                },
+                false,
+            ),
+        )
+        .await
+        .map_err(|_| {
+            FabricError::new(
+                ErrorCode::Timeout,
+                "replacement daemon spawn/readiness timed out",
+            )
+        })??;
     }
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
@@ -3788,9 +3860,15 @@ async fn spawn_daemon(home: &FabricHome, options: DaemonOptions) -> Result<()> {
     spawn_daemon_with_output(home, options, true).await
 }
 
-async fn spawn_daemon_with_output(home: &FabricHome, options: DaemonOptions, announce: bool) -> Result<()> {
+async fn spawn_daemon_with_output(
+    home: &FabricHome,
+    options: DaemonOptions,
+    announce: bool,
+) -> Result<()> {
     if send_control(home, ControlRequest::Status).await.is_ok() {
-        if announce { println!("already running"); }
+        if announce {
+            println!("already running");
+        }
         return Ok(());
     }
 
@@ -3830,7 +3908,9 @@ async fn spawn_daemon_with_output(home: &FabricHome, options: DaemonOptions, ann
     let started = Instant::now();
     loop {
         if send_control(home, ControlRequest::Status).await.is_ok() {
-            if announce { println!("started"); }
+            if announce {
+                println!("started");
+            }
             return Ok(());
         }
         if started.elapsed() > Duration::from_secs(10) {
@@ -3850,13 +3930,21 @@ mod identity_review_tests {
     fn activation_signal_subprocess(signal: libc::c_int) -> Result<()> {
         for recovery in [false, true] {
             let output = ProcessCommand::new(std::env::current_exe()?)
-                .args(["--exact", "identity_review_tests::identity_activation_signal_child", "--nocapture"])
+                .args([
+                    "--exact",
+                    "identity_review_tests::identity_activation_signal_child",
+                    "--nocapture",
+                ])
                 .env("FABRIC_ACTIVATION_TEST_SIGNAL", signal.to_string())
                 .env("FABRIC_ACTIVATION_TEST_RECOVERY", recovery.to_string())
                 .output()?;
-            assert!(output.status.success(),
+            assert!(
+                output.status.success(),
                 "activation signal {signal}, recovery={recovery}: {}\nstdout: {}\nstderr: {}",
-                output.status, String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
         }
         Ok(())
     }
@@ -3881,13 +3969,17 @@ mod identity_review_tests {
         use std::os::unix::process::ExitStatusExt;
         use tokio::io::{AsyncBufReadExt, BufReader};
 
-        let Ok(signal) = std::env::var("FABRIC_ACTIVATION_TEST_SIGNAL") else { return Ok(()); };
+        let Ok(signal) = std::env::var("FABRIC_ACTIVATION_TEST_SIGNAL") else {
+            return Ok(());
+        };
         let signal: libc::c_int = signal.parse()?;
         let recovery = std::env::var("FABRIC_ACTIVATION_TEST_RECOVERY")? == "true";
         assert!(IdentityActivationSignals::SIGNALS.contains(&signal));
         // SAFETY: only this disposable subprocess is affected. Establish a
         // terminating disposition so each regression fails without the guard.
-        unsafe { libc::signal(signal, libc::SIG_DFL); }
+        unsafe {
+            libc::signal(signal, libc::SIG_DFL);
+        }
         let dir = tempfile::tempdir()?;
         let home = FabricHome::new(dir.path());
         let prepared = fabric::identity::prepare(&home)?;
@@ -3918,15 +4010,21 @@ mod identity_review_tests {
                         ControlResponse::Status {
                             node_id: load_or_create_identity(&server_home)?.public().to_string(),
                             endpoint_addr: serde_json::Value::Null,
-                            exposed_protocols: vec![], dial_sockets: vec![],
-                            allow_shell: false, allow_exec: false, audit: None,
+                            exposed_protocols: vec![],
+                            dial_sockets: vec![],
+                            allow_shell: false,
+                            allow_exec: false,
+                            audit: None,
                         }
                     }
-                    ControlRequest::IdentitySnapshot { .. } => {
-                        ControlResponse::IdentitySnapshot { runtime_peers: false }
-                    }
+                    ControlRequest::IdentitySnapshot { .. } => ControlResponse::IdentitySnapshot {
+                        runtime_peers: false,
+                    },
                     ControlRequest::Shutdown => {
-                        assert_eq!(load_or_create_identity(&server_home)?.public(), prepared.current);
+                        assert_eq!(
+                            load_or_create_identity(&server_home)?.public(),
+                            prepared.current
+                        );
                         drop(lease.take());
                         stopped = true;
                         if recovery {
@@ -3946,17 +4044,27 @@ mod identity_review_tests {
                     ControlRequest::IdentityAbort { .. } => ControlResponse::Ok,
                     request => bail!("unexpected activation request: {request:?}"),
                 };
-                stream.get_mut().write_all(&serde_json::to_vec(&response)?).await?;
+                stream
+                    .get_mut()
+                    .write_all(&serde_json::to_vec(&response)?)
+                    .await?;
                 stream.get_mut().shutdown().await?;
-                if stopped && ((!recovery && post_stop_signals == 1) || (recovery && post_stop_signals == 2)) {
+                if stopped
+                    && ((!recovery && post_stop_signals == 1)
+                        || (recovery && post_stop_signals == 2))
+                {
                     return Ok::<_, anyhow::Error>(());
                 }
             }
         });
         let result = activate_identity(&home, prepared.current, prepared.next).await;
         if recovery {
-            let error = result.err().context("activation should fail before rename")?;
-            assert!(format!("{error:#}").contains("current identity daemon restarted successfully"));
+            let error = result
+                .err()
+                .context("activation should fail before rename")?;
+            assert!(
+                format!("{error:#}").contains("current identity daemon restarted successfully")
+            );
             assert_eq!(load_or_create_identity(&home)?.public(), prepared.current);
         } else {
             assert_eq!(result?.active, prepared.next);
@@ -3965,9 +4073,15 @@ mod identity_review_tests {
         server.await??;
         let mut restored = std::mem::MaybeUninit::<libc::sigaction>::uninit();
         // SAFETY: querying with a null action only writes the live output.
-        assert_eq!(unsafe { libc::sigaction(signal, std::ptr::null(), restored.as_mut_ptr()) }, 0);
+        assert_eq!(
+            unsafe { libc::sigaction(signal, std::ptr::null(), restored.as_mut_ptr()) },
+            0
+        );
         // SAFETY: the successful query initialized restored.
-        assert_eq!(unsafe { restored.assume_init() }.sa_sigaction, libc::SIG_DFL);
+        assert_eq!(
+            unsafe { restored.assume_init() }.sa_sigaction,
+            libc::SIG_DFL
+        );
         Ok(())
     }
 
@@ -3981,14 +4095,19 @@ mod identity_review_tests {
         drop(listener);
         let activation = activate_identity(&home, prepared.current, prepared.next);
         tokio::pin!(activation);
-        assert!(tokio::time::timeout(Duration::from_millis(100), &mut activation).await.is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut activation)
+                .await
+                .is_err()
+        );
         assert_eq!(load_or_create_identity(&home)?.public(), prepared.current);
         assert!(home.root().join("identity.next.toml").exists());
         Ok(())
     }
 
     #[tokio::test]
-    async fn identity_foreground_stop_waits_for_lifetime_lease_after_socket_refusal() -> Result<()> {
+    async fn identity_foreground_stop_waits_for_lifetime_lease_after_socket_refusal() -> Result<()>
+    {
         let dir = tempfile::tempdir()?;
         let home = FabricHome::new(dir.path());
         home.prepare()?;
@@ -4000,7 +4119,11 @@ mod identity_review_tests {
         assert!(identity_live_status(&home).await?.is_none());
         let stop = identity_stop_lease(&home);
         tokio::pin!(stop);
-        assert!(tokio::time::timeout(Duration::from_millis(100), &mut stop).await.is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut stop)
+                .await
+                .is_err()
+        );
         drop(lease);
         drop(tokio::time::timeout(Duration::from_secs(1), stop).await??);
         Ok(())
@@ -4016,7 +4139,9 @@ mod identity_review_tests {
             let (_stream, _) = listener.accept().await.unwrap();
             std::future::pending::<()>().await;
         });
-        let error = identity_control(&home, ControlRequest::Status).await.unwrap_err();
+        let error = identity_control(&home, ControlRequest::Status)
+            .await
+            .unwrap_err();
         assert_eq!(fabric::error::code_of(&error), ErrorCode::Timeout);
         task.abort();
         Ok(())
@@ -4035,7 +4160,9 @@ mod identity_review_tests {
         });
         reconcile_identity_daemon(&home, expected).await?;
         let node = task.await??;
-        assert!(matches!(identity_live_status(&home).await?, Some(ControlResponse::Status { node_id, .. }) if node_id == expected.to_string()));
+        assert!(
+            matches!(identity_live_status(&home).await?, Some(ControlResponse::Status { node_id, .. }) if node_id == expected.to_string())
+        );
         node.shutdown().await?;
         Ok(())
     }
