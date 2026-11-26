@@ -155,3 +155,52 @@ async fn admission_keys_admit_members_with_exactly_their_rules_grants() -> Resul
     hub_node.shutdown().await?;
     Ok(())
 }
+
+/// A machine that only holds a key is admitted one way. Once it also accepts
+/// the key, a reload alone (no restart) makes its join loop handshake again,
+/// and the other side is admitted too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn accepting_a_held_key_admits_the_other_side_without_a_restart() -> Result<()> {
+    let fleet = HeldKey::generate("fleet")?;
+    let hub = Machine::new(&accepting(&fleet, &["echo"]), &[&fleet])?;
+    let laptop = Machine::new("", &[])?;
+    let hub_node = FabricNode::start(hub.home.clone()).await?;
+
+    // The laptop holds the key, naming the hub, and accepts nobody.
+    let mut held = fleet.clone();
+    held.bootstrap = vec![hub_node.id()];
+    KeyStore::new(laptop.home.keys_dir()).save(&held)?;
+    let laptop_node = FabricNode::start(laptop.home.clone()).await?;
+    let hub_id = hub_node.id().to_string();
+    let laptop_id = laptop_node.id().to_string();
+
+    let joined = laptop_node.state().admit_to(hub_node.addr()).await?;
+    assert_eq!(joined.outcome.admitted_by, Some(fleet.id()));
+    assert_eq!(joined.admitted_server_by, None);
+    assert!(
+        eventually(|| async { laptop_node.ping(&hub_id).await.is_ok() }).await,
+        "the laptop was not admitted at the hub"
+    );
+    assert!(hub_node.ping(&laptop_id).await.is_err());
+
+    // Accept the key on the running laptop, as `fabric trust add` would.
+    fs::write(
+        laptop.home.peers_path(),
+        format!("format = 2\n\n{}", accepting(&fleet, &["echo"])),
+    )?;
+    laptop_node.state().reload_peers().await?;
+    assert!(
+        eventually(|| async { hub_node.ping(&laptop_id).await.is_ok() }).await,
+        "the hub was not admitted at the laptop after it accepted the key"
+    );
+    assert_eq!(
+        PeerBook::load(&laptop.home)?
+            .members()
+            .key_of(&hub_node.id()),
+        Some(&fleet.id())
+    );
+
+    laptop_node.shutdown().await?;
+    hub_node.shutdown().await?;
+    Ok(())
+}

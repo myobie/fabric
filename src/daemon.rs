@@ -416,6 +416,9 @@ pub struct DaemonState {
     last_endpoint_recycle: Mutex<Option<Instant>>,
     peer_book: Arc<RwLock<PeerBook>>,
     policy_update: Arc<Mutex<()>>,
+    /// Woken by every accepted reload, so the admission join loop notices a
+    /// key that became held or accepted without waiting for its next round.
+    trust_changed: tokio::sync::Notify,
     exposures: RwLock<HashMap<Vec<u8>, Exposure>>,
     exposure_update: Mutex<bool>,
     dial_sockets: Mutex<HashMap<(String, String), DialSocket>>,
@@ -1220,6 +1223,7 @@ impl DaemonState {
             last_endpoint_recycle: Mutex::new(None),
             peer_book,
             policy_update: Arc::new(Mutex::new(())),
+            trust_changed: tokio::sync::Notify::new(),
             exposures: RwLock::new(exposures),
             exposure_update: Mutex::new(false),
             dial_sockets: Mutex::new(HashMap::new()),
@@ -1357,6 +1361,7 @@ impl DaemonState {
         // Only here, after a book was accepted and installed. A reload that
         // failed above ended nothing and touched no live work.
         self.revoke_withdrawn(&installed).await;
+        self.trust_changed.notify_one();
         self.peer_connections.presence.retry_now();
         self.announce_to_peers().await;
         Ok(())

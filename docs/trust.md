@@ -116,6 +116,11 @@ bootstrap = ["<node id>", "<node id>"]
 Holding a key and accepting it are separate. Most machines in a fleet do both.
 A cloud session holds the cloud key without accepting cloud-key holders itself.
 
+A running daemon picks up a key that becomes held or accepted (`fabric trust
+key new | import`, `fabric trust add`, or a hand edit followed by `fabric
+reload-peers`) at once: its join loop handshakes with every target again, so
+both sides record each other without a restart.
+
 ## The admission handshake
 
 It runs on its own ALPN, `fabric/admit/1`. That is the one protocol a node with

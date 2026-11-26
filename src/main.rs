@@ -2198,6 +2198,7 @@ async fn run_trust(home: &FabricHome, command: TrustCommands, json: bool) -> Res
             TrustKeyCommands::Rm { name } => {
                 if cli::remove_key(home, &name)? {
                     println!("no longer holding {name:?}");
+                    reload(home.clone()).await;
                 } else {
                     println!("no key named {name:?}");
                 }

@@ -171,23 +171,63 @@ impl DaemonState {
     }
 }
 
+/// What decides who the join loop must (re)admit with: the keys this machine
+/// accepts and the keys it holds, with their bootstrap machines. A change means
+/// a handshake that already happened may now record more, so every target is
+/// joined again.
+type TrustSignature = (Vec<PublicKey>, Vec<(PublicKey, Vec<EndpointId>)>);
+
+async fn load_held(state: &Arc<DaemonState>) -> Vec<HeldKey> {
+    let store = KeyStore::new(state.home.keys_dir());
+    match tokio::task::spawn_blocking(move || store.load_all()).await {
+        Ok(Ok(held)) => held,
+        Ok(Err(error)) => {
+            warn!(%error, "could not read held admission keys");
+            Vec::new()
+        }
+        Err(_) => Vec::new(),
+    }
+}
+
+async fn trust_signature(state: &Arc<DaemonState>, held: &[HeldKey]) -> TrustSignature {
+    let mut accepted = state
+        .peer_book
+        .read()
+        .await
+        .trust()
+        .accepted_keys(OffsetDateTime::now_utc());
+    accepted.sort();
+    let mut held: Vec<_> = held
+        .iter()
+        .map(|key| {
+            let mut bootstrap = key.bootstrap.clone();
+            bootstrap.sort();
+            (key.id(), bootstrap)
+        })
+        .collect();
+    held.sort();
+    (accepted, held)
+}
+
 /// Keep joining the machines named by held keys, and the members they report,
 /// until each has admitted this machine. Quiet once settled: one round per
-/// `SETTLED_INTERVAL`, and only for targets that have not admitted us yet.
+/// `SETTLED_INTERVAL`, and only for targets that have not admitted us yet. A
+/// reload that changes which keys are held or accepted starts a round at once
+/// and joins every target again, so both sides record each other without a
+/// restart.
 pub(super) async fn join_loop(state: Arc<DaemonState>) {
     let mut admitted_us: HashSet<EndpointId> = HashSet::new();
     let mut learned: HashMap<PublicKey, HashSet<EndpointId>> = HashMap::new();
     let mut retry = FIRST_RETRY;
+    let mut signature: Option<TrustSignature> = None;
     loop {
-        let store = KeyStore::new(state.home.keys_dir());
-        let held = match tokio::task::spawn_blocking(move || store.load_all()).await {
-            Ok(Ok(held)) => held,
-            Ok(Err(error)) => {
-                warn!(%error, "could not read held admission keys");
-                Vec::new()
-            }
-            Err(_) => Vec::new(),
-        };
+        let held = load_held(&state).await;
+        let current = trust_signature(&state, &held).await;
+        if signature.as_ref() != Some(&current) {
+            admitted_us.clear();
+            retry = FIRST_RETRY;
+            signature = Some(current);
+        }
         let local = state.id();
         let mut pending = 0usize;
         for key in &held {
@@ -230,9 +270,18 @@ pub(super) async fn join_loop(state: Arc<DaemonState>) {
             retry = (retry * 2).min(MAX_RETRY);
             wait
         };
-        tokio::select! {
-            _ = state.cancel.cancelled() => return,
-            _ = tokio::time::sleep(wait) => {}
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            tokio::select! {
+                _ = state.cancel.cancelled() => return,
+                _ = tokio::time::sleep_until(deadline) => break,
+                _ = state.trust_changed.notified() => {
+                    let held = load_held(&state).await;
+                    if signature.as_ref() != Some(&trust_signature(&state, &held).await) {
+                        break;
+                    }
+                }
+            }
         }
     }
 }
