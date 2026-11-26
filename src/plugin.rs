@@ -116,17 +116,17 @@ mod tests {
 
     #[test]
     fn plugins_are_found_next_to_the_installed_binary_not_inside_the_app() {
-        let app = Path::new("/Users/someone/Applications/Fabric.app/Contents/MacOS/fabric");
-        let installed = Path::new("/Users/someone/.local/bin/fabric");
+        let app = Path::new("/home/example/Applications/Fabric.app/Contents/MacOS/fabric");
+        let installed = Path::new("/home/example/.local/bin/fabric");
         if crate::macos_app::is_app_executable(app) {
             assert_eq!(
                 fabric_dir(app, Some(installed)).unwrap(),
-                Path::new("/Users/someone/.local/bin")
+                Path::new("/home/example/.local/bin")
             );
         }
         assert_eq!(
             fabric_dir(installed, Some(Path::new("fabric"))).unwrap(),
-            Path::new("/Users/someone/.local/bin")
+            Path::new("/home/example/.local/bin")
         );
     }
 }
