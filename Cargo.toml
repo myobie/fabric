@@ -7,6 +7,8 @@ members = [
     "crates/fabric-shell",
     "crates/fabric-send-file",
     "crates/fabric-git",
+    "crates/fabric-mcp",
+    "crates/fabric-testbins",
 ]
 
 [package]

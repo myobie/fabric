@@ -1,0 +1,18 @@
+[package]
+name = "fabric-mcp"
+version = "0.9.4"
+edition = "2024"
+license = "MIT"
+description = "The fabric MCP plugin: serve a stdio MCP server to peers with per-tool grants, over stdio or Streamable HTTP"
+repository = "https://github.com/compoundingtech/fabric"
+
+[[bin]]
+name = "fabric-mcp"
+path = "src/main.rs"
+
+[dependencies]
+fabric-plugin = { path = "../fabric-plugin" }
+fabric-stdio = { path = "../fabric-stdio" }
+anyhow = "1"
+serde_json = "1"
+tokio = { version = "1", features = ["io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
