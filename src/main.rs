@@ -1519,7 +1519,9 @@ mod json_flag_tests {
         assert_eq!(
             probe_outcome_code(
                 "unsupported",
-                Some("peer not permitted for service \"web\""),
+                Some(
+                    "fabric:peer_not_permitted_for_service peer not permitted for service \"web\""
+                ),
                 None
             ),
             Some(ErrorCode::PeerNotPermittedForService)

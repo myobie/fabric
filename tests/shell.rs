@@ -449,8 +449,8 @@ async fn unsupervised_restart_preserves_shell_and_exec_in_both_directions() -> R
     let node_b_home = FabricHome::new(node_b_dir.path());
     let _node_a_guard = CliDaemonGuard::new(node_a_home.clone());
 
-    let output = fabric_output(&node_a_home, &["up", "--allow-shell"])?;
-    assert_success(&output, "fabric up --allow-shell");
+    let output = fabric_output(&node_a_home, &["up"])?;
+    assert_success(&output, "fabric up");
     let node_a_id: iroh::EndpointId = fabric_stdout(&node_a_home, &["id"])?.trim().parse()?;
     let node_a_addr = cli_addr(&node_a_home)?;
 

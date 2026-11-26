@@ -54,7 +54,7 @@ fn server_command(home: &FabricHome) -> tokio::process::Command {
     command
         .arg("--home")
         .arg(home.root())
-        .args(["daemon", "--allow-shell"])
+        .arg("daemon")
         .env("SHELL", "/bin/sh")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
