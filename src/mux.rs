@@ -1605,8 +1605,8 @@ mod tests {
             .redial_opened_before(peer, b"peer health recovery", failed_probe_started)
             .await;
 
-        assert_eq!(
-            recovery, false,
+        assert!(
+            !recovery,
             "recovery closed a connection that opened after the failed probe started"
         );
         assert_eq!(
@@ -2491,10 +2491,8 @@ mod tests {
         let mut seen = HashSet::new();
         streams
             .iter()
-            .filter_map(|stream| {
-                seen.insert(stream.connection.stable_id())
-                    .then(|| stream.connection.clone())
-            })
+            .filter(|&stream| seen.insert(stream.connection.stable_id()))
+            .map(|stream| stream.connection.clone())
             .collect()
     }
 

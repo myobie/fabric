@@ -766,10 +766,10 @@ impl<W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for CountAsyncWrite
     ) -> std::task::Poll<io::Result<usize>> {
         let this = self.get_mut();
         let result = std::pin::Pin::new(&mut this.inner).poll_write(cx, bytes);
-        if let std::task::Poll::Ready(Ok(written)) = &result {
-            if let Some(counts) = &this.counts {
-                counts.add_in(*written);
-            }
+        if let std::task::Poll::Ready(Ok(written)) = &result
+            && let Some(counts) = &this.counts
+        {
+            counts.add_in(*written);
         }
         result
     }

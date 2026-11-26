@@ -1102,6 +1102,7 @@ impl Backoff {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run_client_connection(
     local: UnixStream,
     endpoint_rx: watch::Receiver<CurrentEndpoint>,
@@ -1130,6 +1131,7 @@ pub async fn run_client_connection(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run_client_connection_with_initial(
     local: UnixStream,
     endpoint_rx: watch::Receiver<CurrentEndpoint>,
@@ -1188,6 +1190,7 @@ pub async fn run_client_tcp_connection(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_client_connection_parts(
     local_read: LocalRead,
     local_write: LocalWrite,
@@ -1224,6 +1227,7 @@ async fn run_client_connection_parts(
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_client_attach_loop(
     session: Arc<TunnelSession>,
     mut endpoint_rx: watch::Receiver<CurrentEndpoint>,
@@ -1451,6 +1455,7 @@ enum ReconnectWait {
     LocalGone(anyhow::Error),
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn wait_for_reconnect(
     delay: Duration,
     cancel: &CancellationToken,
@@ -1482,6 +1487,7 @@ async fn wait_for_reconnect(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn connect_and_attach(
     session: Arc<TunnelSession>,
     endpoint: CurrentEndpoint,
@@ -2111,6 +2117,7 @@ pub fn spawn_server_session_reaper(sessions: ServerSessionStore, cancel: Cancell
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn serve_connection(
     connection: Connection,
     send: SendStream,
@@ -2136,6 +2143,7 @@ pub async fn serve_connection(
         .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn serve_connection_inner(
     connection: Connection,
     mut send: SendStream,

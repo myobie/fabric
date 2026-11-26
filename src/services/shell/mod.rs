@@ -258,16 +258,17 @@ where
     let mut audit = audit::shell_start();
     let counts = audit.as_ref().map(|audit| audit.counts());
     let pty_system = native_pty_system();
-    let pair = pty_system.openpty(PtySize::default()).map_err(|error| {
-        if let Some(audit) = audit.take() {
-            audit.finish(
-                audit::Outcome::SpawnFailed,
-                None,
-                Some(crate::error::ErrorCode::SpawnFailed.as_str()),
-            );
-        }
-        error
-    })?;
+    let pair = pty_system
+        .openpty(PtySize::default())
+        .inspect_err(|_error| {
+            if let Some(audit) = audit.take() {
+                audit.finish(
+                    audit::Outcome::SpawnFailed,
+                    None,
+                    Some(crate::error::ErrorCode::SpawnFailed.as_str()),
+                );
+            }
+        })?;
     let setup: Result<Command> = (|| {
         let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
         let environment = CommandBuilder::new(&shell);
@@ -337,7 +338,7 @@ where
         }
         Ok(command)
     })();
-    let command = setup.map_err(|error| {
+    let command = setup.inspect_err(|_error| {
         if let Some(audit) = audit.take() {
             audit.finish(
                 audit::Outcome::SpawnFailed,
@@ -345,11 +346,10 @@ where
                 Some(crate::error::ErrorCode::SpawnFailed.as_str()),
             );
         }
-        error
     })?;
     let child = fabric_service_api::child_spawn::spawn("shell PTY", command)
         .await
-        .map_err(|error| {
+        .inspect_err(|_error| {
             if let Some(audit) = audit.take() {
                 audit.finish(
                     audit::Outcome::SpawnFailed,
@@ -357,9 +357,8 @@ where
                     Some(crate::error::ErrorCode::SpawnFailed.as_str()),
                 );
             }
-            error
         })?;
-    let mut reader = pair.master.try_clone_reader().map_err(|error| {
+    let mut reader = pair.master.try_clone_reader().inspect_err(|_error| {
         if let Some(audit) = audit.take() {
             audit.finish(
                 audit::Outcome::SpawnFailed,
@@ -367,10 +366,9 @@ where
                 Some(crate::error::ErrorCode::SpawnFailed.as_str()),
             );
         }
-        error
     })?;
     let mut writer = audit::CountWriter {
-        inner: pair.master.take_writer().map_err(|error| {
+        inner: pair.master.take_writer().inspect_err(|_error| {
             if let Some(audit) = audit.take() {
                 audit.finish(
                     audit::Outcome::SpawnFailed,
@@ -378,7 +376,6 @@ where
                     Some(crate::error::ErrorCode::SpawnFailed.as_str()),
                 );
             }
-            error
         })?,
         counts: counts.clone(),
     };

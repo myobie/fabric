@@ -49,7 +49,7 @@ pub fn in_flight() -> String {
         .values()
         .map(|(label, since)| (now.duration_since(*since), label.as_str()))
         .collect();
-    shown.sort_by(|a, b| b.0.cmp(&a.0));
+    shown.sort_by_key(|entry| std::cmp::Reverse(entry.0));
     let list = shown
         .iter()
         .take(8)
@@ -147,6 +147,12 @@ async fn spawn_within(label: &str, command: Command, limit: Duration) -> io::Res
             ))
         }
     }
+}
+
+/// Close a daemon-owned descriptor in service children before any commit wait.
+/// The caller keeps this file alive for as long as it owns the descriptor.
+pub fn protect_from_children(file: std::sync::Arc<std::fs::File>) {
+    crate::child_ownership::protect(file);
 }
 
 #[cfg(test)]
@@ -288,10 +294,4 @@ mod tests {
         child.wait().await.expect("wait");
         assert!(!in_flight().contains("test named spawn"), "{}", in_flight());
     }
-}
-
-/// Close a daemon-owned descriptor in service children before any commit wait.
-/// The caller keeps this file alive for as long as it owns the descriptor.
-pub fn protect_from_children(file: std::sync::Arc<std::fs::File>) {
-    crate::child_ownership::protect(file);
 }

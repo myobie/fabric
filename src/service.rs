@@ -586,14 +586,14 @@ fn restart_ownership_decision(
 fn native_service_restart_command() -> Result<String> {
     #[cfg(target_os = "linux")]
     {
-        return Ok(format!("systemctl --user restart {SERVICE_NAME}"));
+        Ok(format!("systemctl --user restart {SERVICE_NAME}"))
     }
     #[cfg(target_os = "macos")]
     {
-        return Ok(format!(
+        Ok(format!(
             "launchctl kickstart -k {}",
             launchd_service_target()
-        ));
+        ))
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
@@ -604,11 +604,11 @@ fn native_service_restart_command() -> Result<String> {
 fn native_service_status_command() -> Result<String> {
     #[cfg(target_os = "linux")]
     {
-        return Ok(format!("systemctl --user status {SERVICE_NAME} --no-pager"));
+        Ok(format!("systemctl --user status {SERVICE_NAME} --no-pager"))
     }
     #[cfg(target_os = "macos")]
     {
-        return Ok(format!("launchctl print {}", launchd_service_target()));
+        Ok(format!("launchctl print {}", launchd_service_target()))
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
@@ -667,11 +667,11 @@ impl ServiceManager {
     fn current() -> Result<Self> {
         #[cfg(target_os = "linux")]
         {
-            return Ok(Self::SystemdUser);
+            Ok(Self::SystemdUser)
         }
         #[cfg(target_os = "macos")]
         {
-            return Ok(Self::LaunchdUser);
+            Ok(Self::LaunchdUser)
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {

@@ -3290,6 +3290,7 @@ pub fn try_daemon_lease(home: &FabricHome) -> Result<Option<std::fs::File>> {
     home.prepare()?;
     let file = OpenOptions::new()
         .create(true)
+        .truncate(false)
         .read(true)
         .write(true)
         .open(path)?;
@@ -3313,6 +3314,7 @@ impl DaemonLease {
         let path = home.root().join("run/daemon.lock");
         let file = OpenOptions::new()
             .create(true)
+            .truncate(false)
             .read(true)
             .write(true)
             .open(path)?;
@@ -4234,8 +4236,8 @@ async fn run_endpoint_rss_observe_loop_with_sampler(
                             }
                             (true, true, Some(_)) => unreachable!("a routine trim is not abnormal"),
                         }
-                    } else if let Some(rss_after_trim_bytes) = rss_after_trim_bytes {
-                        if let Some(summary) = rss_trim_success_reports.record(
+                    } else if let Some(rss_after_trim_bytes) = rss_after_trim_bytes
+                        && let Some(summary) = rss_trim_success_reports.record(
                             Instant::now(),
                             rss_bytes,
                             rss_after_trim_bytes,
@@ -4261,7 +4263,6 @@ async fn run_endpoint_rss_observe_loop_with_sampler(
                                 bytes_to_mib(rss_after_trim_bytes),
                             );
                         }
-                    }
                 }
             }
         }
@@ -5267,7 +5268,7 @@ fn current_rss_bytes_impl() -> Option<u64> {
     {
         return None;
     }
-    Some(unsafe { info.assume_init().resident_size as u64 })
+    Some(unsafe { info.assume_init().resident_size })
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -5368,6 +5369,7 @@ fn classify_transport(has_ip: bool, has_relay: bool) -> Option<String> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_dial_socket(
     listener: UnixListener,
     endpoint_rx: watch::Receiver<CurrentEndpoint>,
@@ -6199,6 +6201,7 @@ async fn run_dial_tcp_listener(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_raw_dial_socket(
     listener: UnixListener,
     endpoint_rx: watch::Receiver<CurrentEndpoint>,
@@ -8070,6 +8073,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn audit_rejected_handshake_flood_preserves_legitimate_exec_start_and_end() -> Result<()>
     {
         let temp = tempfile::tempdir()?;
@@ -8861,6 +8865,7 @@ mod tests {
     /// before anyone looks. Changing it should require changing this assertion
     /// and saying why.
     #[test]
+    #[allow(clippy::assertions_on_constants)]
     fn log_retention_default_outlasts_a_month_long_trip() {
         assert_eq!(DEFAULT_LOG_RETENTION_DAYS, 45);
         assert!(

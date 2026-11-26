@@ -554,6 +554,242 @@ pub fn opening(facts: &Facts) -> Option<String> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Gathering. Everything above this line is pure; everything below touches the
+// world. The split is the point: it is what lets every verdict be tested at
+// every outcome, including the ones that are painful to reproduce.
+// ---------------------------------------------------------------------------
+
+use anyhow::Result;
+
+use crate::config::{FabricHome, PeerBook};
+use crate::control::{ControlRequest, ControlResponse, PeerReachability};
+use crate::service::ServiceEnablement;
+
+/// Collect everything the checks reason about.
+///
+/// Anything that cannot be established becomes `None`, never a cheerful
+/// default. That is the whole contract with the pure half: it may only report
+/// `Ok` from a fact, so a fact it could not get must arrive as absence.
+pub async fn gather<F, Fut>(home: &FabricHome, send_control: F) -> Facts
+where
+    F: Fn(ControlRequest) -> Fut,
+    Fut: std::future::Future<Output = Result<ControlResponse>>,
+{
+    let has_identity = home.identity_path().exists();
+    let manages_service = home.is_default_state_root();
+
+    let service = crate::service::service_enablement();
+
+    let mut own_version = env!("CARGO_PKG_VERSION").to_string();
+    let mut daemon_running = false;
+    let mut reachability: Vec<PeerReachability> = Vec::new();
+
+    if let Ok(ControlResponse::ReachabilityStatus { version, peers, .. }) =
+        send_control(ControlRequest::ReachabilityStatus).await
+    {
+        daemon_running = true;
+        own_version = version;
+        reachability = peers;
+    }
+
+    let peer_book = PeerBook::load(home).ok();
+    let peers = reachability
+        .iter()
+        .map(|peer| {
+            let label = peer.name.clone().unwrap_or_else(|| peer.id.clone());
+
+            let inbound_only = peer.inbound_only;
+            let (version, version_error) = if peer.reachable && !inbound_only {
+                match peer_version(home, &label) {
+                    Ok(version) => (Some(version), None),
+                    Err(why) => (None, Some(why)),
+                }
+            } else {
+                (None, None)
+            };
+            PeerFact {
+                version,
+                version_error,
+                roaming: peer.roaming,
+                inbound_only,
+                // "no address" is how an unreachable peer with nowhere to dial
+                // reports itself; the error text is the only signal we have.
+                has_address: !peer
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("no address") || e.contains("no addr")),
+                has_grants: peer_book.as_ref().and_then(|book| {
+                    book.peers()
+                        .iter()
+                        .find(|configured| configured.id.to_string() == peer.id)
+                        .map(|configured| !configured.allow.is_empty())
+                }),
+                dial_only: peer_book.as_ref().is_some_and(|book| {
+                    book.peers().iter().any(|configured| {
+                        configured.id.to_string() == peer.id && configured.dial_only
+                    })
+                }),
+                ignored_grants: peer_book.as_ref().is_some_and(|book| {
+                    book.peers().iter().any(|configured| {
+                        configured.id.to_string() == peer.id && book.ignored_grants(&configured.id)
+                    })
+                }),
+                reachable: Some(peer.reachable),
+                echo_denied: peer.echo_denied,
+                label,
+            }
+        })
+        .collect::<Vec<_>>();
+
+    #[cfg(target_os = "macos")]
+    let macos_app = manages_service.then(|| gather_macos_app(home)).flatten();
+    #[cfg(not(target_os = "macos"))]
+    let macos_app = None;
+
+    Facts {
+        has_identity,
+        manages_service,
+        daemon_running,
+        service,
+        macos_app,
+        own_version,
+        peers,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn gather_macos_app(home: &FabricHome) -> Option<crate::macos_app::AppState> {
+    let config = crate::config::FabricConfig::load(home).ok()?;
+    let identity = config.macos_signing_identity()?;
+    let payload = crate::update::managed_binary_path().ok()?;
+    let home_dir = std::env::var_os("HOME").map(std::path::PathBuf::from)?;
+    Some(crate::macos_app::state(
+        &crate::macos_app::bundle_path(&home_dir),
+        &crate::service::launch_agent_path().ok()?,
+        &payload,
+        identity,
+    ))
+}
+
+/// Ask a peer which build it runs, over the path a person would use.
+///
+/// Deliberately the real command rather than something inferred locally: a
+/// check that does not exercise the path it describes is how four status fields
+/// reported fine this week having established nothing. `None` when it could not
+/// be asked, which includes exec not being permitted.
+/// The arguments doctor runs to ask a peer its version, over the SAME home it
+/// was invoked with.
+///
+/// `--home` must be here. `fabric --home X doctor` asks about a peer only the X
+/// daemon knows, but the child `exec` without `--home` talks to the DEFAULT
+/// daemon, which reports `unknown peer`. FABRIC_HOME in the environment does
+/// propagate to the child; the flag a person typed does not, unless doctor
+/// carries it. Finding 12 of the 2026-08-29 review.
+fn peer_version_argv(home: &FabricHome, label: &str) -> Vec<String> {
+    vec![
+        "--home".to_string(),
+        home.root().display().to_string(),
+        "exec".to_string(),
+        label.to_string(),
+        "--".to_string(),
+        "fabric".to_string(),
+        "--version".to_string(),
+    ]
+}
+
+fn peer_version(home: &FabricHome, label: &str) -> std::result::Result<String, PeerVersionError> {
+    let exe =
+        std::env::current_exe().map_err(|error| PeerVersionError::Failed(error.to_string()))?;
+    let output = std::process::Command::new(exe)
+        .args(peer_version_argv(home, label))
+        .output()
+        .map_err(|error| PeerVersionError::Failed(error.to_string()))?;
+    if !output.status.success() {
+        return Err(classify_peer_version_failure(
+            output.status.code(),
+            &String::from_utf8_lossy(&output.stdout),
+            &String::from_utf8_lossy(&output.stderr),
+        ));
+    }
+    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    // `fabric --version` prints `fabric 0.2.0+abc`; keep the version alone.
+    match text.split_whitespace().next_back() {
+        Some(version) if !version.is_empty() => Ok(version.to_string()),
+        _ => Err(PeerVersionError::Failed(
+            "it answered with no version".to_string(),
+        )),
+    }
+}
+
+fn classify_peer_version_failure(
+    exit_code: Option<i32>,
+    stdout: &str,
+    stderr: &str,
+) -> PeerVersionError {
+    let reason = stderr
+        .lines()
+        .chain(stdout.lines())
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("the command failed");
+    // A person reads this; the code is for programs (docs/errors.md).
+    let reason = crate::error::without_tokens(reason.strip_prefix("Error: ").unwrap_or(reason));
+    if exit_code == Some(fabric_service_api::REFUSED_EXIT_CODE) {
+        PeerVersionError::PolicyRefusal(reason)
+    } else {
+        PeerVersionError::Failed(reason)
+    }
+}
+
+/// Print a report and return the exit code.
+pub fn report(facts: &Facts, findings: &[Finding]) -> i32 {
+    if let Some(line) = opening(facts) {
+        println!("{line}");
+        println!();
+    }
+    for finding in findings {
+        println!(
+            "{:<8} {:<9} {}",
+            finding.verdict.token(),
+            finding.check,
+            finding.detail
+        );
+        if let Some(action) = &finding.action {
+            println!("{:<8} {:<9}   try: {action}", "", "");
+        }
+    }
+    let code = exit_code(findings);
+    println!();
+    println!("{}", closing(facts, findings));
+    code
+}
+
+fn closing(facts: &Facts, findings: &[Finding]) -> String {
+    let code = exit_code(findings);
+    let count = findings
+        .iter()
+        .filter(|f| f.verdict.needs_attention())
+        .count();
+    if code == 0 {
+        "nothing to do.".to_string()
+    } else if opening(facts).is_some() {
+        // Say steps, not attention. The closing line is the last thing read and
+        // it must not undo the framing the opening line just set.
+        format!("{count} {} left.", plural(count, "step", "steps"))
+    } else {
+        format!(
+            "{count} {} above {} attention.",
+            plural(count, "thing", "things"),
+            plural(count, "needs", "need")
+        )
+    }
+}
+
+fn plural(count: usize, one: &'static str, many: &'static str) -> &'static str {
+    if count == 1 { one } else { many }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -788,7 +1024,7 @@ mod tests {
                 "an empty allow list asked for action"
             );
             if reachable.is_some() {
-                assert_eq!(exit_code(&[peer.clone()]), 0);
+                assert_eq!(exit_code(std::slice::from_ref(peer)), 0);
             }
         }
     }
@@ -1153,240 +1389,4 @@ mod tests {
             versions[0].detail
         );
     }
-}
-
-// ---------------------------------------------------------------------------
-// Gathering. Everything above this line is pure; everything below touches the
-// world. The split is the point: it is what lets every verdict be tested at
-// every outcome, including the ones that are painful to reproduce.
-// ---------------------------------------------------------------------------
-
-use anyhow::Result;
-
-use crate::config::{FabricHome, PeerBook};
-use crate::control::{ControlRequest, ControlResponse, PeerReachability};
-use crate::service::ServiceEnablement;
-
-/// Collect everything the checks reason about.
-///
-/// Anything that cannot be established becomes `None`, never a cheerful
-/// default. That is the whole contract with the pure half: it may only report
-/// `Ok` from a fact, so a fact it could not get must arrive as absence.
-pub async fn gather<F, Fut>(home: &FabricHome, send_control: F) -> Facts
-where
-    F: Fn(ControlRequest) -> Fut,
-    Fut: std::future::Future<Output = Result<ControlResponse>>,
-{
-    let has_identity = home.identity_path().exists();
-    let manages_service = home.is_default_state_root();
-
-    let service = crate::service::service_enablement();
-
-    let mut own_version = env!("CARGO_PKG_VERSION").to_string();
-    let mut daemon_running = false;
-    let mut reachability: Vec<PeerReachability> = Vec::new();
-
-    if let Ok(ControlResponse::ReachabilityStatus { version, peers, .. }) =
-        send_control(ControlRequest::ReachabilityStatus).await
-    {
-        daemon_running = true;
-        own_version = version;
-        reachability = peers;
-    }
-
-    let peer_book = PeerBook::load(home).ok();
-    let peers = reachability
-        .iter()
-        .map(|peer| {
-            let label = peer.name.clone().unwrap_or_else(|| peer.id.clone());
-
-            let inbound_only = peer.inbound_only;
-            let (version, version_error) = if peer.reachable && !inbound_only {
-                match peer_version(home, &label) {
-                    Ok(version) => (Some(version), None),
-                    Err(why) => (None, Some(why)),
-                }
-            } else {
-                (None, None)
-            };
-            PeerFact {
-                version,
-                version_error,
-                roaming: peer.roaming,
-                inbound_only,
-                // "no address" is how an unreachable peer with nowhere to dial
-                // reports itself; the error text is the only signal we have.
-                has_address: !peer
-                    .error
-                    .as_deref()
-                    .is_some_and(|e| e.contains("no address") || e.contains("no addr")),
-                has_grants: peer_book.as_ref().and_then(|book| {
-                    book.peers()
-                        .iter()
-                        .find(|configured| configured.id.to_string() == peer.id)
-                        .map(|configured| !configured.allow.is_empty())
-                }),
-                dial_only: peer_book.as_ref().is_some_and(|book| {
-                    book.peers().iter().any(|configured| {
-                        configured.id.to_string() == peer.id && configured.dial_only
-                    })
-                }),
-                ignored_grants: peer_book.as_ref().is_some_and(|book| {
-                    book.peers().iter().any(|configured| {
-                        configured.id.to_string() == peer.id && book.ignored_grants(&configured.id)
-                    })
-                }),
-                reachable: Some(peer.reachable),
-                echo_denied: peer.echo_denied,
-                label,
-            }
-        })
-        .collect::<Vec<_>>();
-
-    #[cfg(target_os = "macos")]
-    let macos_app = manages_service.then(|| gather_macos_app(home)).flatten();
-    #[cfg(not(target_os = "macos"))]
-    let macos_app = None;
-
-    Facts {
-        has_identity,
-        manages_service,
-        daemon_running,
-        service,
-        macos_app,
-        own_version,
-        peers,
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn gather_macos_app(home: &FabricHome) -> Option<crate::macos_app::AppState> {
-    let config = crate::config::FabricConfig::load(home).ok()?;
-    let identity = config.macos_signing_identity()?;
-    let payload = crate::update::managed_binary_path().ok()?;
-    let home_dir = std::env::var_os("HOME").map(std::path::PathBuf::from)?;
-    Some(crate::macos_app::state(
-        &crate::macos_app::bundle_path(&home_dir),
-        &crate::service::launch_agent_path().ok()?,
-        &payload,
-        identity,
-    ))
-}
-
-/// Ask a peer which build it runs, over the path a person would use.
-///
-/// Deliberately the real command rather than something inferred locally: a
-/// check that does not exercise the path it describes is how four status fields
-/// reported fine this week having established nothing. `None` when it could not
-/// be asked, which includes exec not being permitted.
-/// The arguments doctor runs to ask a peer its version, over the SAME home it
-/// was invoked with.
-///
-/// `--home` must be here. `fabric --home X doctor` asks about a peer only the X
-/// daemon knows, but the child `exec` without `--home` talks to the DEFAULT
-/// daemon, which reports `unknown peer`. FABRIC_HOME in the environment does
-/// propagate to the child; the flag a person typed does not, unless doctor
-/// carries it. Finding 12 of the 2026-08-29 review.
-fn peer_version_argv(home: &FabricHome, label: &str) -> Vec<String> {
-    vec![
-        "--home".to_string(),
-        home.root().display().to_string(),
-        "exec".to_string(),
-        label.to_string(),
-        "--".to_string(),
-        "fabric".to_string(),
-        "--version".to_string(),
-    ]
-}
-
-fn peer_version(home: &FabricHome, label: &str) -> std::result::Result<String, PeerVersionError> {
-    let exe =
-        std::env::current_exe().map_err(|error| PeerVersionError::Failed(error.to_string()))?;
-    let output = std::process::Command::new(exe)
-        .args(peer_version_argv(home, label))
-        .output()
-        .map_err(|error| PeerVersionError::Failed(error.to_string()))?;
-    if !output.status.success() {
-        return Err(classify_peer_version_failure(
-            output.status.code(),
-            &String::from_utf8_lossy(&output.stdout),
-            &String::from_utf8_lossy(&output.stderr),
-        ));
-    }
-    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    // `fabric --version` prints `fabric 0.2.0+abc`; keep the version alone.
-    match text.split_whitespace().next_back() {
-        Some(version) if !version.is_empty() => Ok(version.to_string()),
-        _ => Err(PeerVersionError::Failed(
-            "it answered with no version".to_string(),
-        )),
-    }
-}
-
-fn classify_peer_version_failure(
-    exit_code: Option<i32>,
-    stdout: &str,
-    stderr: &str,
-) -> PeerVersionError {
-    let reason = stderr
-        .lines()
-        .chain(stdout.lines())
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .unwrap_or("the command failed");
-    // A person reads this; the code is for programs (docs/errors.md).
-    let reason = crate::error::without_tokens(reason.strip_prefix("Error: ").unwrap_or(reason));
-    if exit_code == Some(fabric_service_api::REFUSED_EXIT_CODE) {
-        PeerVersionError::PolicyRefusal(reason)
-    } else {
-        PeerVersionError::Failed(reason)
-    }
-}
-
-/// Print a report and return the exit code.
-pub fn report(facts: &Facts, findings: &[Finding]) -> i32 {
-    if let Some(line) = opening(facts) {
-        println!("{line}");
-        println!();
-    }
-    for finding in findings {
-        println!(
-            "{:<8} {:<9} {}",
-            finding.verdict.token(),
-            finding.check,
-            finding.detail
-        );
-        if let Some(action) = &finding.action {
-            println!("{:<8} {:<9}   try: {action}", "", "");
-        }
-    }
-    let code = exit_code(findings);
-    println!();
-    println!("{}", closing(facts, findings));
-    code
-}
-
-fn closing(facts: &Facts, findings: &[Finding]) -> String {
-    let code = exit_code(findings);
-    let count = findings
-        .iter()
-        .filter(|f| f.verdict.needs_attention())
-        .count();
-    if code == 0 {
-        "nothing to do.".to_string()
-    } else if opening(facts).is_some() {
-        // Say steps, not attention. The closing line is the last thing read and
-        // it must not undo the framing the opening line just set.
-        format!("{count} {} left.", plural(count, "step", "steps"))
-    } else {
-        format!(
-            "{count} {} above {} attention.",
-            plural(count, "thing", "things"),
-            plural(count, "needs", "need")
-        )
-    }
-}
-
-fn plural(count: usize, one: &'static str, many: &'static str) -> &'static str {
-    if count == 1 { one } else { many }
 }

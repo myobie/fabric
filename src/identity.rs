@@ -537,6 +537,7 @@ pub async fn retired_key_cleanup(home: FabricHome, cancel: tokio_util::sync::Can
 #[cfg(test)]
 mod io_faults {
     #[derive(Clone, Copy, PartialEq, Eq)]
+    #[allow(clippy::enum_variant_names)]
     pub enum Operation {
         ReadPending,
         SyncPending,
@@ -555,11 +556,11 @@ mod io_faults {
 
     pub fn check(operation: Operation) -> std::io::Result<()> {
         FAILURE.with(|failure| {
-            if let Some((expected, errno)) = failure.get() {
-                if expected == operation {
-                    failure.set(None);
-                    return Err(std::io::Error::from_raw_os_error(errno));
-                }
+            if let Some((expected, errno)) = failure.get()
+                && expected == operation
+            {
+                failure.set(None);
+                return Err(std::io::Error::from_raw_os_error(errno));
             }
             Ok(())
         })

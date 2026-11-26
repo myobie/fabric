@@ -712,10 +712,10 @@ async fn run(cli: Cli) -> Result<()> {
                         .transpose()?
                         .map(|duration| {
                             SystemTime::now().checked_sub(duration).ok_or_else(|| {
-                                FabricError::new(
+                                anyhow::Error::from(FabricError::new(
                                     ErrorCode::InvalidArgument,
                                     "audit duration is too large",
-                                )
+                                ))
                             })
                         })
                         .transpose()?;
@@ -1444,6 +1444,7 @@ async fn run(cli: Cli) -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn expose_request(
     protocol: String,
     socket: Option<PathBuf>,
@@ -3115,6 +3116,7 @@ mod stop_tests {
         home.prepare().unwrap();
         let file = OpenOptions::new()
             .create(true)
+            .truncate(false)
             .read(true)
             .write(true)
             .open(home.root().join("run/daemon.lock"))

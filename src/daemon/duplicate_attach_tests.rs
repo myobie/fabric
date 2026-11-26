@@ -152,12 +152,10 @@ async fn forced_ready_replacement(reverse_traffic: bool, interrupted_resume: boo
             loop {
                 if let Some(connection) =
                     client_state.peer_connections.connection(server.id()).await
+                    && connection.stable_id() != old_id
+                    && server_state.tunnel_sessions.stats().await.active_attaches == 0
                 {
-                    if connection.stable_id() != old_id
-                        && server_state.tunnel_sessions.stats().await.active_attaches == 0
-                    {
-                        break connection;
-                    }
+                    break connection;
                 }
                 tokio::task::yield_now().await;
             }

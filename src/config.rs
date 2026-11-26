@@ -242,7 +242,7 @@ const ROLLBACK_MIRROR_COMMENT: &str = "\
 #        Fabric overwrites both mirrors on its next save. They exist only so a\n\
 #        restored 0.2.5 binary reads the same policy after an update rollback.\n";
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct PeerBook {
     peers: Vec<Peer>,
     /// `[[trust]]` rules from the same file. See docs/trust.md.
@@ -286,16 +286,6 @@ fn slice_is_empty<T>(values: &&[T]) -> bool {
     values.is_empty()
 }
 
-impl Default for PeerBook {
-    fn default() -> Self {
-        Self {
-            peers: Vec::new(),
-            trust: TrustRules::default(),
-            members: Default::default(),
-        }
-    }
-}
-
 impl Serialize for PeerBook {
     fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
     where
@@ -316,6 +306,10 @@ impl<'de> Deserialize<'de> for PeerBook {
             .map_err(serde::de::Error::custom)
     }
 }
+
+/// A peer file as read: its path, the book, whether it needs migrating, and
+/// the grants a migration removed.
+type LoadedPeerFile = (PathBuf, PeerBook, bool, Vec<String>);
 
 impl PeerBook {
     pub fn load(home: &FabricHome) -> Result<Self> {
@@ -376,7 +370,7 @@ impl PeerBook {
         Self::load_existing(home).map(|_| ())
     }
 
-    fn load_existing(home: &FabricHome) -> Result<Option<(PathBuf, Self, bool, Vec<String>)>> {
+    fn load_existing(home: &FabricHome) -> Result<Option<LoadedPeerFile>> {
         let Some(path) = home.existing_peers_path() else {
             return Ok(None);
         };

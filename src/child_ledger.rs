@@ -509,6 +509,8 @@ mod tests {
         assert_eq!(fs::read_dir(dir).unwrap().count(), 0);
     }
     #[tokio::test]
+    // The held write lock IS the stalled commit this test is about.
+    #[allow(clippy::await_holding_lock)]
     async fn a_stalled_commit_allows_exec_and_a_late_write_does_not_kill_it() {
         let root = tempfile::tempdir().unwrap();
         let ledger = Arc::new(Ledger::start(root.path()));

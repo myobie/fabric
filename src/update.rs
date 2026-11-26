@@ -1097,6 +1097,7 @@ fn xml_escape_update(value: &str) -> String {
 }
 
 #[cfg(any(target_os = "macos", test))]
+#[allow(clippy::too_many_arguments)]
 fn render_macos_supervisor(
     home: &Path,
     installed: &Path,

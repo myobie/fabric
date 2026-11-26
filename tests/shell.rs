@@ -1182,18 +1182,16 @@ async fn wait_for_cli_status(home: &FabricHome) -> Result<String> {
     let started = Instant::now();
     loop {
         let output = fabric_output(home, &["status"])?;
-        let current;
         if output.status.success() {
             let stdout = String::from_utf8(output.stdout)?;
             return Ok(stdout);
-        } else {
-            current = format!(
-                "status={:?}\nstdout={}\nstderr={}",
-                output.status.code(),
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
         }
+        let current = format!(
+            "status={:?}\nstdout={}\nstderr={}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
         if started.elapsed() > Duration::from_secs(20) {
             bail!("timed out waiting for fabric status; last output: {current}");
         }
