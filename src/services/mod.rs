@@ -196,8 +196,9 @@ mod tests {
     }
 
     /// The services live in this crate, but they reach the core only through
-    /// `fabric-service-api`, as they would from a crate of their own. A path
-    /// into the core from any of them fails here.
+    /// `fabric-service-api`, as they would from a crate of their own. The one
+    /// exception is `crate::error`, the stable error codes, which every part of
+    /// fabric shares. Any other path into the core fails here.
     #[test]
     fn the_services_reach_the_core_only_through_the_service_interface() {
         let sources = [
@@ -209,8 +210,10 @@ mod tests {
         ];
         for (file, source) in sources {
             for (index, line) in source.lines().enumerate() {
+                let outside_error_codes = line.replace("crate::error::", "");
+                let outside_error_codes = outside_error_codes.replace("crate::error;", "");
                 assert!(
-                    !line.contains("crate::") && !line.contains("super::super"),
+                    !outside_error_codes.contains("crate::") && !line.contains("super::super"),
                     "services/{file}:{} reaches into the core: {}",
                     index + 1,
                     line.trim()

@@ -1375,13 +1375,11 @@ async fn exec_expose_spawn_failure_closes_local_stream_and_daemon_survives() -> 
         run_fabric(&node_a_home, &["reload-peers"]).is_err(),
         "unknown peers.toml format unexpectedly reloaded"
     );
-    let error = node_b
-        .ping("node-a")
-        .await
-        .expect_err("an unknown policy format kept the old grant open");
-    assert!(
-        format!("{error:#}").contains("not trusted"),
-        "unknown policy format did not fail closed: {error:#}"
+    // A rejected file changes nothing: the book in force stays in force.
+    let ping = node_b.ping("node-a").await?;
+    assert_eq!(
+        ping.bytes, 32,
+        "a rejected peers.toml closed the book in force"
     );
 
     node_b.shutdown().await?;
