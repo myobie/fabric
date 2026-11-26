@@ -31,8 +31,6 @@
 //! It says what is wrong and what to type. A tool that changes things is a
 //! different tool with a different risk profile.
 
-use std::path::PathBuf;
-
 /// How a single check came out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
@@ -139,21 +137,6 @@ pub struct PeerFact {
     pub version_error: Option<PeerVersionError>,
 }
 
-/// What one sync entry looks like.
-#[derive(Debug, Clone)]
-pub struct SyncFact {
-    pub name: String,
-    pub folder: PathBuf,
-    pub folder_exists: bool,
-    pub drift_clean: bool,
-    /// Paths the last scan saw but could not read as syncable files.
-    pub scan_issues: Vec<(String, String)>,
-    /// Peers this entry has stopped syncing with, and why.
-    pub stopped: Vec<(String, String)>,
-    /// The process that currently owns this configured entry.
-    pub runtime_owner: String,
-}
-
 /// Everything the checks reason about. Gathered by IO, then handed to pure code.
 #[derive(Debug, Clone)]
 pub struct Facts {
@@ -170,17 +153,11 @@ pub struct Facts {
     /// Whether the managed service will start on boot, not merely whether its
     /// unit file exists. Presence is not enablement.
     pub service: ServiceEnablement,
-    pub sync_service: ServiceEnablement,
-    /// Whether the managed install path has a sibling `fabric-sync` binary.
-    /// `None` means the path could not be established.
-    pub sync_companion_binary: Option<bool>,
-    pub sync_runtime: crate::control::SyncRuntimeStatus,
     /// What the macOS service runs. `None` unless this is the managed home on
     /// macOS with a signing identity configured.
     pub macos_app: Option<crate::macos_app::AppState>,
     pub own_version: String,
     pub peers: Vec<PeerFact>,
-    pub syncs: Vec<SyncFact>,
 }
 
 impl Facts {
@@ -199,19 +176,9 @@ impl Facts {
     }
 }
 
-fn is_fabric_only_transition(facts: &Facts) -> bool {
-    facts.manages_service
-        && facts.daemon_running
-        && facts.sync_service == ServiceEnablement::NotInstalled
-        && facts.sync_companion_binary == Some(false)
-        && facts.sync_runtime.owner == "embedded"
-        && facts.sync_runtime.companion == "absent"
-}
-
 /// Turn facts into findings. Pure, so every outcome is testable.
 pub fn diagnose(facts: &Facts) -> Vec<Finding> {
     let fresh = facts.never_configured();
-    let fabric_only_transition = is_fabric_only_transition(facts);
     let mut out = Vec::new();
 
     out.push(if facts.has_identity {
@@ -286,85 +253,6 @@ pub fn diagnose(facts: &Facts) -> Vec<Finding> {
         .with_action("fabric up")
     });
 
-    if facts.manages_service {
-        out.push(if fabric_only_transition {
-            Finding::new(
-                "sync service",
-                Verdict::Ok,
-                "the fabric-only transition does not install a sync companion service",
-            )
-        } else {
-            match (facts.sync_service, facts.sync_companion_binary) {
-                (ServiceEnablement::Enabled, Some(true)) => Finding::new(
-                    "sync service",
-                    Verdict::Ok,
-                    "the sync companion is installed and enabled",
-                ),
-                (ServiceEnablement::Enabled, Some(false)) => Finding::new(
-                    "sync service",
-                    Verdict::Problem,
-                    "the sync companion service is enabled, but its binary is absent",
-                )
-                .with_action("install a matched fabric and fabric-sync pair"),
-                (ServiceEnablement::Enabled, None) => Finding::new(
-                    "sync service",
-                    Verdict::Unknown,
-                    "could not verify the binary used by the sync companion service",
-                ),
-                (ServiceEnablement::PresentNotEnabled, Some(false)) => Finding::new(
-                    "sync service",
-                    if fresh {
-                        Verdict::Setup
-                    } else {
-                        Verdict::Problem
-                    },
-                    "the sync companion service is not enabled, and its binary is absent",
-                )
-                .with_action("install a matched fabric and fabric-sync pair"),
-                (ServiceEnablement::PresentNotEnabled, _) => Finding::new(
-                    "sync service",
-                    if fresh {
-                        Verdict::Setup
-                    } else {
-                        Verdict::Problem
-                    },
-                    "the sync companion is installed but not enabled",
-                )
-                .with_action("fabric service install"),
-                (ServiceEnablement::NotInstalled, Some(true)) => Finding::new(
-                    "sync service",
-                    if fresh {
-                        Verdict::Setup
-                    } else {
-                        Verdict::Problem
-                    },
-                    "the sync companion service is absent",
-                )
-                .with_action("fabric service install"),
-                (ServiceEnablement::NotInstalled, Some(false)) => Finding::new(
-                    "sync service",
-                    if fresh {
-                        Verdict::Setup
-                    } else {
-                        Verdict::Problem
-                    },
-                    "the sync companion binary and service are absent",
-                )
-                .with_action("install a matched fabric and fabric-sync pair"),
-                (ServiceEnablement::NotInstalled, None) => Finding::new(
-                    "sync service",
-                    Verdict::Unknown,
-                    "could not tell whether the absent sync service has a companion binary",
-                ),
-                (ServiceEnablement::Unknown, _) => Finding::new(
-                    "sync service",
-                    Verdict::Unknown,
-                    "could not tell whether the sync companion is enabled",
-                ),
-            }
-        });
-    }
-
     if let Some(state) = &facts.macos_app {
         use crate::macos_app::AppState;
         out.push(match state {
@@ -392,65 +280,6 @@ pub fn diagnose(facts: &Facts) -> Vec<Finding> {
         });
     }
 
-    out.push(if facts.sync_runtime.owner == "unavailable" {
-        Finding::new(
-            "sync runtime",
-            if fresh {
-                Verdict::Setup
-            } else {
-                Verdict::Problem
-            },
-            "the sync runtime is unavailable",
-        )
-        .with_action("start the fabric daemon and sync companion")
-    } else if fabric_only_transition {
-        Finding::new(
-            "sync runtime",
-            Verdict::Ok,
-            "embedded sync is active; this fabric-only transition has no companion",
-        )
-    } else if facts.manages_service && facts.sync_runtime.companion == "absent" {
-        let finding = Finding::new(
-            "sync runtime",
-            Verdict::Problem,
-            format!(
-                "{} sync is active, but the supervised companion is absent",
-                facts.sync_runtime.owner
-            ),
-        );
-        match facts.sync_companion_binary {
-            Some(true) => finding.with_action("fabric service install"),
-            Some(false) => finding.with_action("install a matched fabric and fabric-sync pair"),
-            None => Finding::new(
-                "sync runtime",
-                Verdict::Unknown,
-                "the sync companion is absent, and its binary could not be checked",
-            ),
-        }
-    } else if facts.sync_runtime.companion == "incompatible" {
-        Finding::new(
-            "sync runtime",
-            Verdict::Problem,
-            "the sync companion does not match the running daemon",
-        )
-        .with_action("install a matched fabric and fabric-sync pair")
-    } else if facts.sync_runtime.companion == "unknown" {
-        Finding::new(
-            "sync runtime",
-            Verdict::Unknown,
-            "could not tell whether the sync companion is compatible",
-        )
-    } else {
-        Finding::new(
-            "sync runtime",
-            Verdict::Ok,
-            format!(
-                "owner={}, companion={}",
-                facts.sync_runtime.owner, facts.sync_runtime.companion
-            ),
-        )
-    });
-
     if facts.peers.is_empty() {
         out.push(
             Finding::new(
@@ -469,10 +298,6 @@ pub fn diagnose(facts: &Facts) -> Vec<Finding> {
             out.push(peer_finding(peer));
         }
         out.extend(version_findings(facts));
-    }
-
-    for sync in &facts.syncs {
-        out.extend(sync_findings(sync));
     }
 
     out
@@ -701,166 +526,6 @@ fn version_findings(facts: &Facts) -> Vec<Finding> {
     out
 }
 
-fn sync_findings(sync: &SyncFact) -> Vec<Finding> {
-    let name = &sync.name;
-    let mut out = Vec::new();
-
-    if sync.runtime_owner == "unavailable" {
-        out.push(
-            Finding::new(
-                "sync",
-                Verdict::Problem,
-                format!("{name} is configured, but its sync runtime is unavailable"),
-            )
-            .with_action("start the fabric daemon and sync companion"),
-        );
-    }
-
-    if !sync.folder_exists {
-        // Deliberately silent in the engine: a folder that vanished must not be
-        // read as "everything was deleted". Correct, and invisible, which is
-        // exactly why it belongs here.
-        out.push(
-            Finding::new(
-                "sync",
-                Verdict::Problem,
-                format!(
-                    "{name} points at {} , which does not exist. fabric will not \
-                     replicate anything for this entry and will not complain, \
-                     because a folder that disappears must never be read as a \
-                     mass delete",
-                    sync.folder.display()
-                ),
-            )
-            .with_action(format!(
-                "create {} , or fix the folder in syncs.toml",
-                sync.folder.display()
-            )),
-        );
-        return out;
-    }
-
-    for (path, reason) in &sync.scan_issues {
-        let finding = if reason == "too-large" {
-            Finding::new(
-                "sync",
-                Verdict::Problem,
-                format!(
-                    "{name} cannot sync {path}: the file exceeds 512 MiB. fabric still treats it as present"
-                ),
-            )
-            .with_action(format!(
-                "reduce {path} to 512 MiB or less, or exclude it from {name}"
-            ))
-        } else {
-            Finding::new(
-                "sync",
-                Verdict::Unknown,
-                format!(
-                    "{name} cannot read {path} as a syncable file. fabric will not treat it as deleted"
-                ),
-            )
-            .with_action(format!("make {path} a readable regular file, or exclude it from {name}"))
-        };
-        out.push(finding);
-    }
-
-    for (peer, reason) in &sync.stopped {
-        // Denied waits for a person; unreachable waits for the network. Telling
-        // them apart is the difference between a chore and weather.
-        let finding = if reason == "away" {
-            Finding::new(
-                "sync",
-                Verdict::Ok,
-                format!("{name} is waiting for roaming peer {peer}, which is away"),
-            )
-        } else if reason == "unknown" && peer == "*" {
-            Finding::new(
-                "sync",
-                Verdict::Problem,
-                format!(
-                    "{name} selects every trusted peer and this machine has no trusted \
-                     peer, so it is syncing with nobody"
-                ),
-            )
-            .with_action("fabric add <nodeid> <name> for at least one peer")
-        } else if reason == "unknown" {
-            Finding::new(
-                "sync",
-                Verdict::Problem,
-                format!(
-                    "{name} names a peer {peer} that is not in peers.toml, so it is \
-                     syncing with nobody by that name. This will not fix itself"
-                ),
-            )
-            .with_action(format!(
-                "fix the name in syncs.toml, or `fabric add <nodeid> {peer}`"
-            ))
-        } else if reason == "denied" {
-            Finding::new(
-                "sync",
-                Verdict::Problem,
-                format!(
-                    "{name} has stopped syncing with {peer}: it is not permitted to. \
-                     This will not fix itself"
-                ),
-            )
-            .with_action(format!(
-                "on {peer}, add `sync` to this machine's allow list in peers.toml"
-            ))
-        } else if reason == "missing-entry" {
-            Finding::new(
-                "sync",
-                Verdict::Problem,
-                format!(
-                    "{name} has stopped syncing with {peer}: {peer} has no local sync entry named {name}"
-                ),
-            )
-            .with_action(format!(
-                "on {peer}, add {name} to syncs.toml or fix the shared entry name"
-            ))
-        } else if reason == "too-large" {
-            Finding::new(
-                "sync",
-                Verdict::Problem,
-                format!("{name} has stopped syncing with {peer}: sync content exceeds 512 MiB"),
-            )
-            .with_action(format!(
-                "reduce the large file to 512 MiB or less, or exclude it from {name}"
-            ))
-        } else {
-            Finding::new(
-                "sync",
-                Verdict::Problem,
-                format!("{name} has stopped syncing with {peer}: {peer} is unreachable"),
-            )
-            .with_action(format!("this usually clears when {peer} comes back"))
-        };
-        out.push(finding);
-    }
-
-    if sync.runtime_owner != "unavailable" && !sync.drift_clean {
-        out.push(Finding::new(
-            "sync",
-            Verdict::Problem,
-            format!("{name} has drifted: what is on disk does not match what fabric recorded"),
-        ));
-    }
-
-    if sync.runtime_owner != "unavailable"
-        && sync.stopped.is_empty()
-        && sync.scan_issues.is_empty()
-        && sync.drift_clean
-    {
-        out.push(Finding::new(
-            "sync",
-            Verdict::Ok,
-            format!("{name} is clean and syncing with every peer"),
-        ));
-    }
-    out
-}
-
 /// How the whole run came out.
 pub fn exit_code(findings: &[Finding]) -> i32 {
     if findings
@@ -899,12 +564,6 @@ mod tests {
             manages_service: true,
             daemon_running: true,
             service: ServiceEnablement::Enabled,
-            sync_service: ServiceEnablement::Enabled,
-            sync_companion_binary: Some(true),
-            sync_runtime: crate::control::SyncRuntimeStatus {
-                owner: "embedded".to_string(),
-                companion: "standby".to_string(),
-            },
             macos_app: None,
             own_version: "0.2.0+abc".to_string(),
             peers: vec![PeerFact {
@@ -919,15 +578,6 @@ mod tests {
                 echo_denied: false,
                 version: Some("0.2.0+abc".to_string()),
                 version_error: None,
-            }],
-            syncs: vec![SyncFact {
-                name: "bus".to_string(),
-                folder: PathBuf::from("/tmp/bus"),
-                folder_exists: true,
-                drift_clean: true,
-                scan_issues: Vec::new(),
-                stopped: Vec::new(),
-                runtime_owner: "embedded".to_string(),
             }],
         }
     }
@@ -982,82 +632,6 @@ mod tests {
         );
         assert_eq!(exit_code(&findings), 0);
         assert!(opening(&configured()).is_none());
-    }
-
-    #[test]
-    fn a_fabric_only_transition_does_not_offer_a_stranding_action() {
-        let mut facts = configured();
-        facts.sync_service = ServiceEnablement::NotInstalled;
-        facts.sync_companion_binary = Some(false);
-        facts.sync_runtime.companion = "absent".to_string();
-
-        let findings = diagnose(&facts);
-        for finding in find(&findings, "sync service")
-            .into_iter()
-            .chain(find(&findings, "sync runtime"))
-        {
-            assert_eq!(finding.verdict, Verdict::Ok, "wrong finding: {finding:?}");
-            assert!(
-                finding.action.is_none(),
-                "the transition offered an unsafe action: {finding:?}"
-            );
-        }
-        assert_eq!(exit_code(&findings), 0);
-    }
-
-    #[test]
-    fn a_paired_binary_without_its_service_stays_loud() {
-        let mut facts = configured();
-        facts.sync_service = ServiceEnablement::NotInstalled;
-        facts.sync_runtime.companion = "absent".to_string();
-
-        let findings = diagnose(&facts);
-        for finding in find(&findings, "sync service")
-            .into_iter()
-            .chain(find(&findings, "sync runtime"))
-        {
-            assert_eq!(finding.verdict, Verdict::Problem);
-            assert_eq!(finding.action.as_deref(), Some("fabric service install"));
-        }
-    }
-
-    #[test]
-    fn an_enabled_companion_service_without_its_binary_stays_loud() {
-        let mut facts = configured();
-        facts.sync_companion_binary = Some(false);
-        facts.sync_runtime.companion = "absent".to_string();
-
-        let findings = diagnose(&facts);
-        for finding in find(&findings, "sync service")
-            .into_iter()
-            .chain(find(&findings, "sync runtime"))
-        {
-            assert_eq!(finding.verdict, Verdict::Problem);
-            assert!(
-                finding
-                    .action
-                    .as_deref()
-                    .is_some_and(|action| action.contains("matched")),
-                "the missing binary got the wrong action: {finding:?}"
-            );
-            assert_ne!(finding.action.as_deref(), Some("fabric service install"));
-        }
-    }
-
-    #[test]
-    fn an_unknown_companion_binary_offers_no_action() {
-        let mut facts = configured();
-        facts.sync_companion_binary = None;
-        facts.sync_runtime.companion = "absent".to_string();
-
-        let findings = diagnose(&facts);
-        for finding in find(&findings, "sync service")
-            .into_iter()
-            .chain(find(&findings, "sync runtime"))
-        {
-            assert_eq!(finding.verdict, Verdict::Unknown);
-            assert!(finding.action.is_none(), "unknown state offered an action");
-        }
     }
 
     /// A dial-only peer is information, and doctor still says whether it is
@@ -1226,16 +800,9 @@ mod tests {
             manages_service: true,
             daemon_running: false,
             service: ServiceEnablement::NotInstalled,
-            sync_service: ServiceEnablement::NotInstalled,
-            sync_companion_binary: Some(false),
-            sync_runtime: crate::control::SyncRuntimeStatus {
-                owner: "unavailable".to_string(),
-                companion: "unknown".to_string(),
-            },
             macos_app: None,
             own_version: "0.2.0+abc".to_string(),
             peers: Vec::new(),
-            syncs: Vec::new(),
         };
         let findings = diagnose(&facts);
         assert!(
@@ -1273,17 +840,10 @@ mod tests {
             // ...but the unit is on disk for the prod home, and this is exactly
             // what the gatherer sees.
             service: ServiceEnablement::Enabled,
-            sync_service: ServiceEnablement::Enabled,
-            sync_companion_binary: Some(true),
-            sync_runtime: crate::control::SyncRuntimeStatus {
-                owner: "unavailable".to_string(),
-                companion: "unknown".to_string(),
-            },
             daemon_running: false,
             macos_app: None,
             own_version: "0.2.0+abc".to_string(),
             peers: Vec::new(),
-            syncs: Vec::new(),
         };
         let findings = diagnose(&facts);
         assert!(
@@ -1313,60 +873,6 @@ mod tests {
         assert!(service[0].action.is_some(), "no action was offered");
     }
 
-    #[test]
-    fn an_incompatible_companion_is_not_reported_as_healthy() {
-        let mut facts = configured();
-        facts.sync_runtime.companion = "incompatible".to_string();
-        let findings = diagnose(&facts);
-        let runtime = find(&findings, "sync runtime");
-        assert_eq!(runtime[0].verdict, Verdict::Problem);
-        assert!(runtime[0].detail.contains("does not match"));
-        assert!(
-            runtime[0]
-                .action
-                .as_deref()
-                .is_some_and(|action| action.contains("matched"))
-        );
-    }
-
-    #[tokio::test]
-    async fn a_configured_sync_does_not_disappear_when_the_daemon_is_down() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let home = FabricHome::new(dir.path());
-        let folder = dir.path().join("catalog");
-        std::fs::create_dir_all(&folder)?;
-        std::fs::write(
-            home.syncs_path(),
-            format!(
-                "[[sync]]\nname = \"catalog\"\nfolder = {:?}\npeers = \"*\"\npolicy = \"catalog\"\n",
-                folder
-            ),
-        )?;
-
-        let facts = gather(&home, |_| async {
-            Err(anyhow::anyhow!("the daemon is down"))
-        })
-        .await;
-        assert_eq!(facts.syncs.len(), 1);
-        assert_eq!(facts.syncs[0].name, "catalog");
-        assert_eq!(facts.syncs[0].runtime_owner, "unavailable");
-        assert!(
-            diagnose(&facts).iter().any(|finding| {
-                finding.check == "sync"
-                    && finding.verdict == Verdict::Problem
-                    && finding.detail.contains("catalog is configured")
-            }),
-            "the configured entry vanished with its runtime"
-        );
-        assert!(
-            !diagnose(&facts)
-                .iter()
-                .any(|finding| finding.detail.contains("has drifted")),
-            "an unavailable runtime was guessed to have drift"
-        );
-        Ok(())
-    }
-
     /// A check that could not look must never say ok.
     #[test]
     fn a_check_that_could_not_look_says_unknown_and_counts() {
@@ -1393,69 +899,16 @@ mod tests {
         facts.peers[0].roaming = true;
         facts.peers[0].reachable = Some(false);
         facts.peers[0].version = None;
-        facts.syncs[0].stopped = vec![("laptop".to_string(), "away".to_string())];
 
         let findings = diagnose(&facts);
         let peers = find(&findings, "peer");
-        let syncs = find(&findings, "sync");
 
         assert_eq!(peers[0].verdict, Verdict::Informational);
         assert!(peers[0].detail.contains("offline"));
-        assert_eq!(syncs[0].verdict, Verdict::Ok);
-        assert!(syncs[0].detail.contains("away"));
         assert!(find(&findings, "versions").iter().all(|finding| {
             !finding.verdict.needs_attention() && !finding.detail.contains("build is unknown")
         }));
         assert_eq!(exit_code(&findings), 0);
-    }
-
-    /// Finding 3 of the 2026-08-29 review. A peer named in `syncs.toml` that is
-    /// not in `peers.toml` is a third kind of stopped: not a refusal, not the
-    /// network, a name nobody answers to. It needs a person to fix a file, and
-    /// it must not be reported as "unreachable ... clears when it comes back",
-    /// because it never will.
-    #[test]
-    fn a_sync_peer_that_resolves_to_nobody_is_named_as_such() {
-        let mut facts = configured();
-        facts.syncs[0].stopped = vec![("vps".to_string(), "unknown".to_string())];
-        let findings = diagnose(&facts);
-        let syncs = find(&findings, "sync");
-        let unknown = syncs
-            .iter()
-            .find(|f| f.detail.contains("vps"))
-            .expect("no finding for the unknown peer");
-        assert_eq!(unknown.verdict, Verdict::Problem);
-        assert!(
-            unknown.detail.contains("peers.toml") && !unknown.detail.contains("unreachable"),
-            "an unknown peer was described as a network fault: {}",
-            unknown.detail
-        );
-        assert!(
-            unknown
-                .action
-                .as_deref()
-                .is_some_and(|a| a.contains("syncs.toml") || a.contains("fabric add")),
-            "the action must point at the file to fix: {:?}",
-            unknown.action
-        );
-        assert!(
-            !syncs
-                .iter()
-                .any(|f| f.detail.contains("syncing with every peer")),
-            "an entry syncing with nobody was still called clean and syncing with every peer"
-        );
-
-        // The wildcard form: nothing trusted at all.
-        facts.syncs[0].stopped = vec![("*".to_string(), "unknown".to_string())];
-        let findings = diagnose(&facts);
-        let syncs = find(&findings, "sync");
-        assert!(
-            syncs
-                .iter()
-                .any(|f| f.verdict == Verdict::Problem && f.detail.contains("no trusted peer")),
-            "a wildcard with no peers was not named: {:?}",
-            syncs.iter().map(|f| &f.detail).collect::<Vec<_>>()
-        );
     }
 
     /// Finding 12: doctor must ask a peer its version over the home it was
@@ -1524,133 +977,6 @@ mod tests {
             find(&findings, "service")
                 .iter()
                 .any(|f| f.verdict == Verdict::Ok && f.detail.contains("will start on boot"))
-        );
-    }
-
-    #[test]
-    fn a_denied_sync_and_an_unreachable_one_read_differently() {
-        let mut facts = configured();
-        facts.syncs[0].stopped = vec![
-            ("desktop".to_string(), "denied".to_string()),
-            ("vps".to_string(), "unreachable".to_string()),
-        ];
-        let findings = diagnose(&facts);
-        let syncs = find(&findings, "sync");
-        let denied = syncs
-            .iter()
-            .find(|f| f.detail.contains("desktop"))
-            .expect("no finding for the denied peer");
-        let unreachable = syncs
-            .iter()
-            .find(|f| f.detail.contains("vps"))
-            .expect("no finding for the unreachable peer");
-
-        assert!(
-            denied.detail.contains("will not fix itself"),
-            "a denied sync did not say a person has to act: {}",
-            denied.detail
-        );
-        assert!(
-            denied
-                .action
-                .as_deref()
-                .is_some_and(|a| a.contains("peers.toml")),
-            "a denied sync did not say what to edit"
-        );
-        assert!(
-            unreachable
-                .action
-                .as_deref()
-                .is_some_and(|a| a.contains("comes back")),
-            "an unreachable peer was reported as a chore rather than weather"
-        );
-    }
-
-    #[test]
-    fn local_sync_faults_do_not_read_as_unreachable() {
-        let mut facts = configured();
-        facts.syncs[0].stopped = vec![
-            ("desktop".to_string(), "missing-entry".to_string()),
-            ("vps".to_string(), "too-large".to_string()),
-        ];
-        let findings = diagnose(&facts);
-        let syncs = find(&findings, "sync");
-
-        for peer in ["desktop", "vps"] {
-            let finding = syncs
-                .iter()
-                .find(|finding| finding.detail.contains(peer))
-                .expect("no finding for the local sync fault");
-            assert!(!finding.detail.contains("unreachable"));
-            assert!(
-                !finding
-                    .action
-                    .as_deref()
-                    .unwrap_or_default()
-                    .contains("comes back")
-            );
-        }
-        assert!(
-            syncs
-                .iter()
-                .find(|finding| finding.detail.contains("desktop"))
-                .unwrap()
-                .action
-                .as_deref()
-                .is_some_and(|action| action.contains("syncs.toml"))
-        );
-        assert!(
-            syncs
-                .iter()
-                .find(|finding| finding.detail.contains("vps"))
-                .unwrap()
-                .action
-                .as_deref()
-                .is_some_and(|action| action.contains("512 MiB"))
-        );
-    }
-
-    #[test]
-    fn an_oversized_local_path_is_named_and_is_not_called_clean() {
-        let mut facts = configured();
-        facts.syncs[0].scan_issues = vec![("archive.bin".into(), "too-large".into())];
-        let findings = diagnose(&facts);
-        let syncs = find(&findings, "sync");
-        let issue = syncs
-            .iter()
-            .find(|finding| finding.detail.contains("archive.bin"))
-            .expect("the scan issue did not name its path");
-        assert!(issue.detail.contains("still treats it as present"));
-        assert!(
-            issue
-                .action
-                .as_deref()
-                .is_some_and(|action| action.contains("512 MiB"))
-        );
-        assert!(
-            !syncs
-                .iter()
-                .any(|finding| finding.detail.contains("clean and syncing"))
-        );
-    }
-
-    /// The engine treats a missing folder as "wait", deliberately, so nothing
-    /// else will ever mention it.
-    #[test]
-    fn a_sync_entry_pointing_at_nothing_is_reported() {
-        let mut facts = configured();
-        facts.syncs[0].folder_exists = false;
-        let findings = diagnose(&facts);
-        let sync = find(&findings, "sync");
-        assert_eq!(sync[0].verdict, Verdict::Problem);
-        assert!(
-            sync[0].detail.contains("does not exist"),
-            "the missing folder was not named: {}",
-            sync[0].detail
-        );
-        assert!(
-            sync[0].detail.contains("will not complain"),
-            "it did not explain why nothing else told them"
         );
     }
 
@@ -1838,7 +1164,7 @@ mod tests {
 use anyhow::Result;
 
 use crate::config::{FabricHome, PeerBook};
-use crate::control::{ControlRequest, ControlResponse, PeerReachability, SyncRuntimeStatus};
+use crate::control::{ControlRequest, ControlResponse, PeerReachability};
 use crate::service::ServiceEnablement;
 
 /// Where the OS service definition would live on this platform.
@@ -1857,11 +1183,6 @@ where
     let manages_service = home.is_default_state_root();
 
     let service = crate::service::service_enablement();
-    let sync_service = crate::service::sync_service_enablement();
-    let sync_companion_binary = crate::update::managed_binary_path()
-        .and_then(|path| crate::update::companion_binary_path(&path))
-        .map(|path| path.exists())
-        .ok();
 
     let mut own_version = env!("CARGO_PKG_VERSION").to_string();
     let mut daemon_running = false;
@@ -1924,48 +1245,6 @@ where
         })
         .collect::<Vec<_>>();
 
-    let (entries, sync_runtime) = match send_control(ControlRequest::SyncStatus).await {
-        Ok(ControlResponse::SyncStatus { entries, runtime }) => (entries, runtime),
-        _ => (
-            Vec::new(),
-            SyncRuntimeStatus {
-                owner: "unavailable".to_string(),
-                companion: "unknown".to_string(),
-            },
-        ),
-    };
-
-    let entries_by_name = entries
-        .iter()
-        .map(|entry| (entry.name.as_str(), entry))
-        .collect::<std::collections::HashMap<_, _>>();
-    let configured = crate::sync::SyncBook::load(home).ok();
-    let syncs = configured
-        .as_ref()
-        .map(|book| book.entries())
-        .unwrap_or_default()
-        .iter()
-        .map(|configured| {
-            let runtime = entries_by_name.get(configured.name.as_str()).copied();
-            let folder = configured.folder.clone();
-            SyncFact {
-                name: configured.name.clone(),
-                folder_exists: folder.exists(),
-                folder,
-                drift_clean: runtime.is_some_and(|entry| {
-                    entry.missing == 0 && entry.mismatched == 0 && entry.scan_issues.is_empty()
-                }),
-                scan_issues: runtime
-                    .map(|entry| entry.scan_issues.clone())
-                    .unwrap_or_default(),
-                stopped: runtime
-                    .map(|entry| entry.stopped_peers.clone())
-                    .unwrap_or_default(),
-                runtime_owner: sync_runtime.owner.clone(),
-            }
-        })
-        .collect::<Vec<_>>();
-
     #[cfg(target_os = "macos")]
     let macos_app = manages_service.then(|| gather_macos_app(home)).flatten();
     #[cfg(not(target_os = "macos"))]
@@ -1976,13 +1255,9 @@ where
         manages_service,
         daemon_running,
         service,
-        sync_service,
-        sync_companion_binary,
-        sync_runtime,
         macos_app,
         own_version,
         peers,
-        syncs,
     }
 }
 
@@ -1991,7 +1266,7 @@ fn gather_macos_app(home: &FabricHome) -> Option<crate::macos_app::AppState> {
     let config = crate::config::FabricConfig::load(home).ok()?;
     let identity = config.macos_signing_identity()?;
     let payload = crate::update::managed_binary_path().ok()?;
-    let home_dir = std::env::var_os("HOME").map(PathBuf::from)?;
+    let home_dir = std::env::var_os("HOME").map(std::path::PathBuf::from)?;
     Some(crate::macos_app::state(
         &crate::macos_app::bundle_path(&home_dir),
         &crate::service::launch_agent_path().ok()?,

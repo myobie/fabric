@@ -865,12 +865,7 @@ mod tests {
         ))?;
         config.save(&home)?;
         let original: toml::Value = toml::from_str(&fs::read_to_string(home.config_path())?)?;
-        let preserved = [
-            "peers.toml",
-            "runtime-peers.toml",
-            "audit.jsonl",
-            "syncs.toml",
-        ];
+        let preserved = ["peers.toml", "audit.jsonl"];
         for filename in preserved {
             fs::write(home.root().join(filename), format!("unchanged {filename}"))?;
         }

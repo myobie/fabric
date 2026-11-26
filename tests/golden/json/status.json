@@ -26,9 +26,5 @@
       "transport": "<TRANSPORT>"
     }
   ],
-  "sync_runtime": {
-    "companion": "<SYNC>",
-    "owner": "<SYNC>"
-  },
   "version": "<VERSION>"
 }

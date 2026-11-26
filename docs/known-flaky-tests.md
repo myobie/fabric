@@ -21,12 +21,6 @@ on unchanged main under eight-way and ten-way process load on 2026-09-04.
 on 2026-08-29 before those repairs. It passed 300 of 300 attempts on unchanged
 main under twelve-way process load on 2026-09-04.
 
-`production_status_exposes_exact_inbound_scan_ledger` failed on current sync
-code on 2026-09-03. One file write caused both its watcher and its explicit
-reload to send valid inbound transactions. The assertion expected one guarded
-transaction and observed two. The test now gives each phase an exact trigger:
-two explicit no-op reloads must add exactly two no-op transactions, and one
-watcher mutation must add exactly one guarded transaction.
 
 These results reject the shared short-deadline theory. If either transport test
 fails again, diagnose the new failure instead of assigning the old label.

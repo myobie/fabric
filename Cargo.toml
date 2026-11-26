@@ -1,14 +1,10 @@
 [workspace]
 members = [
     ".",
-    "crates/fabric-sync",
     "crates/fabric-service-api",
     "crates/fabric-config",
     "crates/fabric-stdio",
 ]
-# `cargo build` at the root builds both binaries, which is what the release
-# workflow, the nix package, and a plain checkout expect.
-default-members = [".", "crates/fabric-sync"]
 
 [package]
 name = "fabric"
@@ -28,11 +24,9 @@ clap = { version = "4", features = ["derive"] }
 crossterm = "0.29.0"
 iroh = "1.0.2"
 libc = "0.2"
-notify = "8"
 netwatch = "0.19.1"
 n0-watcher = "1.0.0"
 portable-pty = "0.9.0"
-parking_lot = "0.12"
 rand = "0.10.2"
 serde = { version = "1", features = ["derive"] }
 # `fabric update` downloads and verifies a release artifact. reqwest, rustls and

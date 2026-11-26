@@ -85,8 +85,6 @@ impl Normaliser {
                             *text = text.replace(from.as_str(), to);
                         }
                     }
-                    // Which sync runtime a node has depends on how it was started.
-                    Some("owner" | "companion") => *text = "<SYNC>".into(),
                     _ => {
                         for (from, to) in &self.replacements {
                             *text = text.replace(from.as_str(), to);

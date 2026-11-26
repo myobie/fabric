@@ -31,22 +31,16 @@ jobs:
       - name: No real machine, person, or agent names
         run: bin/check-public-text
 
-  # The watcher is where the platforms genuinely differ, and for two days this
-  # workflow certified a real bug as fixed because it only ever asked ubuntu.
-  #
-  # `a_change_and_a_delete_cross_a_peer_that_is_only_a_relay` was red on macOS
-  # and green here, at the same commit, while the forwarding defect it names was
-  # live in the fleet. A node adopted a change and forwarded it to nobody for
-  # five minutes. The test existed, this workflow ran it, and it passed.
+  # The platforms genuinely differ (path watching, launchd vs systemd), and a
+  # test that only ever runs on ubuntu can certify a macOS bug as fixed.
   #
   # The step at the bottom of the ubuntu job proves every tests/*.rs target runs
   # SOMEWHERE. It cannot see this axis: it proves coverage on the one platform it
-  # knows about. That is the same failure one dimension over.
+  # knows about.
   #
   # Scoped deliberately rather than mirroring the whole matrix. macOS runners
-  # bill at a multiple of Linux, so this runs the library tests and the
-  # adversarial folder-sync matrix — the watcher-sensitive ones — and not the
-  # rest. Widen it when something escapes it, not before.
+  # bill at a multiple of Linux, so this runs the library tests and a few
+  # contracts, not the rest. Widen it when something escapes it, not before.
   macos:
     runs-on: macos-14
     timeout-minutes: 45
@@ -75,10 +69,6 @@ jobs:
         timeout-minutes: 5
         run: cargo test --locked -p fabric --test audit --test json_output -- --test-threads=1
 
-      - name: Adversarial folder sync matrix
-        timeout-minutes: 15
-        run: cargo test --locked -p fabric-sync --test folder_sync -- --test-threads=1
-
       - name: Local daemon offline, restart, and tunnel contract
         timeout-minutes: 15
         run: cargo test --locked -p fabric --test local_slice -- --test-threads=1
@@ -95,34 +85,9 @@ jobs:
         run: timeout 10m cargo test --locked --workspace --lib
 
       # The binary's own tests were never built here, so a test in src/main.rs
-      # could stop COMPILING and this workflow stayed green. One had: the
-      # `sync ls --json` schema test missed the `sweep` field added in #61.
+      # could stop COMPILING and this workflow stayed green.
       - name: Binary tests
         run: timeout 5m cargo test --locked --workspace --bins
-
-      - name: Deterministic fake two-machine folder sync
-        run: >-
-          timeout 5m cargo test --locked -p fabric-sync --lib
-          engine::tests::two_engines_sync_real_folders_over_loopback
-          -- --exact
-
-      - name: Deterministic fake three-machine simultaneous sync
-        run: >-
-          timeout 5m cargo test --locked -p fabric-sync --lib
-          engine::tests::simultaneous_three_peer_syncs_do_not_deadlock
-          -- --exact
-
-      # The mixed-fleet matrix runs its old side as a deployed binary from
-      # before the process boundary, the build a roaming laptop still runs. The
-      # engine is no longer in this binary, so nothing else can stand in for it.
-      - name: Fetch the last pre-boundary release for the mixed matrix
-        run: |
-          set -euo pipefail
-          mkdir -p /tmp/fabric-old
-          curl -fsSL -o /tmp/fabric-old/archive.tar.gz \
-            https://github.com/compoundingtech/fabric/releases/download/v0.2.13/fabric-only-x86_64-unknown-linux-gnu.tar.gz
-          tar -xzf /tmp/fabric-old/archive.tar.gz -C /tmp/fabric-old
-          /tmp/fabric-old/fabric --version
 
       - name: Provisioning and CLI contract
         run: timeout 5m cargo test --locked -p fabric --test provisioning -- --test-threads=1
@@ -139,15 +104,6 @@ jobs:
       - name: JSON output shapes
         run: timeout 5m cargo test --locked -p fabric --test json_output -- --test-threads=1
 
-      - name: Real iroh folder sync and restart
-        run: timeout 10m cargo test --locked -p fabric-sync --test sync_slice -- --test-threads=1
-
-      # The adversarial delete matrix. It was added on 2026-08-25 and NOT added
-      # here, so the two tests that reproduce a file-loss incident ran only on
-      # the author's laptop. That is the same shape as the `--bins` gap above.
-      - name: Adversarial folder sync matrix
-        run: timeout 10m cargo test --locked -p fabric-sync --test folder_sync -- --test-threads=1
-
       - name: Connection close log contract
         run: timeout 5m cargo test --locked -p fabric --test connection_close_log -- --test-threads=1
 
@@ -156,17 +112,6 @@ jobs:
 
       - name: Installer release lookup
         run: timeout 5m cargo test --locked -p fabric --test install_script -- --test-threads=1
-
-      - name: Fabric sync diagnostic contract
-        run: timeout 5m cargo test --locked -p fabric-sync --test fabric_sync -- --test-threads=1
-
-      - name: Sync process boundary and mixed fleet
-        env:
-          FABRIC_OLD_BIN: /tmp/fabric-old/fabric
-        run: timeout 15m cargo test --locked -p fabric-sync --test sync_process -- --test-threads=1
-
-      - name: Permanent sync and exec pipe latency test
-        run: timeout 5m cargo test --locked -p fabric-sync --test sync_latency -- --test-threads=1
 
       - name: Serial local multi-node daemon slice
         run: timeout 15m cargo test --locked -p fabric --test local_slice -- --test-threads=1
@@ -192,8 +137,7 @@ jobs:
 
       # A NEW FILE IN tests/ DOES NOT RUN HERE UNLESS SOMEBODY ADDS A STEP FOR
       # IT, and forgetting is silent: the suite goes green while the new tests
-      # never execute. That has now happened twice, once for the binary's own
-      # tests and once for the delete matrix.
+      # never execute. That has happened before, for the binary's own tests.
       #
       # So every target must RUN above. Adding a test file and nothing else
       # fails this step, which is the point.

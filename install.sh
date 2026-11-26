@@ -140,9 +140,7 @@ require_cargo() {
 
 install_binary() {
   src="$1"
-  sync_src="$2"
   target="$INSTALL_DIR/fabric"
-  sync_target="$INSTALL_DIR/fabric-sync"
   mkdir -p "$INSTALL_DIR"
 
   if [ -e "$target" ] || [ -L "$target" ]; then
@@ -150,18 +148,6 @@ install_binary() {
       die "refusing to overwrite non-fabric file at $target"
     fi
   fi
-  if [ -e "$sync_target" ] || [ -L "$sync_target" ]; then
-    if ! "$sync_target" --help 2>/dev/null | grep -q "Diagnostic companion for fabric file sync"; then
-      die "refusing to overwrite non-fabric file at $sync_target"
-    fi
-    old_daemon_version=$(binary_version "$target")
-    old_sync_version=$(binary_version "$sync_target")
-    [ "$old_daemon_version" = "$old_sync_version" ] || die "installed fabric pair does not match"
-  fi
-
-  daemon_version=$(binary_version "$src")
-  sync_version=$(binary_version "$sync_src")
-  [ "$daemon_version" = "$sync_version" ] || die "fabric is $daemon_version but fabric-sync is $sync_version"
 
   # Install atomically via a temp file in the same directory, then rename over
   # the target. rename(2) relinks the path to the new inode while a running
@@ -170,36 +156,17 @@ install_binary() {
   # binary at this same path, which is how a live daemon is swapped in place.
   stamp=$(date -u +%Y%m%dT%H%M%SZ)
   tmp="$target.new.$$"
-  sync_tmp="$sync_target.new.$$"
   cp "$src" "$tmp"
-  cp "$sync_src" "$sync_tmp"
   chmod 755 "$tmp"
-  chmod 755 "$sync_tmp"
-  had_sync_target=0
   if [ -e "$target" ]; then
     cp "$target" "$target.rollback-$stamp"
   fi
-  if [ -e "$sync_target" ]; then
-    had_sync_target=1
-    cp "$sync_target" "$sync_target.rollback-$stamp"
-  fi
-  if ! mv -f "$sync_tmp" "$sync_target"; then
-    rm -f "$tmp" "$sync_tmp"
-    die "failed to install $sync_target; fabric was not changed"
-  fi
   if ! mv -f "$tmp" "$target"; then
-    if [ "$had_sync_target" -eq 1 ]; then
-      cp "$sync_target.rollback-$stamp" "$sync_target.restore.$$"
-      mv -f "$sync_target.restore.$$" "$sync_target"
-    else
-      rm -f "$sync_target"
-    fi
     rm -f "$tmp"
-    die "failed to install $target; fabric-sync was restored"
+    die "failed to install $target"
   fi
   INSTALLED_TARGET="$target"
   echo "installed: $target"
-  echo "installed: $sync_target"
   echo "ensure $INSTALL_DIR is on PATH"
 
   if found=$(command -v fabric 2>/dev/null); then
@@ -275,9 +242,8 @@ build_from_source_dir() {
   cargo build --release --manifest-path "$src_dir/Cargo.toml"
   if [ -n "$expected_tag" ]; then
     verify_binary_version "$src_dir/target/release/fabric" "$expected_tag"
-    verify_binary_version "$src_dir/target/release/fabric-sync" "$expected_tag"
   fi
-  install_binary "$src_dir/target/release/fabric" "$src_dir/target/release/fabric-sync"
+  install_binary "$src_dir/target/release/fabric"
 }
 
 build_release_source() {
@@ -336,26 +302,26 @@ install_prebuilt() {
     return 1
   fi
   verify_checksum "$archive" "$checksum"
+  # Older releases also shipped a file-sync companion; only fabric is used.
   members=$(tar -tzf "$archive")
-  if [ "$members" != "$(printf 'fabric\nfabric-sync')" ]; then
-    warn "release archive $url did not contain exactly fabric and fabric-sync"
+  if [ "$members" != "fabric" ] && [ "$members" != "$(printf 'fabric\nfabric-sync')" ]; then
+    warn "release archive $url did not contain exactly fabric"
     rm -rf "$tmp"
     return 1
   fi
-  if ! tar -xzf "$archive" -C "$tmp"; then
+  if ! tar -xzf "$archive" -C "$tmp" fabric; then
     warn "failed to extract $url"
     rm -rf "$tmp"
     return 1
   fi
-  if [ ! -f "$tmp/fabric" ] || [ ! -f "$tmp/fabric-sync" ]; then
-    warn "release archive $url did not contain both binaries"
+  if [ ! -f "$tmp/fabric" ]; then
+    warn "release archive $url did not contain fabric"
     rm -rf "$tmp"
     return 1
   fi
 
   verify_binary_version "$tmp/fabric" "$tag"
-  verify_binary_version "$tmp/fabric-sync" "$tag"
-  install_binary "$tmp/fabric" "$tmp/fabric-sync"
+  install_binary "$tmp/fabric"
   rm -rf "$tmp"
   return 0
 }

@@ -13,8 +13,8 @@
 //! (or an Apple anchor for an Apple-issued identity). Every later build signed
 //! the same way satisfies it, so a grant outlives the build it was given to.
 //!
-//! The bundle is a signed MIRROR of the installed pair. The updater still stages,
-//! commits and rolls back the plain binaries beside each other, and the launchd
+//! The bundle is a signed MIRROR of the installed binary. The updater still
+//! stages, commits and rolls back the plain binary, and the launchd
 //! definitions still name the plain binary as argv[0], so every reader of those
 //! definitions, an older rollback binary included, finds the file it manages.
 //! Only launchd's `Program` names the signed copy.
@@ -25,8 +25,6 @@ use anyhow::{Context, Result, bail};
 
 /// The bundle identifier, and the identifier the main executable is signed with.
 pub const BUNDLE_ID: &str = "com.compoundingtech.fabric";
-/// The identifier the companion is signed with inside the same bundle.
-pub const SYNC_IDENTIFIER: &str = "com.compoundingtech.fabric-sync";
 const BUNDLE_NAME: &str = "Fabric.app";
 /// Which installed binary the bundle mirrors. Recorded inside the signed
 /// Info.plist, so it cannot drift from the bytes it describes.
@@ -97,22 +95,17 @@ pub fn is_app_executable(path: &Path) -> bool {
             .is_some_and(|extension| extension == "app")
 }
 
-/// A digest over the pair the bundle mirrors. The bundle is left alone while
+/// A digest over the binary the bundle mirrors. The bundle is left alone while
 /// this matches, so an install that changes nothing signs nothing.
-pub fn payload_digest(fabric: &Path, companion: Option<&Path>) -> Result<String> {
+pub fn payload_digest(fabric: &Path) -> Result<String> {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
-    for (name, path) in [("fabric", Some(fabric)), ("fabric-sync", companion)] {
-        let Some(path) = path else {
-            continue;
-        };
-        let bytes =
-            std::fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
-        hasher.update(name.as_bytes());
-        hasher.update([0]);
-        hasher.update((bytes.len() as u64).to_be_bytes());
-        hasher.update(&bytes);
-    }
+    let bytes =
+        std::fs::read(fabric).with_context(|| format!("failed to read {}", fabric.display()))?;
+    hasher.update(b"fabric");
+    hasher.update([0]);
+    hasher.update((bytes.len() as u64).to_be_bytes());
+    hasher.update(&bytes);
     Ok(hasher
         .finalize()
         .iter()
@@ -212,8 +205,8 @@ mod platform {
     use anyhow::{Context, Result, bail};
 
     use super::{
-        AppState, BUNDLE_ID, DIGEST_KEY, IDENTITY_KEY, PAYLOAD_KEY, SYNC_IDENTIFIER,
-        executable_dir, is_app_executable, payload_digest, render_info_plist,
+        AppState, BUNDLE_ID, DIGEST_KEY, IDENTITY_KEY, PAYLOAD_KEY, executable_dir,
+        is_app_executable, payload_digest, render_info_plist,
     };
 
     const CODESIGN: &str = "/usr/bin/codesign";
@@ -236,18 +229,12 @@ mod platform {
     /// Never fails. An app that cannot be signed leaves the service on the plain
     /// binary, which is what every earlier release ran: a person sees the
     /// privacy prompts again, but the machine stays reachable.
-    pub fn prepare(
-        bundle: &Path,
-        payload: &Path,
-        companion_exists: bool,
-        identity: Option<&str>,
-    ) -> Option<PathBuf> {
+    pub fn prepare(bundle: &Path, payload: &Path, identity: Option<&str>) -> Option<PathBuf> {
         let Some(identity) = identity else {
             remove(bundle);
             return None;
         };
-        let companion = companion_exists.then(|| payload.with_file_name("fabric-sync"));
-        match materialize(bundle, payload, companion.as_deref(), identity, None) {
+        match materialize(bundle, payload, identity, None) {
             Ok(Materialized::Unchanged) => {
                 println!("app\t{} (unchanged)", bundle.display());
                 Some(executable_dir(bundle))
@@ -305,9 +292,7 @@ mod platform {
         if program != executable_dir(bundle).join("fabric") {
             return AppState::Stale;
         }
-        let companion = payload.with_file_name("fabric-sync");
-        let companion = companion.is_file().then_some(companion.as_path());
-        match payload_digest(payload, companion) {
+        match payload_digest(payload) {
             Ok(digest) if bundle_is_current(bundle, payload, &digest, identity) => {
                 AppState::Current {
                     identity: identity.to_string(),
@@ -344,7 +329,6 @@ mod platform {
     fn materialize(
         bundle: &Path,
         payload: &Path,
-        companion: Option<&Path>,
         identity: &str,
         keychain: Option<&Path>,
     ) -> Result<Materialized> {
@@ -354,7 +338,7 @@ mod platform {
                 payload.display()
             );
         }
-        let digest = payload_digest(payload, companion)?;
+        let digest = payload_digest(payload)?;
         if bundle_is_current(bundle, payload, &digest, identity) {
             return Ok(Materialized::Unchanged);
         }
@@ -382,9 +366,7 @@ mod platform {
             std::fs::remove_dir_all(&staging)
                 .with_context(|| format!("failed to clear {}", staging.display()))?;
         }
-        let result = build_and_swap(
-            &staging, bundle, payload, companion, &digest, identity, keychain,
-        );
+        let result = build_and_swap(&staging, bundle, payload, &digest, identity, keychain);
         let _ = std::fs::remove_dir_all(&staging);
         result?;
         // Registering lets local network privacy and System Settings name the
@@ -405,7 +387,6 @@ mod platform {
         staging: &Path,
         bundle: &Path,
         payload: &Path,
-        companion: Option<&Path>,
         digest: &str,
         identity: &str,
         keychain: Option<&Path>,
@@ -415,23 +396,11 @@ mod platform {
         std::fs::create_dir_all(&macos)
             .with_context(|| format!("failed to create {}", macos.display()))?;
         copy_executable(payload, &macos.join("fabric"))?;
-        if let Some(companion) = companion {
-            copy_executable(companion, &macos.join("fabric-sync"))?;
-        }
         let version = crate::update::binary_version(payload)?;
         let info = render_info_plist(&version, payload, digest, identity);
         std::fs::write(incoming.join("Contents/Info.plist"), info)
             .context("failed to write the app's Info.plist")?;
 
-        // Inside out: nested code first, then the bundle that seals it.
-        if companion.is_some() {
-            codesign(
-                identity,
-                keychain,
-                SYNC_IDENTIFIER,
-                &macos.join("fabric-sync"),
-            )?;
-        }
         codesign(identity, keychain, BUNDLE_ID, &incoming)?;
         let verify = run_bounded(
             Command::new(CODESIGN)
@@ -781,20 +750,18 @@ mod platform {
                 .success()
         }
 
-        /// One build of an installed pair: programs that answer `--version`
-        /// like the real ones, ad hoc signed as a release build is.
+        /// One installed build: a program that answers `--version` like the
+        /// real one, ad hoc signed as a release build is.
         fn write_payload(dir: &Path, build: &str) -> PathBuf {
             use std::os::unix::fs::PermissionsExt;
-            for name in ["fabric", "fabric-sync"] {
-                let path = dir.join(name);
-                std::fs::write(&path, format!("#!/bin/sh\necho \"{name} {build}\"\n")).unwrap();
-                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-                run(
-                    CODESIGN,
-                    &["--force", "--sign", "-", &path.display().to_string()],
-                );
-            }
-            dir.join("fabric")
+            let path = dir.join("fabric");
+            std::fs::write(&path, format!("#!/bin/sh\necho \"fabric {build}\"\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            run(
+                CODESIGN,
+                &["--force", "--sign", "-", &path.display().to_string()],
+            );
+            path
         }
 
         fn sign(
@@ -803,14 +770,7 @@ mod platform {
             identity: &ScratchIdentity,
             sha1: &str,
         ) -> Result<Materialized> {
-            let companion = payload.with_file_name("fabric-sync");
-            materialize(
-                bundle,
-                payload,
-                Some(&companion),
-                sha1,
-                Some(&identity.keychain),
-            )
+            materialize(bundle, payload, sha1, Some(&identity.keychain))
         }
 
         /// THE PROPERTY A PRIVACY GRANT NEEDS. TCC stores the designated
@@ -843,12 +803,6 @@ mod platform {
                 granted.contains(&format!("identifier \"{BUNDLE_ID}\"")),
                 "{granted}"
             );
-            let companion_granted =
-                designated_requirement(&executable_dir(&bundle).join("fabric-sync"));
-            assert!(
-                companion_granted.contains(&format!("identifier \"{SYNC_IDENTIFIER}\"")),
-                "{companion_granted}"
-            );
 
             assert_eq!(
                 sign(&bundle, &new_payload, &identity, &identity.sha1).unwrap(),
@@ -857,13 +811,6 @@ mod platform {
             assert!(
                 satisfies(&bundle, &granted),
                 "the rebuilt app fails {granted}"
-            );
-            assert!(
-                satisfies(
-                    &executable_dir(&bundle).join("fabric-sync"),
-                    &companion_granted
-                ),
-                "the rebuilt companion fails {companion_granted}"
             );
             assert_eq!(
                 crate::update::binary_version(&executable_dir(&bundle).join("fabric")).unwrap(),
@@ -902,11 +849,6 @@ mod platform {
                 .unwrap()
                 .unwrap();
             assert_eq!(recorded, payload);
-            let recorded_companion =
-                payload_for_app_executable(&executable_dir(&bundle).join("fabric-sync"))
-                    .unwrap()
-                    .unwrap();
-            assert_eq!(recorded_companion, payload.with_file_name("fabric-sync"));
         }
 
         /// A build that cannot be signed must not replace a working app, and
@@ -1098,16 +1040,13 @@ mod tests {
     }
 
     #[test]
-    fn the_payload_digest_changes_when_either_member_changes() {
+    fn the_payload_digest_changes_when_the_binary_changes() {
         let dir = tempfile::tempdir().unwrap();
         let fabric = dir.path().join("fabric");
-        let sync = dir.path().join("fabric-sync");
         std::fs::write(&fabric, b"one").unwrap();
-        std::fs::write(&sync, b"two").unwrap();
-        let pair = payload_digest(&fabric, Some(&sync)).unwrap();
-        assert_eq!(pair, payload_digest(&fabric, Some(&sync)).unwrap());
-        assert_ne!(pair, payload_digest(&fabric, None).unwrap());
-        std::fs::write(&sync, b"three").unwrap();
-        assert_ne!(pair, payload_digest(&fabric, Some(&sync)).unwrap());
+        let first = payload_digest(&fabric).unwrap();
+        assert_eq!(first, payload_digest(&fabric).unwrap());
+        std::fs::write(&fabric, b"two").unwrap();
+        assert_ne!(first, payload_digest(&fabric).unwrap());
     }
 }

@@ -13,14 +13,12 @@ use fabric::{
         DEFAULT_EXEC_MAX_CHILDREN, DialOptions, FabricHome, PeerBook, generate_identity_file,
         load_or_create_identity, parse_addr_json, parse_node_id,
     },
-    control::{ControlRequest, ControlResponse, PeerReachability, SyncRuntimeStatus},
+    control::{ControlRequest, ControlResponse, PeerReachability},
     daemon::{
         DaemonOptions, FabricNode, init_daemon_tracing, run_daemon_with_options, send_control,
     },
     error::{ErrorCode, FabricError},
     service::{self, ServiceInstallOptions},
-    sync::cli::SyncCommands,
-    sync::config::{SyncBook, SyncEntry, SyncPeers, SyncPolicy},
     telemetry::{PeerTelemetry, TelemetryWindow},
     update,
 };
@@ -102,7 +100,7 @@ enum Commands {
         #[arg(long = "addr-json")]
         addr_json: Option<String>,
         /// Restrict this peer to these services, by the name a person types:
-        /// shell, exec, sync, echo, or any protocol you expose such as web.
+        /// shell, exec, echo, send-file, or any protocol you expose such as web.
         ///
         /// Anything unlisted is refused, INCLUDING a service you expose later.
         /// Omit the flag to grant no services.
@@ -296,11 +294,6 @@ enum Commands {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
         cmd: Vec<String>,
     },
-    /// Manage declarative file-sync entries (syncs.toml).
-    Sync {
-        #[command(subcommand)]
-        command: SyncCommands,
-    },
     /// Install or remove fabric as a user-managed OS service.
     Service {
         #[command(subcommand)]
@@ -410,7 +403,7 @@ enum Commands {
 /// writes one.
 #[derive(Debug, clap::Args, Default)]
 struct RuleArgs {
-    /// Services the subject may use, by name (shell, exec, sync, echo, mcp,
+    /// Services the subject may use, by name (shell, exec, echo, mcp,
     /// smalltalk, or any exposed protocol). Anything unlisted is refused.
     #[arg(long, value_delimiter = ',')]
     allow: Vec<String>,
@@ -568,7 +561,7 @@ enum ServiceCommands {
         #[arg(long, hide = true)]
         no_allow_exec: bool,
         /// Memory ceiling applied by systemd/launchd, in MiB. Unset by default:
-        /// a healthy working set depends on how much this node syncs, so Fabric
+        /// a healthy working set depends on the node's load, so Fabric
         /// declares no ceiling unless an operator measures one and asks for it.
         /// Once set it is remembered, so a later install that omits it keeps it.
         #[arg(long, conflicts_with = "no_memory_max_mb")]
@@ -776,18 +769,6 @@ async fn run(cli: Cli) -> Result<()> {
                             dial_restore_failures,
                             audit,
                         } => {
-                            let sync_runtime = match send_control(
-                                &home,
-                                ControlRequest::SyncRuntimeStatus,
-                            )
-                            .await
-                            {
-                                Ok(ControlResponse::SyncRuntimeStatus { runtime }) => runtime,
-                                _ => SyncRuntimeStatus {
-                                    owner: "unknown".to_string(),
-                                    companion: "unknown".to_string(),
-                                },
-                            };
                             if json {
                                 print_json(&status_json(
                                     &version,
@@ -797,7 +778,6 @@ async fn run(cli: Cli) -> Result<()> {
                                     &dial_sockets,
                                     &peers,
                                     (active_dial_handlers, max_dial_handlers),
-                                    &sync_runtime,
                                     &dial_restore_failures,
                                     audit.as_ref(),
                                 ))?;
@@ -816,7 +796,6 @@ async fn run(cli: Cli) -> Result<()> {
                                 &connection_telemetry_window,
                                 &current_connection_health,
                                 (active_dial_handlers, max_dial_handlers),
-                                &sync_runtime,
                                 &dial_restore_failures,
                             )?;
                         }
@@ -882,7 +861,6 @@ async fn run(cli: Cli) -> Result<()> {
                             book.refuse_opposite_direction(name, inbound_only)?;
                         }
                     }
-                    warn_if_permissions_would_stop_a_sync(&home, &allow)?;
                     if dial_only {
                         book.add_dial_only(id, name, addr);
                     } else if inbound_only {
@@ -890,7 +868,6 @@ async fn run(cli: Cli) -> Result<()> {
                     } else {
                         book.add_with_allow(id, name, addr, allow);
                     }
-                    SyncBook::load(&home)?.validate_against(&book)?;
                     book.save(&home)?;
                     let _ = send_control(&home, ControlRequest::ReloadPeers).await;
                 }
@@ -925,7 +902,6 @@ async fn run(cli: Cli) -> Result<()> {
                     if !book.remove(&peer) {
                         bail!("peer {peer:?} is not trusted");
                     }
-                    SyncBook::load(&home)?.validate_against(&book)?;
                     book.save(&home)?;
                     let _ = send_control(&home, ControlRequest::ReloadPeers).await;
                 }
@@ -1317,7 +1293,6 @@ async fn run(cli: Cli) -> Result<()> {
                     let code = fabric::services::exec::run_client(stream, &peer, &cmd).await?;
                     std::process::exit(code);
                 }
-                Commands::Sync { command } => run_sync(&home, command).await?,
                 Commands::Service { command } => match command {
                     ServiceCommands::Install {
                         allow_shell,
@@ -1530,75 +1505,6 @@ fn expose_request(
     })
 }
 
-/// `fabric sync add`, `rm` and `reload` change what the daemon syncs, and
-/// `add` checks selectors against the daemon's peer book, so they run here.
-/// Every other sync command belongs to the companion: this process becomes
-/// the `fabric-sync` installed beside it, with the same arguments.
-async fn run_sync(home: &FabricHome, command: SyncCommands) -> Result<()> {
-    match command {
-        SyncCommands::Ls { .. }
-        | SyncCommands::Stage { .. }
-        | SyncCommands::Staged { .. }
-        | SyncCommands::Publish { .. }
-        | SyncCommands::Discard { .. } => return hand_sync_command_to_companion(),
-        SyncCommands::Add {
-            folder,
-            name,
-            peers,
-            policy,
-            include,
-        } => {
-            let folder = absolutize(&folder)?;
-            let entry = SyncEntry {
-                name: name.clone(),
-                folder,
-                peers: parse_sync_peers(&peers),
-                policy: parse_sync_policy(&policy)?,
-                include: parse_include(include.as_deref()),
-            };
-            let mut book = SyncBook::load(home)?;
-            book.upsert(entry);
-            let peers = PeerBook::load(home)?;
-            book.validate_against(&peers)?;
-            book.save(home)?;
-            // Apply live if the daemon is running; harmless if it is not.
-            let _ = send_control(home, ControlRequest::SyncReload).await;
-            println!("sync {name:?} written to {}", home.syncs_path().display());
-        }
-        SyncCommands::Rm { name_or_folder } => {
-            let mut book = SyncBook::load(home)?;
-            if !book.remove(&name_or_folder) {
-                bail!("no sync entry named or foldered {name_or_folder:?}");
-            }
-            book.save(home)?;
-            let _ = send_control(home, ControlRequest::SyncReload).await;
-            println!("removed sync {name_or_folder:?}");
-        }
-        SyncCommands::Reload => {
-            send_control(home, ControlRequest::SyncReload).await?;
-            println!("reloaded");
-        }
-    }
-    Ok(())
-}
-
-/// Replace this process with the `fabric-sync` beside it, same arguments.
-fn hand_sync_command_to_companion() -> Result<()> {
-    let binary = std::env::current_exe().context("cannot resolve the running Fabric binary")?;
-    let companion = binary.with_file_name("fabric-sync");
-    if !companion.exists() {
-        bail!(
-            "this sync command runs in fabric-sync, which is not installed beside {}; \
-             install fabric and fabric-sync from the same release",
-            binary.display()
-        );
-    }
-    let error = std::os::unix::process::CommandExt::exec(
-        ProcessCommand::new(&companion).args(std::env::args_os().skip(1)),
-    );
-    Err(error).with_context(|| format!("failed to run {}", companion.display()))
-}
-
 #[cfg(test)]
 mod json_flag_tests {
     use super::*;
@@ -1665,18 +1571,6 @@ mod json_flag_tests {
     }
 
     #[test]
-    fn sync_keeps_its_own_json() {
-        let cli = Cli::try_parse_from(["fabric", "sync", "ls", "--json"]).unwrap();
-        let Some(Commands::Sync {
-            command: SyncCommands::Ls { json },
-        }) = cli.command
-        else {
-            panic!("not sync ls");
-        };
-        assert!(json);
-    }
-
-    #[test]
     fn probe_answers_name_their_code() {
         assert_eq!(probe_outcome_code("supported", None, None), None);
         assert_eq!(
@@ -1705,75 +1599,6 @@ mod json_flag_tests {
             Some(ErrorCode::PeerOffline)
         );
     }
-}
-
-#[cfg(test)]
-mod sync_command_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn sync_add_rejects_an_unknown_explicit_selector_before_writing() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = FabricHome::new(dir.path());
-        let folder = dir.path().join("catalog");
-
-        let error = run_sync(
-            &home,
-            SyncCommands::Add {
-                folder: folder.display().to_string(),
-                name: "catalog".into(),
-                peers: "mac".into(),
-                policy: "catalog".into(),
-                include: None,
-            },
-        )
-        .await
-        .unwrap_err();
-
-        assert!(format!("{error:#}").contains("unknown peer selector \"mac\""));
-        assert!(!home.syncs_path().exists());
-    }
-}
-
-fn comma_list(values: Vec<String>) -> String {
-    if values.is_empty() {
-        "none".to_string()
-    } else {
-        values.join(",")
-    }
-}
-
-/// Say so BEFORE writing a permission that would stop a sync entry.
-///
-/// Every other signal about a denied sync arrives after the mistake and only
-/// for somebody looking: a counter someone reads, a line in `sync ls` someone
-/// runs. None of them wake anyone. The moment a person's hands are on the
-/// keyboard is the only moment this information is free.
-fn warn_if_permissions_would_stop_a_sync(
-    home: &fabric::config::FabricHome,
-    allow: &Option<Vec<String>>,
-) -> Result<()> {
-    let allow = allow.as_deref().unwrap_or_default();
-    if allow.iter().any(|service| service == "sync") {
-        return Ok(());
-    }
-    let configured = fabric::sync::SyncBook::load(home)
-        .map(|book| book.entries().len())
-        .unwrap_or(0);
-    if configured == 0 {
-        return Ok(());
-    }
-    eprintln!(
-        "fabric: this peer will NOT be permitted to sync, and {configured} sync \
-         entr{} configured on this machine.",
-        if configured == 1 { "y is" } else { "ies are" }
-    );
-    eprintln!(
-        "fabric: a denied sync does not fail loudly. The two machines simply \
-         stop converging."
-    );
-    eprintln!("fabric: add `sync` to --allow if that is not what you meant.");
-    Ok(())
 }
 
 /// Return every peer that needs `service` added when nobody can reach it.
@@ -1826,7 +1651,7 @@ mod permission_helpers_tests {
                     .collect(),
             ),
         );
-        book.add_with_allow(second, Some("vps".into()), None, Some(vec!["sync".into()]));
+        book.add_with_allow(second, Some("vps".into()), None, Some(vec!["exec".into()]));
         book
     }
 
@@ -1844,9 +1669,6 @@ mod permission_helpers_tests {
     }
 }
 
-/// The first 12 characters of the lattice-point digest, which is enough to
-/// compare two machines by eye. Scripts should read the full value from
-/// `sync ls --json` rather than this.
 #[cfg(test)]
 mod connection_telemetry_tests {
     use super::*;
@@ -2202,47 +2024,6 @@ mod connection_telemetry_tests {
     }
 }
 
-fn absolutize(folder: &str) -> Result<PathBuf> {
-    let path = PathBuf::from(folder);
-    if path.is_absolute() {
-        Ok(path)
-    } else {
-        Ok(std::env::current_dir()?.join(path))
-    }
-}
-
-fn parse_sync_peers(value: &str) -> SyncPeers {
-    if value.trim() == "*" {
-        SyncPeers::Wildcard("*".to_string())
-    } else {
-        SyncPeers::List(
-            value
-                .split(',')
-                .map(|part| part.trim().to_string())
-                .filter(|part| !part.is_empty())
-                .collect(),
-        )
-    }
-}
-
-fn parse_sync_policy(value: &str) -> Result<SyncPolicy> {
-    match value {
-        "catalog" => Ok(SyncPolicy::Catalog),
-        "bus" => Ok(SyncPolicy::Bus),
-        other => bail!("unknown sync policy {other:?}; use catalog or bus"),
-    }
-}
-
-fn parse_include(value: Option<&str>) -> Option<Vec<String>> {
-    let value = value?;
-    let globs: Vec<String> = value
-        .split(',')
-        .map(|part| part.trim().to_string())
-        .filter(|part| !part.is_empty())
-        .collect();
-    if globs.is_empty() { None } else { Some(globs) }
-}
-
 /// One JSON object on stdout, and nothing else.
 fn run_edge(home: &FabricHome, command: EdgeCommands) -> Result<()> {
     use fabric::edge::{EdgeRoute, new_secret};
@@ -2530,7 +2311,6 @@ fn status_json(
     dial_sockets: &[PathBuf],
     peers: &[PeerReachability],
     dial_handlers: (usize, usize),
-    sync_runtime: &SyncRuntimeStatus,
     dial_restore_failures: &[fabric::control::DialRestoreFailure],
     audit: Option<&fabric::audit::AuditStatus>,
 ) -> serde_json::Value {
@@ -2559,7 +2339,6 @@ fn status_json(
         "dial_restore_failures": dial_restore_failures,
         "audit": audit,
         "dial_handlers": { "active": dial_handlers.0, "max": dial_handlers.1 },
-        "sync_runtime": { "owner": sync_runtime.owner, "companion": sync_runtime.companion },
         "peers": peers,
     })
 }
@@ -2578,7 +2357,6 @@ fn print_status(
     connection_telemetry_window: &TelemetryWindow,
     current_connection_health: &BTreeMap<String, fabric::mux::CurrentConnectionHealth>,
     dial_handlers: (usize, usize),
-    sync_runtime: &SyncRuntimeStatus,
     dial_restore_failures: &[fabric::control::DialRestoreFailure],
 ) -> Result<()> {
     println!("version\t{version}");
@@ -2600,10 +2378,6 @@ fn print_status(
     // waits with no error, which reads as "hangs while ping answers".
     let (active, max) = dial_handlers;
     println!("dial handlers\t{active}/{max} in use");
-    println!(
-        "sync runtime\towner={}\tcompanion={}",
-        sync_runtime.owner, sync_runtime.companion
-    );
     print_peer_reachability(peers);
     print_current_connection_health(current_connection_health);
     let current_peers = current_peer_keys(peers);
@@ -3249,7 +3023,7 @@ async fn reconcile_identity_daemon(home: &FabricHome, expected: iroh::EndpointId
         drop(identity_stop_lease(home).await?);
     }
     if service::restart_identity_service(home).await? {
-        // The native supervisor owns the replacement, including companion state.
+        // The native supervisor owns the replacement.
     } else {
         // A crash after rename may leave no daemon to accept a Restart request.
         tokio::time::timeout(

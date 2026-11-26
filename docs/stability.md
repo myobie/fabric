@@ -28,7 +28,6 @@ Anything this page does not name is internal.
 
 | Area | Why |
 | --- | --- |
-| File sync (`fabric sync`, `syncs.toml`, the `fabric-sync` companion, `fabric/sync/1`) | Still settling: open performance and catalog-removal work. It will get its own 1.0. |
 | `fabric-stdio` | The way to write an exec service. New, and its API may still change. |
 | `fabric expose --socket --peer-header` | The line it writes before a stream's first byte (`{"peer","name"}`), and the `peer_header` setting that persists it. New, and no consumer has exercised it yet. |
 | `fabric shell` | Interactive use is supported. The resumption window and status lines may change. |
@@ -52,8 +51,8 @@ Anything this page does not name is internal.
 - Files under the state directory other than `identity.toml`, and the
   `config.toml` layout. What it records is stable through the commands that
   write it.
-- The Rust crates (`fabric`, `fabric-config`, `fabric-sync`,
-  `fabric-service-api`) as libraries. `fabric-stdio` is the exception and is
+- The Rust crates (`fabric`, `fabric-config`, `fabric-service-api`) as
+  libraries. `fabric-stdio` is the exception and is
   provisional.
 
 ## The 1.x rules
@@ -94,9 +93,7 @@ stderr. It keeps working until 2.0 at the earliest.
 old behaviour is the vulnerability. The CHANGELOG says so under
 **Security**, in any kind of release.
 
-**Mixed versions.** A daemon and its sync companion must be the same build;
-the companion refuses to attach to any other. Two daemons only need to share
-the major version.
+**Mixed versions.** Two daemons only need to share the major version.
 
 ## The CHANGELOG
 

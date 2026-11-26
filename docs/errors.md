@@ -76,9 +76,6 @@ in their output instead:
   `daemon_not_running`, `invalid_argument`). A refusal or a fault met later
   surfaces as a closed local connection, with no text. To learn why, run
   `fabric probe <peer> <service> --json` right after and read its `code`.
-- `fabric sync` subcommands other than `add`, `rm` and `reload` are run by the
-  sync companion, which is provisional and does not report codes yet. Their
-  own `--json` goes after the subcommand: `fabric sync ls --json`.
 
 The last line fabric writes to stderr for a failure is:
 
@@ -149,8 +146,7 @@ prints nothing on stdout.
 A build older than 0.2.41 does not know `--json` on most commands, and answers
 the same way: exit 2, usage text on stderr, nothing on stdout. A reader can
 treat "no JSON object on stdout" as an older build and fall back to its text.
-`fabric probe --json` and `fabric sync ls --json` existed before codes. On
-`probe`, an error object is one whose `error` is an object (a probe answer's
+`fabric probe --json` existed before codes. On `probe`, an error object is one whose `error` is an object (a probe answer's
 `error` is a string or `null`); or compare `fabric --version`.
 
 ## On the wire

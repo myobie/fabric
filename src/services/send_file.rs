@@ -1,9 +1,8 @@
 //! One-shot file transfer between two peers.
 //!
 //! scp-shaped: one file, one direction, no state kept afterwards and nothing
-//! ever deleted. It carries none of folder sync's risk because it does none of
-//! folder sync's work — there is no manifest, no reconciliation, and no way for
-//! this to remove anything.
+//! ever deleted. There is no manifest, no reconciliation, and no way for this
+//! to remove anything.
 //!
 //! # Where a file lands, and why the sender does not choose
 //!

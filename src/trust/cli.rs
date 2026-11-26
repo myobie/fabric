@@ -75,7 +75,6 @@ fn edit_rules(
     let mut rules = book.trust().clone();
     edit(&mut rules)?;
     book.set_trust(rules);
-    crate::sync::config::SyncBook::load(home)?.validate_against(&book)?;
     book.save(home)?;
     Ok(book)
 }

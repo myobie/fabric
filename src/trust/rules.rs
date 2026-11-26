@@ -466,7 +466,7 @@ mod tests {
             [[trust]]
             who = "key:{fleet}"
             name = "fleet"
-            allow = ["smalltalk", "mcp", "sync", "send-file"]
+            allow = ["smalltalk", "mcp", "send-file"]
 
             [[trust]]
             who = "key:{cloud}"

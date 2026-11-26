@@ -47,21 +47,9 @@ use crate::{
         PersistedDial, PersistedExpose, PersistedExposeTarget, load_or_create_identity,
         validate_protocol, validate_server_session_config, validate_tcp_addr, write_atomic,
     },
-    control::{
-        ControlRequest, ControlResponse, DialRestoreFailure, PeerReachability, SyncEntryStatus,
-        SyncRuntimeStatus,
-    },
+    control::{ControlRequest, ControlResponse, DialRestoreFailure, PeerReachability},
     mux, pathwatch,
     services::{self, Access, Bridge, Notice, PeerStream, Service, Services},
-    sync::{
-        self,
-        config::{SyncBook, SyncPeers},
-        ipc::{
-            self as sync_ipc, IpcClient, IpcError, IpcErrorKind, IpcListener, IpcNonce,
-            IpcRequestKind, IpcResponse, IpcRuntimeState,
-        },
-        peers::{PeerRef, ResolvedPeers},
-    },
     telemetry::TelemetryStore,
     tunnel,
 };
@@ -73,13 +61,11 @@ mod trust_admission;
 mod duplicate_attach_tests;
 
 const BUILTIN_ECHO_ALPN: &[u8] = b"fabric/echo/0";
-const SYNC_ALPN: &[u8] = b"fabric/sync/1";
 const ECHO_SERVICE: &str = "echo";
-const SYNC_SERVICE: &str = "sync";
 
 /// The protocols the base network answers itself. No service may claim one.
 pub(crate) fn is_base_network_alpn(alpn: &[u8]) -> bool {
-    alpn == mux::MUX_ALPN || alpn == BUILTIN_ECHO_ALPN || alpn == SYNC_ALPN
+    alpn == mux::MUX_ALPN || alpn == BUILTIN_ECHO_ALPN
 }
 const REACHABILITY_TIMEOUT: Duration = Duration::from_secs(3);
 const INCOMING_FAILURE_INITIAL_BACKOFF: Duration = Duration::from_millis(100);
@@ -89,17 +75,9 @@ const DIAL_FAILURE_MAX_BACKOFF: Duration = Duration::from_secs(15);
 const DIAL_LISTENER_STOP_TIMEOUT: Duration = Duration::from_secs(1);
 /// A CLI that disappears before connecting must not leave a listener behind.
 const ONE_SHOT_DIAL_WAIT: Duration = Duration::from_secs(30);
-/// Bound a stalled peer while it holds an inbound sync entry guard. Progressing
-/// transfers can run longer than this interval.
-const INBOUND_SYNC_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const FAILURE_LOG_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_INCOMING_HANDLERS: usize = 32;
 const MAX_DIAL_HANDLERS: usize = 32;
-/// Sync connections can arrive in large coalesced bursts. Keep the default
-/// validation log useful without making one path snapshot per connection a
-/// second source of disk pressure. Full detail remains available at debug.
-const SYNC_ACCEPT_INFO_SAMPLE_EVERY: usize = 128;
-static SYNC_ACCEPT_LOG_SEQUENCE: AtomicUsize = AtomicUsize::new(0);
 const ENDPOINT_ONLINE_TIMEOUT: Duration = Duration::from_secs(5);
 const ENDPOINT_HEALTH_TIMEOUT: Duration = Duration::from_secs(5);
 /// iroh normally drains an endpoint within three seconds. A transport defect
@@ -144,25 +122,12 @@ const PEER_HEALTH_FAILURES_BEFORE_RECOVER: usize = 3;
 /// peer, so a genuinely-down peer does not cause recovery thrash.
 const PEER_HEALTH_RECOVER_INITIAL_BACKOFF: Duration = Duration::from_secs(30);
 const PEER_HEALTH_RECOVER_MAX_BACKOFF: Duration = Duration::from_secs(10 * 60);
-/// The companion sends every 10 seconds. Three missed heartbeats mean absent.
-const SYNC_COMPANION_PRESENCE_WINDOW: Duration = Duration::from_secs(30);
-/// How long a status request waits for the companion to answer before the
-/// entries are reported as `timed-out`.
-const SYNC_COMPANION_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
-/// How long a reload or publish waits. Both run one pass per entry against
-/// real peers before they answer, as the embedded owner did, so they are
-/// bounded by a pass, not by a handshake.
-const SYNC_COMPANION_WORK_TIMEOUT: Duration = sync_ipc::WORK_TIMEOUT;
-/// A relayed sync stream whose remote side moves no bytes for this long is
-/// over. Longer than the wire's own idle bound, so the wire decides first.
-const SYNC_RELAY_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const PATH_QUALITY_ABSOLUTE_FLOOR: Duration = Duration::from_secs(1);
 const PATH_QUALITY_BASELINE_MULTIPLIER: u32 = 8;
 const PATH_QUALITY_CONSECUTIVE_SAMPLES: usize = 3;
 const PATH_QUALITY_WARMUP_SAMPLES: usize = 2;
 const PATH_QUALITY_REDIAL_COOLDOWN: Duration = Duration::from_secs(60);
-/// The validation log target. `pub(crate)` because `sync::engine` writes to the
-/// same log and a second copy of the literal is a string that drifts.
+/// The validation log target.
 pub(crate) const VALIDATION_LOG_TARGET: &str = "fabric::validation";
 
 /// What a backoff record is about.
@@ -501,26 +466,6 @@ pub struct DaemonState {
     /// notices that read it are synchronous callbacks and cannot await. The
     /// critical section is one map lookup.
     last_probe_transport: Arc<StdRwLock<HashMap<String, String>>>,
-    /// The nonce every bridge request in either direction must carry. Minted
-    /// once per daemon process and handed to the companion over the control
-    /// socket, so a companion attached to a previous daemon cannot join this one.
-    sync_ipc_nonce: IpcNonce,
-    /// The last companion heartbeat: when, its classification, and where its
-    /// bridge listener is.
-    sync_companion: Mutex<Option<CompanionPresence>>,
-}
-
-#[derive(Debug, Clone)]
-struct CompanionPresence {
-    seen: Instant,
-    state: &'static str,
-    socket: Option<PathBuf>,
-}
-
-fn fresh_sync_ipc_nonce() -> IpcNonce {
-    let raw = rand::random::<[u8; 24]>();
-    let hex: String = raw.iter().map(|byte| format!("{byte:02x}")).collect();
-    IpcNonce::new(hex).expect("48 hex characters are a valid nonce")
 }
 
 #[derive(Debug, Clone)]
@@ -1244,14 +1189,6 @@ impl DaemonState {
         let (tunnel_session_limits, tunnel_session_detached_ttl) =
             resolve_server_session_settings(&config, options)?;
         let peer_book = PeerBook::load(&home)?;
-        let sync_book = SyncBook::load(&home)?;
-        for (sync, selectors) in sync_book.unknown_explicit_selectors(&peer_book) {
-            warn!(
-                %sync,
-                ?selectors,
-                "sync entry has unknown peer selectors and will stay stopped"
-            );
-        }
         let exposures = load_persisted_exposures(&home, &services)?;
         let audit = audit.unwrap_or_else(|| crate::audit::Audit::start(home.root()));
         let peer_book = Arc::new(RwLock::new(peer_book));
@@ -1325,8 +1262,6 @@ impl DaemonState {
             telemetry,
             audit,
             last_probe_transport: Arc::new(StdRwLock::new(HashMap::new())),
-            sync_ipc_nonce: fresh_sync_ipc_nonce(),
-            sync_companion: Mutex::new(None),
         }))
     }
 
@@ -1359,76 +1294,6 @@ impl DaemonState {
 
     fn connection_recorder(&self) -> ConnectionRecorder {
         ConnectionRecorder::new(self.telemetry.clone(), self.last_probe_transport.clone())
-    }
-
-    /// The companion's current classification, or `absent` when its last
-    /// heartbeat is older than the presence window.
-    async fn sync_companion_state(&self) -> &'static str {
-        match self.sync_companion.lock().await.as_ref() {
-            Some(presence) if presence.seen.elapsed() <= SYNC_COMPANION_PRESENCE_WINDOW => {
-                presence.state
-            }
-            _ => "absent",
-        }
-    }
-
-    /// A client for the companion's bridge, when one is attached and alive.
-    async fn sync_companion_client(&self) -> Option<IpcClient> {
-        let presence = self.sync_companion.lock().await.clone()?;
-        if presence.seen.elapsed() > SYNC_COMPANION_PRESENCE_WINDOW || presence.state != "active" {
-            return None;
-        }
-        Some(IpcClient::new(
-            presence.socket?,
-            self.sync_ipc_nonce.clone(),
-        ))
-    }
-
-    async fn sync_runtime_status(&self) -> SyncRuntimeStatus {
-        let companion = self.sync_companion_state().await;
-        if companion == "active" {
-            SyncRuntimeStatus::new("companion", companion)
-        } else {
-            SyncRuntimeStatus::unavailable(companion)
-        }
-    }
-
-    /// Every configured entry's status, and who answered for it.
-    ///
-    /// When this daemon delegates sync and the companion does not answer, the
-    /// entries come back empty with the runtime marked unavailable and one
-    /// reason; the CLI then lists what `syncs.toml` configures with
-    /// `runtime=unavailable`. A configured entry never reads as "no entries".
-    async fn sync_status_snapshot(&self) -> (Vec<SyncEntryStatus>, SyncRuntimeStatus) {
-        let Some(client) = self.sync_companion_client().await else {
-            return (Vec::new(), self.sync_runtime_status().await);
-        };
-        match tokio::time::timeout(SYNC_COMPANION_REQUEST_TIMEOUT, client.status()).await {
-            Ok(Ok(status)) if status.state == IpcRuntimeState::Ready => (
-                status.entries,
-                SyncRuntimeStatus::new("companion", "active"),
-            ),
-            Ok(Ok(status)) => (
-                status.entries,
-                SyncRuntimeStatus::unavailable(match status.state {
-                    IpcRuntimeState::Starting => "starting",
-                    _ => "not-owning",
-                }),
-            ),
-            Ok(Err(error)) => {
-                debug!(%error, "the sync companion did not answer a status request");
-                (Vec::new(), SyncRuntimeStatus::unavailable("error"))
-            }
-            Err(_) => (Vec::new(), SyncRuntimeStatus::unavailable("timed-out")),
-        }
-    }
-
-    async fn record_sync_companion_state(&self, state: &'static str, socket: Option<PathBuf>) {
-        *self.sync_companion.lock().await = Some(CompanionPresence {
-            seen: Instant::now(),
-            state,
-            socket,
-        });
     }
 
     fn endpoint_handle(&self) -> CurrentEndpoint {
@@ -1484,16 +1349,11 @@ impl DaemonState {
                 return Err(error);
             }
         };
-        let home = self.home.clone();
-        let candidate = peer_book.clone();
-        tokio::task::spawn_blocking(move || SyncBook::load(&home)?.validate_against(&candidate))
-            .await??;
         let installed = peer_book.clone();
         *self.peer_book.write().await = peer_book;
         // Only here, after a book was accepted and installed. A reload that
         // failed above ended nothing: a load failure closes the book to new
-        // connections, a rejected book leaves the old one in force, and neither
-        // touches live work.
+        // connections and does not touch live work.
         self.revoke_withdrawn(&installed).await;
         self.peer_connections.presence.retry_now();
         self.announce_to_peers().await;
@@ -3501,7 +3361,14 @@ impl DaemonLease {
 }
 
 pub async fn send_control(home: &FabricHome, request: ControlRequest) -> Result<ControlResponse> {
-    let mut stream = fabric_config::daemon_control::connect(home).await?;
+    let mut stream = UnixStream::connect(home.control_socket_path())
+        .await
+        .map_err(|error| {
+            anyhow::Error::from(FabricError::new(
+                ErrorCode::DaemonNotRunning,
+                format!("fabric daemon is not running; run `fabric up` first: {error}"),
+            ))
+        })?;
     let mut raw = serde_json::to_vec(&request)?;
     raw.push(b'\n');
     stream.write_all(&raw).await?;
@@ -3523,12 +3390,6 @@ async fn serve(state: Arc<DaemonState>) -> Result<()> {
     }
     let control_listener = UnixListener::bind(&control_path)
         .with_context(|| format!("failed to bind {}", control_path.display()))?;
-    let sync_ipc_path = state.home.sync_ipc_socket_path();
-    if sync_ipc_path.exists() {
-        fs::remove_file(&sync_ipc_path)
-            .with_context(|| format!("failed to remove stale {}", sync_ipc_path.display()))?;
-    }
-    let sync_ipc_listener = IpcListener::bind(&sync_ipc_path)?;
     // All fallible construction and listener binding precedes this serving-mode
     // commit. A failed launch must not select stale runtime grants on recovery.
     crate::identity::finish_startup_snapshot(&state.home)?;
@@ -3554,7 +3415,6 @@ async fn serve(state: Arc<DaemonState>) -> Result<()> {
 
     let result = tokio::select! {
         result = run_control_socket(control_listener, state.clone()) => result,
-        result = run_sync_ipc_socket(sync_ipc_listener, state.clone()) => result,
         result = run_iroh_accept_loop(state.clone()) => result,
         result = run_network_rehome_loop(state.clone()) => result,
         result = run_endpoint_presence_loop(state.clone()) => result,
@@ -3573,7 +3433,6 @@ async fn serve(state: Arc<DaemonState>) -> Result<()> {
     close_endpoint_bounded(&state.current_endpoint(), "daemon shutdown").await;
     stop_exec_children(&state).await;
     let _ = fs::remove_file(control_path);
-    let _ = fs::remove_file(sync_ipc_path);
     let dial_sockets: Vec<DialSocket> = state
         .dial_sockets
         .lock()
@@ -3791,7 +3650,7 @@ async fn run_rehome_updates(
                     // Restart=on-failure. So the daemon would stay down until a
                     // person noticed, and the one log line would say roaming was
                     // disabled, not that the daemon exited. The daemon keeps
-                    // serving shell, exec and sync; only roaming rehome is lost.
+                    // serving shell and exec; only roaming rehome is lost.
                     // Finding 9 of the 2026-08-29 review. This matches the
                     // monitor-unavailable-at-startup branch above, which already
                     // parks rather than returning.
@@ -4651,23 +4510,6 @@ async fn process_control_request(
                 allow_shell: restart.allow_shell,
             }
         }
-        ControlRequest::SyncReload => {
-            // The daemon validates against the peer book it holds; the engine,
-            // wherever it runs, never reads peer policy.
-            let book = SyncBook::load(&state.home)?;
-            let peers = state.peer_book.read().await;
-            book.validate_against(&*peers)?;
-            drop(peers);
-            drop(book);
-            let client = state
-                .sync_companion_client()
-                .await
-                .context(SYNC_COMPANION_ABSENT)?;
-            tokio::time::timeout(SYNC_COMPANION_WORK_TIMEOUT, client.reload())
-                .await
-                .context("the sync companion did not answer the reload in time")??;
-            ControlResponse::Ok
-        }
         ControlRequest::SendFile { peer, path, name } => {
             // Read the size, not the bytes: the file streams from disk during
             // the transfer, so the sending daemon never holds it whole.
@@ -4687,93 +4529,12 @@ async fn process_control_request(
                 Err(error) => ControlResponse::error(&error),
             }
         }
-        ControlRequest::SyncStatus => {
-            let (entries, runtime) = state.sync_status_snapshot().await;
-            ControlResponse::SyncStatus { entries, runtime }
-        }
-        ControlRequest::SyncIpcCompatibility => ControlResponse::SyncIpcCompatibility {
-            version: crate::version_string(),
-            sync_ipc_magic: sync::ipc::IPC_MAGIC.to_string(),
-            sync_ipc_version: sync::ipc::IPC_VERSION,
-            owner: "companion".to_string(),
-            nonce: None,
-            daemon_socket: None,
-            node_id: None,
-        },
-        ControlRequest::SyncCompanionHello {
-            version,
-            sync_ipc_magic,
-            sync_ipc_version,
-            companion_socket,
-        } => {
-            if version != crate::version_string() {
-                state
-                    .record_sync_companion_state("incompatible", companion_socket)
-                    .await;
-                bail!(
-                    "fabric-sync is {version}, but the daemon is {}",
-                    crate::version_string()
-                );
-            }
-            if sync_ipc_magic != sync::ipc::IPC_MAGIC || sync_ipc_version != sync::ipc::IPC_VERSION
-            {
-                state
-                    .record_sync_companion_state("incompatible", companion_socket)
-                    .await;
-                bail!(
-                    "fabric-sync IPC is {sync_ipc_magic} version {sync_ipc_version}; expected {} version {}",
-                    sync::ipc::IPC_MAGIC,
-                    sync::ipc::IPC_VERSION
-                );
-            }
-            if companion_socket.is_none() {
-                state
-                    .record_sync_companion_state("incompatible", None)
-                    .await;
-                bail!("fabric-sync announced no bridge socket, so the daemon cannot reach it");
-            }
-            state
-                .record_sync_companion_state("active", companion_socket)
-                .await;
-            ControlResponse::SyncIpcCompatibility {
-                version: crate::version_string(),
-                sync_ipc_magic: sync::ipc::IPC_MAGIC.to_string(),
-                sync_ipc_version: sync::ipc::IPC_VERSION,
-                owner: "companion".to_string(),
-                nonce: Some(state.sync_ipc_nonce.as_str().to_string()),
-                daemon_socket: Some(state.home.sync_ipc_socket_path()),
-                node_id: Some(state.id().to_string()),
-            }
-        }
-        ControlRequest::SyncRuntimeStatus => ControlResponse::SyncRuntimeStatus {
-            runtime: state.sync_runtime_status().await,
-        },
-        ControlRequest::SyncPublish { name, files, force } => {
-            let client = state
-                .sync_companion_client()
-                .await
-                .context(SYNC_COMPANION_ABSENT)?;
-            let files = tokio::time::timeout(
-                SYNC_COMPANION_WORK_TIMEOUT,
-                client.publish(name, files, force),
-            )
-            .await
-            .context("the sync companion did not answer the publish in time")??;
-            ControlResponse::SyncPublished { files }
-        }
         ControlRequest::Shutdown => {
             state.cancel.cancel();
             ControlResponse::Ok
         }
     };
     Ok(response)
-}
-
-fn peers_display(peers: &SyncPeers) -> String {
-    match peers {
-        SyncPeers::Wildcard(_) => "*".to_string(),
-        SyncPeers::List(list) => list.join(","),
-    }
 }
 
 async fn run_iroh_accept_loop(state: Arc<DaemonState>) -> Result<()> {
@@ -4901,15 +4662,12 @@ fn service_name_for_alpn(services: &Services, alpn: &[u8]) -> String {
     if let Some((service, _)) = services.find(alpn) {
         return service.name().to_string();
     }
-    if alpn == SYNC_ALPN {
-        return SYNC_SERVICE.to_string();
-    }
     String::from_utf8_lossy(alpn).to_string()
 }
 
 /// The grant an admission on this ALPN depends on. A service that checks a
-/// narrower grant itself (Git) depends here on trust alone; its own check runs
-/// on every request.
+/// narrower grant itself depends here on trust alone; its own check runs on
+/// every request.
 fn grant_for_alpn(services: &Services, alpn: &[u8]) -> Grant {
     match services.find(alpn) {
         Some((service, _)) if service.access() == Access::Grants => Grant::Trust,
@@ -5046,7 +4804,7 @@ async fn process_incoming_iroh(
         )
         .await;
 
-    // ONE GATE for ordinary services: echo, sync, every service that leaves
+    // ONE GATE for ordinary services: echo, every service that leaves
     // the decision to its grant, and every generic exposure. A service that
     // checks a narrower grant itself (Git) reads its request first; the
     // handshake already proved that the peer is trusted.
@@ -5072,11 +4830,6 @@ async fn process_incoming_iroh(
     if let Some((service, protocol)) = service {
         log_connection_paths(protocol.accept_event, &connection);
         handle_service_connection(connection, service, protocol, state, admission, audit).await?;
-        return Ok(());
-    }
-    if alpn == SYNC_ALPN {
-        log_sync_connection_paths(&connection);
-        handle_sync(connection, state).await?;
         return Ok(());
     }
 
@@ -5373,9 +5126,6 @@ async fn handle_mux_stream(
             let stream = state.service_stream(&service, peer, send, recv).await;
             crate::audit::scope(audit, until_revoked(&admission, service.serve(stream))).await?;
         }
-    } else if alpn == SYNC_ALPN {
-        let peer = connection.remote_id();
-        until_revoked(&admission, handle_sync_stream(peer, send, recv, state)).await?;
     } else if let Some(exposure) = exposure {
         let identity = state.peer_identity(admission.peer()).await;
         crate::audit::scope(
@@ -5394,176 +5144,6 @@ async fn handle_mux_stream(
         .await?;
     }
     Ok(())
-}
-
-/// Serve the accepting side of a `fabric/sync` reconcile: run the wire server
-/// against the engine's node for the requested sync, then materialize what the
-/// peer pushed us to disk.
-async fn handle_sync(connection: Connection, state: Arc<DaemonState>) -> Result<()> {
-    let peer = connection.remote_id();
-    let (send, recv) = connection.accept_bi().await?;
-    handle_sync_stream(peer, send, recv, state).await?;
-    connection.closed().await;
-    Ok(())
-}
-
-async fn handle_sync_stream(
-    peer: EndpointId,
-    send: SendStream,
-    recv: RecvStream,
-    state: Arc<DaemonState>,
-) -> Result<()> {
-    let stream = tokio::io::join(recv, send);
-    let peer_label = peer.to_string();
-    // The peer is authenticated and permitted by the time it is here; the
-    // companion learns who it is from this header and nothing else.
-    let Some(client) = state.sync_companion_client().await else {
-        debug!(peer = %peer_label, "refusing inbound sync: no companion is attached");
-        return sync::frame::refuse_hello(
-            stream,
-            &format!(
-                "{}: no sync companion is attached",
-                sync::SYNC_UNAVAILABLE_MARKER
-            ),
-        )
-        .await;
-    };
-    let display_label = state
-        .peer_book
-        .read()
-        .await
-        .peers()
-        .iter()
-        .find(|configured| configured.id == peer)
-        .and_then(|configured| configured.name.clone());
-    let local = match client.open_inbound(peer_label.clone(), display_label).await {
-        Ok(local) => local,
-        Err(error) => {
-            debug!(peer = %peer_label, %error, "refusing inbound sync: the companion did not accept it");
-            return sync::frame::refuse_hello(
-                stream,
-                &format!("{}: {error:#}", sync::SYNC_UNAVAILABLE_MARKER),
-            )
-            .await;
-        }
-    };
-    relay_sync_stream(stream, local, &peer_label).await
-}
-
-/// Carry raw sync-wire bytes between a remote stream and the companion's
-/// socket. The remote side wears the idle bound: a peer that stops sending
-/// mid-session ends the relay, and the companion's own wire idle timeout has
-/// already fired by then.
-async fn relay_sync_stream<R>(remote: R, local: UnixStream, peer: &str) -> Result<()>
-where
-    R: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-{
-    let remote = sync::frame::idle_timeout_stream(remote, peer, SYNC_RELAY_IDLE_TIMEOUT);
-    match sync_ipc::relay_raw(remote, local).await {
-        Ok((to_local, to_remote)) => {
-            debug!(peer, to_local, to_remote, "relayed sync stream");
-            Ok(())
-        }
-        Err(error) => {
-            debug!(peer, %error, "sync relay ended with an error");
-            Ok(())
-        }
-    }
-}
-
-/// The message a control request gets when this daemon delegates sync and no
-/// companion is attached. Same words every time, so a person recognises it.
-const SYNC_COMPANION_ABSENT: &str =
-    "this daemon delegates sync to fabric-sync, but no sync companion is attached";
-
-/// Serve the companion's requests on the daemon's bridge socket.
-async fn run_sync_ipc_socket(listener: IpcListener, state: Arc<DaemonState>) -> Result<()> {
-    loop {
-        tokio::select! {
-            _ = state.cancel.cancelled() => break,
-            accepted = listener.accept_stream() => match accepted {
-                Ok(stream) => {
-                    let state = state.clone();
-                    tokio::spawn(async move {
-                        if let Err(error) = handle_sync_ipc_request(stream, state).await {
-                            debug!(%error, "sync bridge request failed");
-                        }
-                    });
-                }
-                Err(error) => {
-                    warn!(%error, "sync bridge accept failed");
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-async fn handle_sync_ipc_request(mut stream: UnixStream, state: Arc<DaemonState>) -> Result<()> {
-    let request = sync_ipc::read_request(&mut stream).await?;
-    let request_id = request.request_id;
-    if let Err(error) = request.validate(&state.sync_ipc_nonce) {
-        sync_ipc::write_response(&mut stream, &IpcResponse::error(request_id, error)).await?;
-        return Ok(());
-    }
-    match request.kind {
-        IpcRequestKind::ResolvePeers { selectors } => {
-            let peers: SyncPeers = selectors.into();
-            let resolved = resolve_sync_peers(&state, &peers).await;
-            sync_ipc::write_response(
-                &mut stream,
-                &IpcResponse::peers(
-                    request_id,
-                    resolved.peers.into_iter().map(Into::into).collect(),
-                    resolved.unresolved,
-                ),
-            )
-            .await
-        }
-        IpcRequestKind::OpenOutbound { peer, sync_name } => {
-            let peer: PeerRef = peer.into();
-            let label = peer.id.clone();
-            match open_outbound_sync_stream(&state, &peer).await {
-                Ok(remote) => {
-                    sync_ipc::write_response(&mut stream, &IpcResponse::ready(request_id)).await?;
-                    let remote = tokio::io::join(remote.recv, remote.send);
-                    debug!(peer = %label, sync = %sync_name, "relaying outbound sync stream");
-                    relay_sync_stream(remote, stream, &label).await
-                }
-                Err(error) => {
-                    // The text travels verbatim: a refusal keeps its wire
-                    // marker, so the companion's engine reports `denied`, not
-                    // weather.
-                    sync_ipc::write_response(
-                        &mut stream,
-                        &IpcResponse::error(
-                            request_id,
-                            IpcError::new(IpcErrorKind::Unavailable, format!("{error:#}")),
-                        ),
-                    )
-                    .await
-                }
-            }
-        }
-        IpcRequestKind::OpenInbound { .. }
-        | IpcRequestKind::Status
-        | IpcRequestKind::Reload
-        | IpcRequestKind::Publish { .. }
-        | IpcRequestKind::Shutdown => {
-            sync_ipc::write_response(
-                &mut stream,
-                &IpcResponse::error(
-                    request_id,
-                    IpcError::new(
-                        IpcErrorKind::InvalidRequest,
-                        "the daemon's bridge socket resolves peers and opens outbound streams only",
-                    ),
-                ),
-            )
-            .await
-        }
-    }
 }
 
 enum ConfigUpdate {
@@ -5615,7 +5195,6 @@ fn accepted_alpns(services: &Services, exposures: &HashMap<Vec<u8>, Exposure>) -
     }
     alpns.push(BUILTIN_ECHO_ALPN.to_vec());
     alpns.extend(services.alpns().map(<[u8]>::to_vec));
-    alpns.push(SYNC_ALPN.to_vec());
     alpns.extend(exposures.keys().cloned());
     alpns
 }
@@ -5625,104 +5204,6 @@ fn matches_reserved_alpn(services: &Services, alpn: &[u8]) -> bool {
     alpn == crate::trust::admit::ADMIT_ALPN
         || is_base_network_alpn(alpn)
         || services.find(alpn).is_some()
-}
-
-/// What an entry's peer selector resolves to against `peers.toml` right now.
-/// The one resolver behind both the embedded transport and the bridge.
-async fn resolve_sync_peers(state: &DaemonState, peers: &SyncPeers) -> ResolvedPeers {
-    let book = state.peer_book.read().await;
-    let mut resolved = ResolvedPeers::default();
-    match peers {
-        SyncPeers::Wildcard(selector) => {
-            // An inbound-only peer never gets dialled, so it cannot be synced.
-            for peer in book.dialable_peers() {
-                resolved.peers.push(peer_ref(peer));
-            }
-            // "Every trusted peer" on a machine that trusts nobody is
-            // nobody, and that is worth a line rather than a clean report.
-            if resolved.peers.is_empty() {
-                resolved.unresolved.push(selector.clone());
-            }
-        }
-        SyncPeers::List(selectors) => {
-            for selector in selectors {
-                match book
-                    .peers()
-                    .iter()
-                    .find(|p| p.id.to_string() == *selector || p.name.as_deref() == Some(selector))
-                {
-                    Some(peer) => resolved.peers.push(peer_ref(peer)),
-                    None => resolved.unresolved.push(selector.clone()),
-                }
-            }
-        }
-    }
-    resolved
-}
-
-/// Open an authenticated, permitted `fabric/sync` stream to `peer`. The one
-/// gate behind both the embedded transport and the bridge.
-async fn open_outbound_sync_stream(state: &DaemonState, peer: &PeerRef) -> Result<mux::MuxStream> {
-    // OUR OWN policy applies to our own outbound sync, and that is not
-    // symmetry for its own sake.
-    //
-    // Sync is bidirectional. Refusing a peer's incoming reconcile stops
-    // nothing on its own, because we still dial THEM and pull the same
-    // files. A one-way denial of a two-way protocol denies nothing, which
-    // is what `a_peer_denied_sync_makes_the_entry_report_stopped_not_clean`
-    // found: the file arrived anyway.
-    //
-    // So "this peer may not sync with me" also means "I will not sync with
-    // it". The refusal carries the same wire phrase as a remote one, so it
-    // is reported as `denied` rather than as a network fault.
-    let peer_id: EndpointId = peer
-        .key
-        .parse()
-        .with_context(|| format!("sync peer {} has an invalid transport key", peer.id))?;
-    let addr = {
-        let book = state.peer_book.read().await;
-        let configured = book
-            .peers()
-            .iter()
-            .find(|configured| configured.id == peer_id)
-            .with_context(|| format!("sync peer {} is no longer trusted", peer.id))?;
-        if configured.inbound_only {
-            bail!(
-                "sync peer {} is inbound-only: it only connects to this machine, which never dials it",
-                peer.id
-            );
-        }
-        configured
-            .addr
-            .clone()
-            .unwrap_or_else(|| EndpointAddr::new(configured.id))
-    };
-    // The IDENTITY, from the address, NOT `peer.id`.
-    //
-    // `PeerRef.id` is a display label: the peer's name when it has one and
-    // the id only as a fallback. Keying policy on it silently skipped this
-    // check for every named peer, which is exactly the mistake the header
-    // in `peers.toml` warns about, made minutes after writing it. The test
-    // caught it; reading the code did not.
-    if let Err(denied) = state.may(&addr.id, "sync").await {
-        bail!("{denied}");
-    }
-    state
-        .open_peer_stream(
-            &addr,
-            std::str::from_utf8(SYNC_ALPN).expect("sync ALPN is UTF-8"),
-            mux::StreamActivity::Application,
-        )
-        .await
-}
-
-fn peer_ref(peer: &Peer) -> PeerRef {
-    let label = peer.name.clone().unwrap_or_else(|| peer.id.to_string());
-    PeerRef {
-        key: peer.id.to_string(),
-        id: label,
-        roaming: peer.roaming,
-    }
 }
 
 fn current_rss_bytes() -> Option<u64> {
@@ -5832,48 +5313,6 @@ fn log_connection_paths(event: &'static str, connection: &Connection) {
         path_remote_addrs = %path_remote_addrs,
         "connection path snapshot"
     );
-}
-
-fn sync_accept_is_info_sample(sequence: usize) -> bool {
-    sequence.is_multiple_of(SYNC_ACCEPT_INFO_SAMPLE_EVERY)
-}
-
-fn log_sync_connection_paths(connection: &Connection) {
-    let sequence = SYNC_ACCEPT_LOG_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    let info_sample = sync_accept_is_info_sample(sequence);
-    if !info_sample && !tracing::enabled!(target: VALIDATION_LOG_TARGET, tracing::Level::DEBUG) {
-        return;
-    }
-    let (paths_total, paths_selected, paths_ip, paths_relay, path_local_addrs, path_remote_addrs) =
-        connection_path_summary(connection);
-    if info_sample {
-        info!(
-            target: VALIDATION_LOG_TARGET,
-            event = "sync_accept",
-            remote = %connection.remote_id(),
-            paths_total,
-            paths_selected,
-            paths_ip,
-            paths_relay,
-            path_local_addrs = %path_local_addrs,
-            path_remote_addrs = %path_remote_addrs,
-            sample_every = SYNC_ACCEPT_INFO_SAMPLE_EVERY,
-            "connection path snapshot"
-        );
-    } else {
-        debug!(
-            target: VALIDATION_LOG_TARGET,
-            event = "sync_accept",
-            remote = %connection.remote_id(),
-            paths_total,
-            paths_selected,
-            paths_ip,
-            paths_relay,
-            path_local_addrs = %path_local_addrs,
-            path_remote_addrs = %path_remote_addrs,
-            "connection path snapshot"
-        );
-    }
 }
 
 pub(crate) fn classify_connection_transport(connection: &Connection) -> Option<String> {
@@ -6931,7 +6370,6 @@ async fn pipe_unix_iroh(
 mod tests {
     use super::*;
     use crate::services::{exec, shell};
-    use crate::sync::config::{SyncEntry, SyncPolicy};
     // The glob import above also brings the timestamped service-log macro,
     // which is ambiguous with the prelude's. Test diagnostics go to the test
     // harness, which captures only the standard macro.
@@ -6990,162 +6428,12 @@ mod tests {
         Ok(())
     }
 
-    fn write_test_sync(home: &FabricHome, folder: PathBuf, selector: &str) -> Result<()> {
-        fs::create_dir_all(&folder)?;
-        let mut book = SyncBook::default();
-        book.upsert(SyncEntry {
-            name: "catalog".into(),
-            folder,
-            peers: SyncPeers::List(vec![selector.into()]),
-            policy: SyncPolicy::Catalog,
-            include: None,
-        });
-        book.save(home)
-    }
-
     fn trust_named_peer(home: &FabricHome, name: &str) -> Result<EndpointId> {
         let id = iroh::SecretKey::generate().public();
         let mut peers = PeerBook::default();
-        peers.add_with_allow(id, Some(name.into()), None, Some(vec!["sync".into()]));
+        peers.add_with_allow(id, Some(name.into()), None, Some(vec!["exec".into()]));
         peers.save(home)?;
         Ok(id)
-    }
-
-    #[tokio::test]
-    async fn daemon_reports_the_frozen_sync_ipc_contract_and_the_companion_owner() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let node = FabricNode::start(FabricHome::new(dir.path())).await?;
-        let response =
-            process_control_request(ControlRequest::SyncIpcCompatibility, node.state()).await?;
-        match response {
-            ControlResponse::SyncIpcCompatibility {
-                version,
-                sync_ipc_magic,
-                sync_ipc_version,
-                owner,
-                ..
-            } => {
-                assert_eq!(version, crate::version_string());
-                assert_eq!(sync_ipc_magic, sync::ipc::IPC_MAGIC);
-                assert_eq!(sync_ipc_version, sync::ipc::IPC_VERSION);
-                assert_eq!(owner, "companion");
-            }
-            other => panic!("wrong compatibility response: {other:?}"),
-        }
-        node.shutdown().await
-    }
-
-    #[tokio::test]
-    async fn companion_presence_requires_a_matching_heartbeat_and_expires() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let node = FabricNode::start(FabricHome::new(dir.path())).await?;
-
-        let runtime =
-            process_control_request(ControlRequest::SyncRuntimeStatus, node.state()).await?;
-        assert!(matches!(
-            runtime,
-            ControlResponse::SyncRuntimeStatus {
-                runtime: SyncRuntimeStatus { owner, companion }
-            } if owner == "unavailable" && companion == "absent"
-        ));
-
-        let rejected = process_control_request(
-            ControlRequest::SyncCompanionHello {
-                version: "different-build".to_string(),
-                sync_ipc_magic: sync::ipc::IPC_MAGIC.to_string(),
-                sync_ipc_version: sync::ipc::IPC_VERSION,
-                companion_socket: None,
-            },
-            node.state(),
-        )
-        .await
-        .expect_err("a different build must not become the standby");
-        assert!(format!("{rejected:#}").contains("different-build"));
-        assert_eq!(
-            node.state().sync_runtime_status().await.companion,
-            "incompatible"
-        );
-
-        // A matching build that announces no bridge socket cannot be reached,
-        // so it is not granted ownership either.
-        let unreachable = process_control_request(
-            ControlRequest::SyncCompanionHello {
-                version: crate::version_string(),
-                sync_ipc_magic: sync::ipc::IPC_MAGIC.to_string(),
-                sync_ipc_version: sync::ipc::IPC_VERSION,
-                companion_socket: None,
-            },
-            node.state(),
-        )
-        .await
-        .expect_err("a companion with no socket was granted sync");
-        assert!(format!("{unreachable:#}").contains("no bridge socket"));
-
-        let socket = node.state().home.sync_companion_socket_path();
-        let accepted = process_control_request(
-            ControlRequest::SyncCompanionHello {
-                version: crate::version_string(),
-                sync_ipc_magic: sync::ipc::IPC_MAGIC.to_string(),
-                sync_ipc_version: sync::ipc::IPC_VERSION,
-                companion_socket: Some(socket.clone()),
-            },
-            node.state(),
-        )
-        .await?;
-        match accepted {
-            ControlResponse::SyncIpcCompatibility {
-                owner,
-                nonce,
-                daemon_socket,
-                node_id,
-                ..
-            } => {
-                assert_eq!(owner, "companion");
-                assert_eq!(nonce.as_deref(), Some(node.state().sync_ipc_nonce.as_str()));
-                assert_eq!(
-                    daemon_socket,
-                    Some(node.state().home.sync_ipc_socket_path())
-                );
-                assert_eq!(node_id, Some(node.id().to_string()));
-            }
-            other => panic!("wrong hello response: {other:?}"),
-        }
-        assert_eq!(
-            node.state().sync_runtime_status().await,
-            SyncRuntimeStatus::new("companion", "active")
-        );
-
-        *node.state().sync_companion.lock().await = Some(CompanionPresence {
-            seen: Instant::now() - SYNC_COMPANION_PRESENCE_WINDOW - Duration::from_secs(1),
-            state: "active",
-            socket: Some(socket),
-        });
-        assert_eq!(
-            node.state().sync_runtime_status().await,
-            SyncRuntimeStatus::unavailable("absent"),
-            "a dead companion must not remain healthy forever"
-        );
-        node.shutdown().await
-    }
-
-    #[tokio::test]
-    async fn rejected_peer_reload_keeps_the_last_valid_peer_book() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let home = FabricHome::new(dir.path());
-        let id = trust_named_peer(&home, "studio")?;
-        write_test_sync(&home, dir.path().join("catalog"), "studio")?;
-        let node = FabricNode::start(home.clone()).await?;
-
-        PeerBook::default().save(&home)?;
-        let error = node.state().reload_peers().await.unwrap_err();
-        assert!(format!("{error:#}").contains("unknown peer selector \"studio\""));
-
-        let state = node.state();
-        let peers = state.peer_book.read().await;
-        assert_eq!(peers.peers().len(), 1);
-        assert_eq!(peers.peers()[0].id, id);
-        drop(peers);
-        node.shutdown().await
     }
 
     #[cfg(unix)]
@@ -7161,7 +6449,7 @@ mod tests {
             home.peers_path(),
             format!(
                 "allow_shell = true\nallow_exec = true\n\n\
-                 [[peers]]\nid = \"{id}\"\nname = \"studio\"\nallow = [\"sync\"]\n"
+                 [[peers]]\nid = \"{id}\"\nname = \"studio\"\nallow = [\"exec\"]\n"
             ),
         )?;
 
@@ -7178,7 +6466,7 @@ mod tests {
             "migration failure was not clear: {error:#}"
         );
         assert!(
-            node.state().may(&id, "sync").await.is_err(),
+            node.state().may(&id, "exec").await.is_err(),
             "the old grant stayed open after the migration write failed"
         );
         node.shutdown().await
@@ -7280,18 +6568,6 @@ mod tests {
             "DEBUG is dropped by the default filter, so a debug! diagnostic is silent \
              rather than quiet. That is what shipped in #69. Got: {written}"
         );
-    }
-
-    #[test]
-    fn sync_accept_info_logging_is_bounded() {
-        let samples = (0..10_000)
-            .filter(|sequence| sync_accept_is_info_sample(*sequence))
-            .count();
-        assert_eq!(samples, 79);
-        assert!(sync_accept_is_info_sample(0));
-        assert!(sync_accept_is_info_sample(128));
-        assert!(!sync_accept_is_info_sample(127));
-        assert!(!sync_accept_is_info_sample(129));
     }
 
     #[test]
@@ -11094,14 +10370,6 @@ mod tests {
         let server_state = server.state();
         let valid = fs::read(server_home.peers_path())?;
 
-        // The sync book rejects a new peer book that drops the client. The
-        // reload fails, and the book it rejected must not decide anything.
-        write_test_sync(&server_home, server_dir.path().join("catalog"), "client")?;
-        PeerBook::default().save(&server_home)?;
-        assert!(server_state.reload_peers().await.is_err());
-        fs::remove_file(server_home.syncs_path())?;
-        round_trip(&mut kept, b"two").await?;
-
         // The peer file does not parse. New connections are refused, and the
         // live session carries on.
         fs::write(server_home.peers_path(), "[[peers]\nnot toml")?;
@@ -11678,11 +10946,10 @@ mod tests {
         let mapped = [
             service_name_for_alpn(&services, shell::SHELL_ALPN),
             service_name_for_alpn(&services, exec::EXEC_ALPN),
-            service_name_for_alpn(&services, SYNC_ALPN),
             service_name_for_alpn(&services, BUILTIN_ECHO_ALPN),
             service_name_for_alpn(&services, crate::services::send_file::SEND_FILE_ALPN),
         ];
-        assert_eq!(mapped, ["shell", "exec", "sync", "echo", "send-file"]);
+        assert_eq!(mapped, ["shell", "exec", "echo", "send-file"]);
         assert_eq!(
             service_name_for_alpn(&services, shell::RESUMABLE_SHELL_ALPN),
             "shell",

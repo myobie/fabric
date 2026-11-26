@@ -23,7 +23,6 @@ the rules every 1.x release follows.
   - the commands programs drive, with their `--json` output and error codes
     ([docs/errors.md](docs/errors.md)).
 - **Provisional**, which may change in a minor release with a CHANGELOG note:
-  - file sync;
   - `fabric-stdio`;
   - `fabric expose --peer-header`;
   - the conveniences around the core: `shell`, `service`, and `restart`.
@@ -75,7 +74,7 @@ fabric up
 built-in service that `fabric ping` and the reachability check in `fabric status`
 use; a peer with no `echo` grant refuses it, and `fabric status` then lists that
 peer as `reachable` with `echo not granted` (it is up; it just cannot be
-measured), while `fabric ping` fails. Add other services (`shell`, `exec`, `sync`,
+measured), while `fabric ping` fails. Add other services (`shell`, `exec`,
 an exposed name) only when you mean to.
 
 `fabric add` is only a convenience writer. Automated or image-based installs
@@ -283,9 +282,7 @@ permanent: replacement startup consumes the one-start handoff even if the
 activating CLI crashes. An aborted pre-rename activation removes its handoff and
 clears a reachable old daemon's exposure fence. If the CLI itself dies after the
 snapshot, exposure changes return `identity_busy` until the same guarded
-activation is retried or the daemon is restarted. Sync author identity is the
-NodeID byte-for-byte: the companion stops its old-author engine and starts a
-new-author engine over the existing sync history and files.
+activation is retried or the daemon is restarted.
 
 The old private key is retained only in a non-serving retired file for ten
 minutes after activation. The daemon removes expired retired
@@ -314,13 +311,12 @@ batch. A durable `last_seen` surface remains a consumer responsibility.
 The architecture MUST isolate network partitions from unrelated local work:
 each machine and its local processes continue from their last instructions
 while peers are unreachable, and failure of one remote path MUST NOT cascade
-into other local work. Existing sessions, routes, and sync state remain owned by
-the runtime that created them. Replicas may resume synchronization after
-reconnect, while each consumer remains responsible for safe and atomic
-application of received state.
+into other local work. Existing sessions and routes remain owned by the
+runtime that created them, while each consumer remains responsible for safe
+and atomic application of received state.
 
 Whether an unavailable peer matters is decided by the active session, route,
-sync, or consuming workload—not by a fleet-wide Fabric health classification.
+or consuming workload—not by a fleet-wide Fabric health classification.
 A `fabric shell` resumes the same PTY across a short loss and starts a new
 shell in the same terminal when the remote daemon restarted or the loss outlived
 the resume window (see the shell notes under [Architecture](#architecture)). After
@@ -576,7 +572,7 @@ fabric add <ci-nodeid> ci --dial-only
 
 `dial-only` means this machine may dial the peer (`fabric exec ci -- ...` works
 if the peer grants it) and the peer may never use anything here. It is not let
-in as an inbound connection, no service, exposure, sync or file transfer
+in as an inbound connection, no service, exposure or file transfer
 reaches it, and a stream it opens back on the connection this machine
 dialled is answered with an immediate refusal that uses none of the daemon's
 shared slots. It overrides `allow`: whatever that list says, even a hand edit that lists `shell` and `exec` beside the flag, the peer is granted
@@ -606,8 +602,8 @@ connects, exactly like any other peer, and this machine never dials, probes or
 announces to it. The liveness loop, the network-change checks, the start-up
 announcement and `fabric status` all leave it alone; `status` and `doctor`
 show it as `inbound-only` and connected or not connected, never as offline.
-`fabric ping`, `exec`, `shell`, `dial` and sync for that peer are refused with
-a message that says why, and a sync entry for `peers = "*"` skips it. Its
+`fabric ping`, `exec`, `shell` and `dial` for that peer are refused with
+a message that says why. Its
 build is not checked, because that needs an exec to the peer.
 
 It is the opposite direction from `--dial-only`, and the two cannot be combined
@@ -700,19 +696,15 @@ restart can sever the only path back to the box. Follow this order.
 
 Download a release asset directly, verify it against that asset's published
 `.sha256`, and stage both the old and new binaries with same-directory
-renames. A release archive contains exactly two members named literal `fabric`
-and `fabric-sync` (not dot-prefixed paths). Verify that shape before extracting:
+renames. A release archive contains exactly one member named literal `fabric`
+(not a dot-prefixed path). Verify that shape before extracting.
 
-The updater accepts two archive shapes and rejects every other member set: the
-pair, `fabric` and `fabric-sync`, and a single `fabric` member. A one-member
-install removes an installed companion and keeps both prior binaries for
-rollback.
+Archives from older releases also hold a `fabric-sync` companion. The updater
+and installer accept that shape too, take only `fabric` from it, and reject
+every other member set. Updating removes a leftover `fabric-sync` binary beside
+`fabric`, and `fabric service install` removes its service.
 
-Releases publish the pair at `fabric-<target>.tar.gz`. Release `0.2.4` also
-published `fabric-only-<target>.tar.gz` for a strict one-member reader, which an
-installed build could take only through `fabric update --url ... --sha256 ...`.
-
-`fabric update` arms a detached verifier before it replaces either binary. On
+`fabric update` arms a detached verifier before it replaces the binary. On
 macOS, launchd owns a transient one-shot job across terminal loss and system
 sleep. The job removes itself after a successful restart or a rollback.
 
@@ -720,7 +712,7 @@ An update that `fabric exec` or `fabric shell` started on a Mac runs inside the
 daemon it restarts, so it hands the restart to a process in a session of its
 own (log: `logs/update-restart.log` in the fabric home) and returns; the
 verifier above still confirms the new version or rolls back. A release whose
-bytes equal the installed pair installs nothing and restarts nothing.
+bytes equal the installed binary installs nothing and restarts nothing.
 
 ```sh
 set -eu
@@ -754,7 +746,7 @@ fi
 test "$actual" = "$expected"
 
 members="$(tar -tzf "$download_dir/$asset")"
-if [ "$members" != "$(printf 'fabric\nfabric-sync')" ]; then
+if [ "$members" != "fabric" ]; then
   printf 'unexpected release archive members:\n%s\n' "$members" >&2
   exit 1
 fi
@@ -762,26 +754,16 @@ tar -xzf "$download_dir/$asset" -C "$download_dir"
 # A binary reports `<version>+<short commit>`; older tags carried the commit too.
 version_ok() { case "$1" in "${tag#v}"|"${tag#v}"+*) return 0 ;; *) return 1 ;; esac; }
 version_ok "$("$download_dir/fabric" --version)"
-version_ok "$("$download_dir/fabric-sync" --version)"
 
 # Confirm this is the exact path in launchd/systemd ExecStart before replacing it.
 fabric_path="${FABRIC_BIN_PATH:-$(command -v fabric)}"
 test -x "$fabric_path"
-sync_path="$(dirname "$fabric_path")/fabric-sync"
 rollback="$fabric_path.rollback-$(date -u +%Y%m%dT%H%M%SZ)"
-sync_rollback="$sync_path.rollback-${rollback##*.rollback-}"
 install -m 755 "$fabric_path" "$rollback.new.$$"
 mv -f "$rollback.new.$$" "$rollback"
-if [ -e "$sync_path" ]; then
-  install -m 755 "$sync_path" "$sync_rollback.new.$$"
-  mv -f "$sync_rollback.new.$$" "$sync_rollback"
-fi
 install -m 755 "$download_dir/fabric" "$fabric_path.new.$$"
-install -m 755 "$download_dir/fabric-sync" "$sync_path.new.$$"
 mv -f "$fabric_path.new.$$" "$fabric_path"
-mv -f "$sync_path.new.$$" "$sync_path"
-test "$("$fabric_path" --version)" = "$("$sync_path" --version)"
-echo "installed $("$fabric_path" --version); rollback pair: $rollback"
+echo "installed $("$fabric_path" --version); rollback: $rollback"
 ```
 
 Set `tag` to the release being installed. `FABRIC_BIN_PATH` is only needed when
@@ -820,8 +802,7 @@ connection.
 
 3. **Verify from a fresh shell** (not the one that drove the restart):
    `fabric --version` matches the new release, `fabric status` shows trusted
-   peers still reachable, and `fabric sync ls` if sync is configured. If anything
-   is wrong, restore the rollback binary and restart again.
+   peers still reachable. If anything is wrong, restore the rollback binary and restart again.
 
 For a coordinated multi-machine upgrade, stage the new binary on every machine
 first (install, then hold the restart), then restart them in one planned window
@@ -944,7 +925,7 @@ multipath connection, so iroh can select direct or relay again. A 60-second
 per-peer cooldown prevents a redial storm. An endpoint generation change clears
 the old evidence.
 
-Sync, shell, exec, send-file, echo, and exposed services share this one
+Shell, exec, send-file, echo, and exposed services share this one
 connection as separate streams. Simultaneous cross-dials converge on one
 connection. Recent application traffic proves liveness, so Fabric skips the
 next redundant health probe for that peer.
@@ -1100,9 +1081,8 @@ detached, and a peer that is no longer listed loses every session it had open
 here. Its other services, and the sessions this machine opened to other
 peers, carry on.
 
-A reload that fails ends nothing. If the file cannot be read or parsed, the
-daemon refuses every new connection until a reload succeeds. If it parses but
-fails validation, the previously loaded allow-list stays in force.
+A reload that fails ends nothing. If the file cannot be read, parsed or
+validated, the daemon refuses every new connection until a reload succeeds.
 
 ```sh
 fabric status
@@ -1423,18 +1403,12 @@ fabric service status
 fabric service uninstall
 ```
 
-Install, inspect, or remove the OS user services. `install` starts/restarts the
-daemon and its independent `fabric-sync` companion. It enables both services
-for future user sessions. The companion owns file sync; the daemon delegates
-to it over the local bridge.
+Install, inspect, or remove the OS user service. `install` starts/restarts the
+daemon and enables the service for future user sessions. It also removes a
+`fabric-sync` companion service left by an older release.
 
-That same standby process runs the engine and holds the state lease; when it
-stops, configured entries report `runtime=unavailable` and the daemon serves
-everything else.
-
-`status` reports `fabric.service` and `fabric-sync.service` on Linux. It reports
-`com.compoundingtech.fabric` and `com.compoundingtech.fabric-sync` on macOS.
-`uninstall` stops the companion first, then the daemon. It removes only the
+`status` reports `fabric.service` on Linux and `com.compoundingtech.fabric` on
+macOS. `uninstall` stops the daemon. It removes only the
 systemd or launchd artifacts, and on macOS the signed `Fabric.app` it built. It
 leaves the fabric home, identity, peers, logs, and config in place.
 
@@ -1474,374 +1448,6 @@ fabric debug unblock-tunnels
 Reject new generic tunnel attaches, close active generic tunnel attaches, and
 then allow attaches again. This is intentionally non-destructive: it does not
 stop the daemon, and it does not affect the built-in `fabric shell` ALPN.
-
-## File Sync
-
-### What fabric syncs, and where it differs from git
-
-A catalog should be carriable by either fabric or git, so the two must agree
-about what a catalog *is*. Fabric syncs the attributes git tracks:
-
-| | git | fabric |
-| --- | --- | --- |
-| file content | yes | yes |
-| executable bit | yes | yes |
-| symlinks | yes | **no** — skipped, and logged when skipped |
-| modification time | no | recorded but never applied |
-| other permission bits | no | no |
-
-Two differences are worth knowing before you rely on either transport.
-
-**A `chmod` on an already-synced file does not propagate.** Git propagates one:
-a mode change rewrites the tree object and is a real commit. Fabric does not,
-because a chmod alters no bytes — see the limitation below. A **new** file
-carries its mode correctly.
-
-**A same-content rewrite does not propagate at all.** Rewriting a file with
-identical bytes and a new timestamp changes nothing fabric will send, so a
-replica keeps its older mtime. **Do not read a replica's mtime as an activity
-signal** — if you need a heartbeat, put the time in the file's bytes.
-
-Both are the same limitation: fabric cannot propagate a metadata-only change,
-because a change that alters no bytes never advances a logical version, and that
-early return is what keeps applying a peer's content free of echo loops.
-
-
-
-`fabric sync` keeps a folder converged with trusted peers. A declarative config
-file lists sync *entries*; the running daemon watches each folder and syncs
-changes to peers near-instantly over fabric's own transport. A tool or a human
-just adds an entry and drops files in the folder.
-
-The watcher reacts only to filesystem mutations (create, modify, and remove);
-opening or reading files does not schedule sync work. Write bursts settle for
-150 ms, while a continuously changing tree is coalesced into at most one
-watcher-driven sync per two-second window. Inbound no-op sessions already queued
-for the same durable folder generation reuse its pre-merge scan, and routine
-sync-accept path snapshots are sampled in the default validation log.
-Folder scans, materialization, and state persistence run on Tokio's bounded
-blocking pool. Fabric holds the live node and disk locks only while it snapshots
-or applies a completed phase, so filesystem latency does not stop other streams.
-The sync engine receives explicit config and state paths instead of the daemon
-home. It holds `<home>/sync/owner.lock` for its lifetime, so a second engine
-fails before it reads or changes the same state.
-
-The repository is a Cargo workspace whose daemon and sync companion ship
-together. The core `fabric` crate is the daemon and CLI; of file sync it keeps
-only what the daemon needs to authorize and forward sync streams and to report
-status: the `syncs.toml` config and its validation, the `fabric sync` staging
-commands, the local bridge, the wire framing with the unavailable reply, and a
-few shared definitions. `fabric-config` holds the definitions the two share,
-`fabric-service-api` the interface a built-in service implements, and
-`fabric-stdio` (provisional) a bridge for writing an exec service. The
-`fabric-sync` crate (`crates/fabric-sync`) is the engine and the supervised
-companion process: the manifest algebra, a node's durable state,
-the wire sessions, the folder watchers and passes, the state lease, and the
-runtime that attaches to the daemon over the bridge. The daemon never builds
-the engine; the companion owns sync. It takes the state lease, watches the
-folders, and reaches every peer through the daemon. A companion started with
-`--standby` does whichever the daemon it attaches to grants. With the companion
-stopped, absent, or a different build, no file sync runs and nothing falls
-back: status and doctor say `runtime=unavailable` with the reason, a peer
-syncing toward the machine is told `unavailable`, and every other service runs
-normally.
-
-The `fabric/sync-ipc/1` Unix bridge carries the companion path. Two owner-only
-sockets under `<home>/run/`: the daemon's `sync-ipc.sock` takes the companion's
-peer lookups and outbound stream requests; the companion's
-`sync-companion.sock` takes the daemon's inbound streams, status, reload, and
-publish. Both check a nonce the daemon mints per process and hands the
-companion over the control socket, with the daemon's node id as the sync
-author. Control messages are bounded and versioned, then a stream carries raw
-`fabric/sync/1` bytes.
-
-`fabric status`, `fabric sync ls`, and `fabric doctor` report the sync owner and
-companion state. `fabric sync ls` reads `syncs.toml` when the daemon is down. It
-still lists every configured entry and marks runtime and drift as unavailable.
-
-Entries live in an authoritative, hand-editable `syncs.toml` next to `peers.toml`
-(`~/.config/fabric/syncs.toml` for the default home, `<home>/syncs.toml` with
-`--home` or `FABRIC_HOME`):
-
-```toml
-[[sync]]
-name   = "catalog"                # shared logical key: the SAME name on every machine
-folder = "/abs/path/to/catalog"   # machine-local; may differ per machine
-peers  = "*"                      # "*" = every peer in peers.toml, or ["workstation", "server"]
-policy = "catalog"                # catalog | bus
-# include = ["*.toml"]            # optional: only matching files sync (default: all)
-```
-
-Two machines are the *same* sync when they use the same `name`; their local
-`folder` paths may differ. `peers = "*"` follows the `peers.toml` allow-list, so
-sync only ever touches already-trusted peers — it adds no new trust surface.
-
-### Policies
-
-- `catalog` — union, newer-wins, and **a delete propagates**: a file present on
-  any peer is present on all peers, and a file deleted on any peer is deleted on
-  all peers. Tombstones are retained and never swept, so a delete cannot
-  un-stick. Fabric does NOT restore a local deletion; git is the safety net for a
-  file somebody still wanted.
-- `bus` — union, newer-wins, and a delete propagates as a versioned tombstone.
-  Tombstones are retained by default. Sweeping them is opt-in: set
-  `FABRIC_TOMBSTONE_SWEEP_DAYS` in the daemon's environment, and only an entry
-  with an explicit `peers` list sweeps, once every named peer has acknowledged
-  the tombstone. `fabric sync ls` reports the sweep state per entry as `sweep=`.
-
-Both policies propagate a delete, so the difference today is only whether a
-tombstone may ever be swept. A tombstone inherited from an older build stays
-authoritative under both policies: the stale bytes are removed, never revived.
-If no node retains a copy, Fabric cannot reconstruct deleted content; recreate
-the file deliberately.
-
-Publication tools must treat every watcher-visible, included path as a durable
-logical sync key. Stage temporary, backup, and partial files **outside the
-configured sync folder** (on the same filesystem when an atomic rename is
-required), then move only canonical final paths into the folder. Do not use a
-sibling temporary name inside the synced subtree: either policy will propagate
-that name as a real key, and deleting it later propagates that delete to every
-peer.
-Include globs scope which paths are keys; they do not make matching temporary
-paths ephemeral.
-
-Conflicts use logical versions, never filesystem mtime (which is unreliable
-across machines). A higher logical version always wins. At the same version, a
-Present update wins over a Tombstone delete, followed by deterministic
-author/content-hash tie-breaks. For example, if two peers start from v1 while
-offline, then one edits the file and the other deletes it, both operations are
-v2 and the updated file intentionally reappears everywhere. If a peer deletes
-that winning update afterward, the delete advances to v3 and removes it
-everywhere under `bus`.
-
-Fabric stores each entry's internal recovery data under
-`<home>/sync/<sanitized-name>/`. `state.json` is the authoritative atomic record
-of both the converged manifest—including bus tombstones—and the files last
-observed on local disk; `manifest.json` is only a compatibility and inspection
-projection. Do not edit, delete, or restore either file independently: losing
-tombstones can resurrect deleted paths, while losing the observed-disk receipt
-can make old physical bytes look like a new local update. A deliberate rollback
-or downgrade must stop Fabric and restore the entire per-entry state directory
-together with the matching Fabric binary and config, not only `manifest.json`.
-A connected peer that still has a newer logical state can supersede that
-rollback on the next reconcile.
-
-### Sync Commands
-
-```sh
-fabric sync add <folder> --name <name> [--peers "*"|a,b] [--policy catalog|bus] [--include "*.toml"]
-fabric sync ls
-fabric sync ls --json
-fabric sync rm <name-or-folder>
-fabric sync reload
-fabric sync stage <target> [--from <file>] [--entry <name>]
-fabric sync staged [--entry <name>] [--json]
-fabric sync publish <target>... | --all --entry <name> [--force]
-fabric sync discard <target>... [--entry <name>]
-```
-
-`fabric sync add` is a convenience writer for `syncs.toml`; the file can also be
-hand-edited or provisioned before the daemon runs. `fabric sync reload` applies
-the file to a running daemon, mirroring `reload-peers`. The daemon serves and
-dials sync over the reserved `fabric/sync/1` ALPN, gated by the same peer
-allow-list as every other fabric protocol.
-
-`fabric sync ls` reports `present` (logical files in the manifest),
-`tombstones` (retained logical deletions), and `observed` (included paths in the
-last durable local-disk receipt). `drift=clean` means the logical Present paths
-and observed bytes agree. A `drift=WARNING` names `missing` Present paths,
-`unexpected` observed paths whose manifest is tombstoned or absent, and
-`mismatched` paths whose observed content hash differs from the logical Present.
-`scan_issues` names existing paths that the last scan could not read as syncable
-regular files. `stopped` names faults. `away` names roaming peers that the entry
-will retry on its normal sync schedule. An away attempt does not add to
-`reconcile_failures`.
-
-A delete propagates only when a complete parent directory listing proves the
-path is absent. An unreadable path remains present with an unknown state. A file
-over 512 MiB is also present but not syncable: fabric does not read, hash,
-overwrite, or send it. Reduce it to 512 MiB or less, or exclude it from the sync
-entry. If it is later deleted, the next complete scan propagates that delete.
-The per-entry `full_scans`, `inbound_noop_transactions`, and
-`inbound_guarded_transactions` counters are monotonic while that name remains
-continuously configured in the same daemon process. They let operators measure
-whether inbound reconciliation selected the exact-manifest no-scan path or the
-guarded scan/materialize path. Ordinary reloads preserve the counters; a daemon
-restart or removing and later re-adding the name starts a new counter epoch.
-`fabric sync ls --json` emits a stable array with all of those fields plus a
-Boolean `drift` for automation.
-
-### Stage a change before it publishes
-
-In a synced folder the write is the publish. The moment bytes land on disk,
-every peer receives them, so an edit made over several saves publishes each
-save, and nothing can be reviewed before it crosses. Staging adds the missing
-state: a change that exists, is complete, and has not been distributed.
-
-```sh
-fabric sync stage ~/catalog/docs/handbook.md      # prints the path to edit
-$EDITOR ~/.local/share/fabric/staging/st2-declarations-default/docs/handbook.md
-fabric sync staged                                 # review: state, hashes, both paths
-fabric sync publish ~/catalog/docs/handbook.md     # one revision, one reconcile per peer
-```
-
-`stage` resolves the entry from the target path and the include globs, seeds
-the staged copy from the published file when there is one, or from `--from`,
-and records the published file's hash as the base. `staged` lists every staged
-file with its state: `new` when nothing is published at the target, `edit` when
-the published file is still the one it was staged against, and `stale` when
-that file moved. `publish` refuses a stale file unless `--force`, so a change a
-peer made under a staged edit is never overwritten by accident. `discard`
-removes staged copies and touches nothing in the folder.
-
-A staged file lives under `<fabric home>/staging/<entry>/`, never inside a
-synced folder. That location is the whole guarantee. A daemon decides what to
-publish from exactly two things, the folder it walks and the include globs in
-its own `syncs.toml`, so no build that has shipped can publish a staged file,
-including an older binary after a rollback. A daemon restart with staged files
-publishes nothing. `stage` refuses when the staging tree would lie inside a
-synced folder.
-
-With the daemon running, `publish` hands the reviewed bytes to it, and the
-daemon writes them under the entry's operation guard: one scan, one persist,
-and one reconcile carries the whole set to each peer. Without a daemon, or
-with one older than this command, `publish` writes each file atomically into
-the folder itself and says so; the next scan records them, and a set can then
-reach a peer in more than one reconcile. A crash in the middle of a multi-file
-publish leaves the written files to publish on the next start and the rest
-still staged; publish again to finish.
-
-### Sync an st2 catalog safely
-
-An st2 catalog mixes declarative fleet data, durable bus data, and strictly
-machine-local runtime state. Do not make the catalog one broad sync entry.
-Instead, configure these two positive allow-lists on **every** host:
-
-```sh
-ST2_CATALOG="${XDG_STATE_HOME:-$HOME/.local/state}/st2/default/catalog"
-
-fabric sync add "$ST2_CATALOG" --name st2-declarations-default --peers "*" --policy catalog --include "_templates/**,agents/**/agent.kdl,plans/**"
-fabric sync add "$ST2_CATALOG/agents" --name st2-bus-default --peers "*" --policy bus --include "**/resources/**,**/status"
-```
-
-The shell resolves `ST2_CATALOG` to an absolute, machine-local path. The path may
-differ between hosts, but the logical names `st2-declarations-default` and
-`st2-bus-default` must be identical everywhere. `--peers "*"` means every peer
-already trusted by that host's `peers.toml`; to pin membership, replace it with
-a comma-separated local selector such as `--peers "workstation,server"` on each
-host. Peer aliases may differ between hosts even though the two sync names do
-not.
-
-The entries deliberately have different semantics:
-
-- `st2-declarations-default` syncs only templates, `agent.kdl` declarations, and
-  plans. It uses `catalog` policy because these files declare desired fleet
-  membership. Retire an agent by editing its declaration (for example, setting
-  its retirement field); do not express retirement by deleting the file.
-- `st2-bus-default` syncs agent status plus everything below
-  `resources/**`. That includes normal `resources/inbox`,
-  `resources/archive`, `resources/context`, and `resources/links` paths. It uses
-  `bus` policy so moves and deletions become tombstones and propagate instead
-  of stale inbox or resource files reappearing.
-
-> [!WARNING]
-> PTY registries and process state are strictly machine-local and **MUST NEVER
-> sync**. Never sync the entire st2 catalog. In particular, never include
-> `$ST2_CATALOG/pty`, sockets, PIDs, locks, exec runtime state, logs, or
-> temporary, backup, and partial files.
-> Workspaces and hooks are provisioned separately unless a future explicit
-> contract says otherwise. Never add a hidden `_syncproof` fixture; validate
-> sync with ordinary agent resources and messages instead.
-
-Positive includes are the safety boundary. When publishing an included file,
-stage it outside the synced folder and move only its canonical final path into
-place. A broader root, a catch-all include, or a watcher-visible sibling temp
-file turns machine-local or partial state into a durable logical key.
-
-After configuring every host, apply and check the live daemon:
-
-```sh
-fabric sync reload
-fabric sync ls
-fabric status
-fabric ping <peer-name>
-```
-
-`fabric sync ls` must show the same two logical names and the same logical
-Present/Tombstone counts on every host, with the local catalog paths and
-intended peer selectors. In steady state `observed` equals `present` and
-`drift=clean`. `fabric status` and `fabric ping` must show the selected peers
-reachable.
-
-For the default Fabric home, inspect the effective include lists and fail if
-machine-local paths were added:
-
-```sh
-FABRIC_SYNCS="${XDG_CONFIG_HOME:-$HOME/.config}/fabric/syncs.toml"
-FABRIC_STATE="${FABRIC_HOME:-$HOME/.local/share/fabric}/sync"
-
-sed -n '1,200p' "$FABRIC_SYNCS"
-if grep -Eq '_syncproof|catalog/pty|\.sock|\.pid|events\.jsonl|/logs?/' "$FABRIC_SYNCS"; then
-  echo "unsafe st2 sync include in $FABRIC_SYNCS" >&2
-  exit 1
-fi
-
-for state in \
-  "$FABRIC_STATE/st2-bus-default/state.json" \
-  "$FABRIC_STATE/st2-bus-default/manifest.json" \
-  "$FABRIC_STATE/st2-declarations-default/state.json" \
-  "$FABRIC_STATE/st2-declarations-default/manifest.json"
-do
-  test -f "$state"
-  if grep -Eq '^[[:space:]]+"(pty|exec|run|logs?)/|\.sock"[[:space:]]*:|\.pid"[[:space:]]*:|events\.jsonl"[[:space:]]*:' "$state"; then
-    echo "machine-local runtime key found in $state" >&2
-    exit 1
-  fi
-done
-```
-
-No output from either failure branch is success. The state check intentionally
-matches a root `pty/` key; an agent identity such as
-`workstation/pty/resources/...` is ordinary allow-listed bus data, not the
-sibling `catalog/pty` registry.
-
-Use normal st2 operations for a harmless end-to-end check. On one host:
-
-```sh
-PROOF_IDENTITY="${ST_AGENT:?set ST_AGENT to the agent running this check}"
-resource_ref="$(st2 resource add "https://github.com/compoundingtech/fabric" --title "st2 sync check" --tag "sync-check" --relation verification)"
-message_file="$(st2 message send "$PROOF_IDENTITY" --subject "st2 sync check" -m "ordinary inbox item; verify on every host, then archive")"
-printf 'identity=%s resource=%s message=%s\n' "$PROOF_IDENTITY" "$resource_ref" "$message_file"
-```
-
-On every host, including the origin, verify the same resource, inbox item, and
-status:
-
-```sh
-st2 resource read "$PROOF_IDENTITY" "$resource_ref"
-st2 message ls "$PROOF_IDENTITY" | grep -F "$message_file"
-st2 status "$PROOF_IDENTITY"
-```
-
-Then archive the message once on the origin:
-
-```sh
-st2 message archive "$PROOF_IDENTITY" "$message_file"
-```
-
-On every host, the message must disappear from the inbox and appear once in the
-archive:
-
-```sh
-if st2 message ls "$PROOF_IDENTITY" | grep -F "$message_file"; then
-  echo "message still present in inbox" >&2
-  exit 1
-fi
-st2 message ls "$PROOF_IDENTITY" --archive | grep -F "$message_file"
-```
-
-If a check has not converged yet, confirm `fabric status`/`fabric ping` first
-and retry; do not weaken the include lists to make the proof pass.
 
 ## Declarative Peer Config
 
@@ -1888,7 +1494,7 @@ NodeIDs and names must be unique. Normal cross-machine setup should omit
 
 Trust is local and based on NodeID, not alias: `name` is only a command-line
 label. Each machine must independently list the other NodeID. The `allow` list
-grants named services such as `sync`, `shell`, `exec`, or an exposure name.
+grants named services such as `shell`, `exec`, or an exposure name.
 Anything unlisted is refused. No machine-level shell or exec gate exists in
 format 2.
 
@@ -1904,7 +1510,7 @@ allow = []
 [[peers]]
 id = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
 name = "server"
-allow = ["echo", "exec", "send-file", "shell", "sync", "web"]
+allow = ["echo", "exec", "send-file", "shell", "web"]
 ```
 
 An explicit address hint, mainly useful for deterministic tests, has this exact
@@ -1946,8 +1552,8 @@ If the daemon is not running yet, omit `fabric reload-peers`; `fabric up`,
 With `FABRIC_HOME=/srv/fabric`, install it as `/srv/fabric/peers.toml` and use
 that same environment for every Fabric command.
 
-Configuration management such as Nix or Ansible can generate `peers.toml` and
-`syncs.toml` per machine this way. The identity in `<home>/identity.toml` is the
+Configuration management such as Nix or Ansible can generate `peers.toml`
+per machine this way. The identity in `<home>/identity.toml` is the
 one piece it must not generate: it is a per-machine secret. Let the daemon
 create it on first start, or create it ahead of time with `fabric key gen --out`
 and install it out of band.
@@ -1959,7 +1565,7 @@ alone.
 
 ## Troubleshooting
 
-### Sync stalls or "unknown peer" after a daemon restart
+### Dials fail with "unknown peer" after a daemon restart
 
 **Symptom.** `fabric ping`, `fabric status`, and `fabric shell` all report the
 peer as reachable, yet anything that goes through a **dial** — `fabric dial`, or
@@ -2020,7 +1626,7 @@ allow = ["echo"]
 
 `allow = ["echo"]` is what lets the other side `fabric ping` this one and see it
 as reachable in `fabric status`; a peer with no `allow` grants nothing. Add the
-services each peer should really use (`shell`, `exec`, `sync`, an exposed name).
+services each peer should really use (`shell`, `exec`, an exposed name).
 
 Replace `<new-box-node-id>` with the value printed in `BOX_ID`, deploy the file
 with the machine's normal configuration-management or file-copy mechanism, and

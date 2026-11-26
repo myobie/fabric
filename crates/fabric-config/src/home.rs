@@ -1,4 +1,4 @@
-//! Where a fabric home keeps its files: identity, peers, syncs, sockets, logs.
+//! Where a fabric home keeps its files: identity, peers, sockets, logs.
 
 use std::{
     collections::hash_map::DefaultHasher,
@@ -112,14 +112,6 @@ impl FabricHome {
         self.peer_config_path.clone()
     }
 
-    /// Authoritative sync-entry file, a sibling of `peers.toml` in the same
-    /// config directory (`~/.config/fabric/syncs.toml` for the default home and
-    /// for an explicit `--home` that points at the default state root;
-    /// `<home>/syncs.toml` for a non-default `--home`/`FABRIC_HOME`).
-    pub fn syncs_path(&self) -> PathBuf {
-        self.peer_config_path.with_file_name("syncs.toml")
-    }
-
     /// Members admitted by admission key. Runtime state, so under the state
     /// root.
     pub fn trust_members_path(&self) -> PathBuf {
@@ -173,25 +165,6 @@ impl FabricHome {
 
     pub fn control_socket_path(&self) -> PathBuf {
         self.root.join("run/control.sock")
-    }
-
-    /// The daemon's bridge socket, where the sync companion sends its requests.
-    pub fn sync_ipc_socket_path(&self) -> PathBuf {
-        self.root
-            .join("run")
-            .join(crate::sync::ipc::DAEMON_SOCKET_NAME)
-    }
-
-    /// The companion's bridge socket, where the daemon sends its requests.
-    pub fn sync_companion_socket_path(&self) -> PathBuf {
-        self.root
-            .join("run")
-            .join(crate::sync::ipc::COMPANION_SOCKET_NAME)
-    }
-
-    /// The companion's daily-rotated log, beside the daemon's validation log.
-    pub fn sync_log_prefix(&self) -> &'static str {
-        "fabric-sync.log"
     }
 
     pub fn log_path(&self) -> PathBuf {

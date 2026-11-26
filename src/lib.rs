@@ -15,7 +15,7 @@ pub mod daemon;
 mod dial_queue;
 pub mod doctor;
 pub mod edge;
-/// Stable error codes (docs/errors.md), shared with the sync companion.
+/// Stable error codes (docs/errors.md).
 pub use fabric_config::error;
 pub mod identity;
 pub mod macos_app;
@@ -25,9 +25,6 @@ pub mod pathwatch;
 pub mod service;
 pub mod services;
 pub mod stall;
-/// What the daemon shares with the sync companion, re-exported where it used
-/// to live so every `fabric::sync` path still resolves.
-pub use fabric_config::sync;
 pub mod telemetry;
 pub mod trust;
 mod tunnel;
@@ -35,7 +32,7 @@ pub mod update;
 
 const SPIKE_ALPN: &[u8] = b"fabric/spike/echo/0";
 
-/// The build this binary reports, the same string its sync companion reports.
+/// The build this binary reports.
 pub fn version_string() -> String {
     fabric_config::version_string()
 }

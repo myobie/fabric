@@ -41,7 +41,7 @@ name and will be folded into `[[trust]]`.
 [[trust]]
 who = "key:9f3c…"            # holders of the fleet key
 name = "fleet"
-allow = ["smalltalk", "mcp", "sync", "send-file"]
+allow = ["smalltalk", "mcp", "send-file"]
 
 [[trust]]
 who = "key:41aa…"            # cloud agent sessions

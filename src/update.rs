@@ -247,23 +247,18 @@ pub fn verify_sha256(bytes: &[u8], expected: &str) -> Result<()> {
     Ok(())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReleaseBinaries {
-    pub fabric: Vec<u8>,
-    pub fabric_sync: Option<Vec<u8>>,
-}
-
-/// Take the release binaries out of a one-member or paired archive.
+/// Take the `fabric` binary out of a release archive.
 ///
-/// A release archive always holds literal `fabric`. It can also hold literal
-/// `fabric-sync`. It holds no dot-prefixed paths, directories, duplicate
-/// members, or extra files. Anything else is not a release we published.
-pub fn extract_release_binaries(archive: &[u8]) -> Result<ReleaseBinaries> {
+/// A release archive holds literal `fabric`. Archives from releases that
+/// shipped the file-sync companion also hold literal `fabric-sync`, which is
+/// accepted and ignored. It holds no dot-prefixed paths, directories,
+/// duplicate members, or extra files. Anything else is not a release we
+/// published.
+pub fn extract_release_binary(archive: &[u8]) -> Result<Vec<u8>> {
     use std::io::Read;
     let decoder = flate2::read::GzDecoder::new(archive);
     let mut tar = tar::Archive::new(decoder);
     let mut fabric: Option<Vec<u8>> = None;
-    let mut fabric_sync: Option<Vec<u8>> = None;
     let mut names = Vec::new();
     for entry in tar.entries().context("the archive could not be read")? {
         let mut entry = entry.context("the archive holds an unreadable member")?;
@@ -272,38 +267,27 @@ pub fn extract_release_binaries(archive: &[u8]) -> Result<ReleaseBinaries> {
         // so both forms read back as `./fabric` and both would reject it. This
         // is belt and braces, not a fix: it cannot drift if the path parser ever
         // starts normalising, and the exact bytes are what we actually publish.
-        //
-        // I claimed the opposite here first, that the parsed form would accept
-        // `./fabric`. Mutating the code back proved it would not. Left corrected
-        // rather than left flattering.
         let raw = entry.path_bytes().into_owned();
         let name = String::from_utf8_lossy(&raw).into_owned();
         names.push(name.clone());
-        if raw.as_slice() == b"fabric" || raw.as_slice() == b"fabric-sync" {
+        if raw.as_slice() == b"fabric" {
             let mut bytes = Vec::new();
             entry
                 .read_to_end(&mut bytes)
                 .with_context(|| format!("the {name} member could not be read"))?;
-            match raw.as_slice() {
-                b"fabric" => fabric = Some(bytes),
-                b"fabric-sync" => fabric_sync = Some(bytes),
-                _ => unreachable!(),
-            }
+            fabric = Some(bytes);
         }
     }
-    let valid_members = fabric.is_some()
-        && ((names.len() == 1 && fabric_sync.is_none())
-            || (names.len() == 2 && fabric_sync.is_some()));
-    if !valid_members {
+    let legacy_companion = names.iter().any(|name| name == "fabric-sync");
+    let valid_members =
+        fabric.is_some() && ((names.len() == 1) || (names.len() == 2 && legacy_companion));
+    let Some(fabric) = fabric.filter(|_| valid_members) else {
         bail!(
-            "the archive is not a fabric release: expected `fabric` alone or exactly \
-             `fabric` and `fabric-sync`, found {names:?}"
+            "the archive is not a fabric release: expected `fabric` (and, from older \
+             releases, `fabric-sync`), found {names:?}"
         );
-    }
-    Ok(ReleaseBinaries {
-        fabric: fabric.expect("checked above"),
-        fabric_sync,
-    })
+    };
+    Ok(fabric)
 }
 
 /// The version a release tag promises. Tags are `v<version>`; the binary reports
@@ -590,13 +574,6 @@ pub fn managed_binary_path() -> Result<PathBuf> {
     std::env::current_exe().context("could not determine which binary is running")
 }
 
-pub fn companion_binary_path(fabric_path: &Path) -> Result<PathBuf> {
-    let dir = fabric_path
-        .parent()
-        .context("the fabric install path has no directory")?;
-    Ok(dir.join("fabric-sync"))
-}
-
 #[cfg(target_os = "macos")]
 fn managed_binary_path_from_service_manager() -> Option<PathBuf> {
     let plist = crate::service::launch_agent_path().ok()?;
@@ -705,8 +682,8 @@ pub fn commit_staged(staged: &Path, path: &Path, stamp: &str) -> Result<PathBuf>
 
 /// Copy the installed binary to its final rollback path without replacing it.
 ///
-/// A detached supervisor must own the rollback before the first pair member is
-/// renamed. Keeping preparation separate makes that ordering enforceable.
+/// A detached supervisor must own the rollback before the binary is renamed.
+/// Keeping preparation separate makes that ordering enforceable.
 fn prepare_rollback(path: &Path, stamp: &str) -> Result<PathBuf> {
     let dir = path
         .parent()
@@ -738,82 +715,20 @@ fn commit_prepared(staged: &Path, path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn restore_after_pair_commit_failure(path: &Path, rollback: &Path) -> Result<()> {
-    if rollback.exists() {
-        let bytes = std::fs::read(rollback)
-            .with_context(|| format!("failed to read {}", rollback.display()))?;
-        let staged = stage_binary(path, &bytes, &format!("restore-{}", timestamp()))?;
-        commit_prepared(&staged, path).with_context(|| {
-            format!(
-                "failed to restore {} after a partial pair install",
-                path.display()
-            )
-        })?;
-    } else if path.exists() {
-        std::fs::remove_file(path).with_context(|| {
-            format!(
-                "failed to remove {} after a partial first install",
-                path.display()
-            )
-        })?;
-    }
-    Ok(())
-}
-
-/// Preserve both old members, arm supervision, then replace the matched pair.
-fn commit_staged_pair<F>(
+/// Preserve the prior binary, arm supervision, then install the new one.
+fn commit_staged_supervised<F>(
     staged: &Path,
     path: &Path,
-    staged_companion: &Path,
-    companion_path: &Path,
     stamp: &str,
     before_commit: F,
-) -> Result<(PathBuf, PathBuf)>
+) -> Result<PathBuf>
 where
-    F: FnOnce(&Path, &Path) -> Result<()>,
+    F: FnOnce(&Path) -> Result<()>,
 {
     let rollback = prepare_rollback(path, stamp)?;
-    let companion_rollback = match prepare_rollback(companion_path, stamp) {
-        Ok(rollback) => rollback,
-        Err(error) => {
-            return Err(error.context("fabric-sync rollback could not be prepared"));
-        }
-    };
-    before_commit(&rollback, &companion_rollback)?;
+    before_commit(&rollback)?;
     commit_prepared(staged, path)?;
-    if let Err(error) = commit_prepared(staged_companion, companion_path) {
-        restore_after_pair_commit_failure(path, &rollback)?;
-        return Err(error.context("fabric-sync could not be installed; fabric was restored"));
-    }
-    Ok((rollback, companion_rollback))
-}
-
-/// Preserve the prior set, arm supervision, then install a fabric-only release.
-///
-/// A one-member archive makes companion absence affirmative. If the installed
-/// release has a companion, keep its rollback copy and remove its live path.
-fn commit_staged_single<F>(
-    staged: &Path,
-    path: &Path,
-    companion_path: &Path,
-    stamp: &str,
-    before_commit: F,
-) -> Result<(PathBuf, PathBuf)>
-where
-    F: FnOnce(&Path, &Path) -> Result<()>,
-{
-    let rollback = prepare_rollback(path, stamp)?;
-    let companion_rollback = prepare_rollback(companion_path, stamp)
-        .context("fabric-sync rollback could not be prepared")?;
-    before_commit(&rollback, &companion_rollback)?;
-    commit_prepared(staged, path)?;
-    if companion_path.exists()
-        && let Err(error) = std::fs::remove_file(companion_path)
-    {
-        restore_after_pair_commit_failure(path, &rollback)?;
-        return Err(error).context("fabric-sync could not be removed; fabric was restored");
-    }
-    Ok((rollback, companion_rollback))
+    Ok(rollback)
 }
 
 /// A stamp for rollback names. Seconds are enough: two updates inside one second
@@ -848,31 +763,6 @@ pub fn newest_rollback(path: &Path) -> Result<Option<PathBuf>> {
         }
     }
     Ok(best.map(|(_, path)| path))
-}
-
-fn companion_rollback_path(fabric_rollback: &Path) -> Result<PathBuf> {
-    let name = fabric_rollback
-        .file_name()
-        .context("the rollback path has no file name")?
-        .to_string_lossy();
-    let stamp = name
-        .strip_prefix("fabric.rollback-")
-        .context("the fabric rollback name has no stamp")?;
-    Ok(fabric_rollback.with_file_name(format!("fabric-sync.rollback-{stamp}")))
-}
-
-fn remove_with_rollback(path: &Path, stamp: &str) -> Result<PathBuf> {
-    let rollback = path.with_file_name(format!(
-        "{}.rollback-{stamp}",
-        path.file_name()
-            .context("the install path has no file name")?
-            .to_string_lossy()
-    ));
-    if path.exists() {
-        std::fs::rename(path, &rollback)
-            .with_context(|| format!("failed to preserve {} before removing it", path.display()))?;
-    }
-    Ok(rollback)
 }
 
 /// How long the supervisor gives the restarted daemon to answer before it
@@ -967,14 +857,9 @@ pub async fn supervise_restart(
     }
 
     let installed_path = managed_binary_path()?;
-    restore_rollback_machine(
-        &installed_path,
-        rollback,
-        crate::service::prepare_update_rollback,
-        |installed, companion_exists| {
-            crate::service::restore_after_update_rollback(home, installed, companion_exists)
-        },
-    )?;
+    restore_rollback_machine(&installed_path, rollback, |installed| {
+        crate::service::restore_after_update_rollback(home, installed)
+    })?;
     if crate::service::wait_for_control_socket(home, SUPERVISE_READY_TIMEOUT) {
         eprintln!("supervise\trolled back and the daemon came back");
         return Ok(());
@@ -985,47 +870,26 @@ pub async fn supervise_restart(
     );
 }
 
-fn restore_rollback_machine<P, R>(
+fn restore_rollback_machine<R>(
     installed_path: &Path,
     rollback: &Path,
-    prepare_service: P,
     restore_service: R,
-) -> Result<bool>
+) -> Result<()>
 where
-    P: FnOnce(bool) -> Result<()>,
-    R: FnOnce(&Path, bool) -> Result<()>,
+    R: FnOnce(&Path) -> Result<()>,
 {
-    let companion_exists = restore_rollback_binaries(installed_path, rollback)?;
-    prepare_service(companion_exists)?;
-    restore_service(installed_path, companion_exists)?;
-    Ok(companion_exists)
+    restore_rollback_binary(installed_path, rollback)?;
+    restore_service(installed_path)
 }
 
-/// Restore a matched prior binary set. A missing companion rollback means the
-/// prior release was fabric-only, so the newly installed companion is removed.
-fn restore_rollback_binaries(installed_path: &Path, rollback: &Path) -> Result<bool> {
-    let companion_path = companion_binary_path(&installed_path)?;
-    let companion_rollback = companion_rollback_path(rollback)?;
+/// Put the prior binary back in place.
+fn restore_rollback_binary(installed_path: &Path, rollback: &Path) -> Result<()> {
     let bytes = std::fs::read(rollback)
         .with_context(|| format!("failed to read {}", rollback.display()))?;
     let stamp = timestamp();
-    let staged = stage_binary(&installed_path, &bytes, &stamp)?;
-    let staged_companion = if companion_rollback.exists() {
-        let bytes = std::fs::read(&companion_rollback)
-            .with_context(|| format!("failed to read {}", companion_rollback.display()))?;
-        Some(stage_binary(&companion_path, &bytes, &stamp)?)
-    } else {
-        None
-    };
-    let previous_companion = match staged_companion {
-        Some(staged) => commit_staged(&staged, &companion_path, &stamp)?,
-        None => remove_with_rollback(&companion_path, &stamp)?,
-    };
-    if let Err(error) = commit_staged(&staged, &installed_path, &stamp) {
-        restore_after_pair_commit_failure(&companion_path, &previous_companion)?;
-        return Err(error.context("fabric rollback failed; fabric-sync was restored"));
-    }
-    Ok(companion_rollback.exists())
+    let staged = stage_binary(installed_path, &bytes, &stamp)?;
+    commit_staged(&staged, installed_path, &stamp)?;
+    Ok(())
 }
 
 /// Wait until the RUNNING DAEMON reports `expect`, not merely until something
@@ -1411,7 +1275,7 @@ fn schedule_macos_supervisor(
 }
 
 #[cfg(target_os = "macos")]
-fn schedule_before_pair_commit(
+fn schedule_before_commit(
     home: &crate::config::FabricHome,
     options: &UpdateOptions,
     installed: &Path,
@@ -1427,7 +1291,7 @@ fn schedule_before_pair_commit(
 }
 
 #[cfg(not(target_os = "macos"))]
-fn schedule_before_pair_commit(
+fn schedule_before_commit(
     _home: &crate::config::FabricHome,
     _options: &UpdateOptions,
     _installed: &Path,
@@ -1501,20 +1365,11 @@ pub struct UpdateOptions {
 pub async fn run(home: &crate::config::FabricHome, options: UpdateOptions) -> Result<i32> {
     let installed_path = managed_binary_path()?;
     let installed = binary_version(&installed_path).unwrap_or_else(|_| "unknown".into());
-    let companion_path = companion_binary_path(&installed_path)?;
     println!("installed\t{installed}");
     println!("path\t{}", installed_path.display());
 
     if options.rollback {
         return roll_back(home, &installed_path, &options).await;
-    }
-    if companion_path.exists() {
-        let companion = binary_version(&companion_path)?;
-        if companion != installed {
-            bail!(
-                "the installed pair does not match: fabric is {installed}, but fabric-sync is {companion}"
-            );
-        }
     }
 
     let source = resolve_source(
@@ -1593,23 +1448,13 @@ pub async fn run(home: &crate::config::FabricHome, options: UpdateOptions) -> Re
     verify_sha256(&archive, &expected_hash)?;
     println!("checksum\tok");
 
-    let binaries = extract_release_binaries(&archive)?;
-    if release_matches_installed(&binaries, &installed_path, &companion_path) {
+    let binary = extract_release_binary(&archive)?;
+    if release_matches_installed(&binary, &installed_path) {
         println!("up to date: the release holds exactly the installed bytes");
         return Ok(0);
     }
     let stamp = timestamp();
-    let staged = stage_binary(&installed_path, &binaries.fabric, &stamp)?;
-    let staged_companion = match binaries.fabric_sync.as_deref() {
-        Some(bytes) => match stage_binary(&companion_path, bytes, &stamp) {
-            Ok(path) => Some(path),
-            Err(error) => {
-                let _ = std::fs::remove_file(&staged);
-                return Err(error);
-            }
-        },
-        None => None,
-    };
+    let staged = stage_binary(&installed_path, &binary, &stamp)?;
 
     // Ask the binary what it is before trusting it with the name of the one
     // that is running. A staged file that cannot answer is not installed.
@@ -1617,41 +1462,17 @@ pub async fn run(home: &crate::config::FabricHome, options: UpdateOptions) -> Re
         Ok(version) => version,
         Err(error) => {
             let _ = std::fs::remove_file(&staged);
-            if let Some(path) = &staged_companion {
-                let _ = std::fs::remove_file(path);
-            }
             return Err(
                 error.context("the downloaded binary could not run, so nothing was installed")
             );
         }
     };
-    if let Some(path) = &staged_companion {
-        let companion_version = match binary_version(path) {
-            Ok(version) => version,
-            Err(error) => {
-                let _ = std::fs::remove_file(&staged);
-                let _ = std::fs::remove_file(path);
-                return Err(error
-                    .context("the downloaded companion could not run, so nothing was installed"));
-            }
-        };
-        if companion_version != staged_version {
-            let _ = std::fs::remove_file(&staged);
-            let _ = std::fs::remove_file(path);
-            bail!(
-                "fabric reports {staged_version}, but fabric-sync reports {companion_version}; nothing was installed"
-            );
-        }
-    }
     println!("downloaded\t{staged_version}");
 
     if let Some(expected) = &expected_version
         && &staged_version != expected
     {
         let _ = std::fs::remove_file(&staged);
-        if let Some(path) = &staged_companion {
-            let _ = std::fs::remove_file(path);
-        }
         bail!(
             "the release claims to be {expected} but the binary in it reports \
              {staged_version}; nothing was installed"
@@ -1681,9 +1502,6 @@ pub async fn run(home: &crate::config::FabricHome, options: UpdateOptions) -> Re
     };
     if let Err(error) = explicit_check {
         let _ = std::fs::remove_file(&staged);
-        if let Some(path) = &staged_companion {
-            let _ = std::fs::remove_file(path);
-        }
         return Err(error);
     }
     if explicit
@@ -1698,9 +1516,6 @@ pub async fn run(home: &crate::config::FabricHome, options: UpdateOptions) -> Re
 
     if options.dry_run {
         let _ = std::fs::remove_file(&staged);
-        if let Some(path) = &staged_companion {
-            let _ = std::fs::remove_file(path);
-        }
         println!();
         println!("DRY RUN: verified and stopped. Nothing was changed.");
         return Ok(0);
@@ -1711,8 +1526,8 @@ pub async fn run(home: &crate::config::FabricHome, options: UpdateOptions) -> Re
     let generation = new_update_generation();
     write_update_generation(home, &generation)?;
 
-    let before_commit = |rollback: &Path, _companion_rollback: &Path| {
-        schedule_before_pair_commit(
+    let before_commit = |rollback: &Path| {
+        schedule_before_commit(
             home,
             &options,
             &installed_path,
@@ -1722,56 +1537,23 @@ pub async fn run(home: &crate::config::FabricHome, options: UpdateOptions) -> Re
             &stamp,
         )
     };
-    let committed = if let Some(path) = &staged_companion {
-        commit_staged_pair(
-            &staged,
-            &installed_path,
-            path,
-            &companion_path,
-            &stamp,
-            before_commit,
-        )
-    } else {
-        commit_staged_single(
-            &staged,
-            &installed_path,
-            &companion_path,
-            &stamp,
-            before_commit,
-        )
-    };
-    let (rollback, companion_rollback) = match committed {
-        Ok(pair) => pair,
+    let rollback = match commit_staged_supervised(&staged, &installed_path, &stamp, before_commit) {
+        Ok(rollback) => rollback,
         Err(error) => {
             let _ = std::fs::remove_file(&staged);
-            if let Some(path) = &staged_companion {
-                let _ = std::fs::remove_file(path);
-            }
             return Err(error);
         }
     };
     println!("installed\t{}", binary_version(&installed_path)?);
-    if companion_path.exists() {
-        println!("companion\t{}", binary_version(&companion_path)?);
-    } else {
-        println!("companion\tabsent in release");
-    }
     if rollback.exists() {
         println!("rollback\t{}", rollback.display());
     }
-    if companion_rollback.exists() {
-        println!("rollback companion\t{}", companion_rollback.display());
-    }
+    // Releases before this one shipped a file-sync companion beside `fabric`.
+    // Nothing runs it any more; `fabric service install` removes its service.
+    let _ = std::fs::remove_file(installed_path.with_file_name("fabric-sync"));
 
     let running = binary_version(&installed_path)?;
-    finish(
-        home,
-        &options,
-        &rollback,
-        &generation,
-        &running,
-        staged_companion.is_some(),
-    )?;
+    finish(home, &options, &rollback, &generation, &running)?;
     Ok(0)
 }
 
@@ -1782,19 +1564,8 @@ pub async fn run(home: &crate::config::FabricHome, options: UpdateOptions) -> Re
 /// binary differs from its rollback copy. With identical bytes it took an
 /// updater that died during the restart for one that never began, and left
 /// the daemon stopped.
-fn release_matches_installed(
-    binaries: &ReleaseBinaries,
-    installed: &Path,
-    companion: &Path,
-) -> bool {
-    let holds = |path: &Path, bytes: &[u8]| {
-        std::fs::read(path).is_ok_and(|current| current.as_slice() == bytes)
-    };
-    holds(installed, &binaries.fabric)
-        && match &binaries.fabric_sync {
-            Some(bytes) => holds(companion, bytes),
-            None => !companion.exists(),
-        }
+fn release_matches_installed(binary: &[u8], installed: &Path) -> bool {
+    std::fs::read(installed).is_ok_and(|current| current.as_slice() == binary)
 }
 
 /// Whether the service restart must run outside this process.
@@ -1919,16 +1690,6 @@ async fn roll_back(
         );
     };
     let version = binary_version(&rollback)?;
-    let companion_path = companion_binary_path(installed_path)?;
-    let companion_rollback = companion_rollback_path(&rollback)?;
-    if companion_rollback.exists() {
-        let companion_version = binary_version(&companion_rollback)?;
-        if companion_version != version {
-            bail!(
-                "the rollback pair does not match: fabric is {version}, but fabric-sync is {companion_version}"
-            );
-        }
-    }
     let generation = new_update_generation();
     write_update_generation(home, &generation)?;
     println!("rolling back to\t{version}");
@@ -1938,51 +1699,14 @@ async fn roll_back(
         .with_context(|| format!("failed to read {}", rollback.display()))?;
     let stamp = timestamp();
     let staged = stage_binary(installed_path, &bytes, &stamp)?;
-    let staged_companion = if companion_rollback.exists() {
-        let bytes = std::fs::read(&companion_rollback)
-            .with_context(|| format!("failed to read {}", companion_rollback.display()))?;
-        match stage_binary(&companion_path, &bytes, &stamp) {
-            Ok(path) => Some(path),
-            Err(error) => {
-                let _ = std::fs::remove_file(&staged);
-                return Err(error);
-            }
-        }
-    } else {
-        None
-    };
-    let previous_companion = match staged_companion {
-        Some(staged) => commit_staged(&staged, &companion_path, &stamp)?,
-        None => remove_with_rollback(&companion_path, &stamp)?,
-    };
-    let previous = match commit_staged(&staged, installed_path, &stamp) {
-        Ok(path) => path,
-        Err(error) => {
-            restore_after_pair_commit_failure(&companion_path, &previous_companion)?;
-            return Err(error.context("fabric could not be rolled back; fabric-sync was restored"));
-        }
-    };
+    let previous = commit_staged(&staged, installed_path, &stamp)
+        .context("fabric could not be rolled back")?;
     println!("installed\t{}", binary_version(installed_path)?);
-    if companion_path.exists() {
-        println!("companion\t{}", binary_version(&companion_path)?);
-    } else {
-        println!("companion\tabsent in rollback target");
-    }
     if previous.exists() {
         println!("rollback\t{}", previous.display());
     }
-    if previous_companion.exists() {
-        println!("rollback companion\t{}", previous_companion.display());
-    }
     let running = binary_version(installed_path)?;
-    finish(
-        home,
-        options,
-        &previous,
-        &generation,
-        &running,
-        companion_path.exists(),
-    )?;
+    finish(home, options, &previous, &generation, &running)?;
     Ok(0)
 }
 
@@ -2034,7 +1758,6 @@ fn finish(
     rollback: &Path,
     generation: &str,
     expect: &str,
-    companion_exists: bool,
 ) -> Result<()> {
     if options.no_restart {
         println!("restart\tskipped");
@@ -2068,7 +1791,7 @@ fn finish(
     };
     let supervised = rollback.exists();
     if restart_must_detach(cfg!(target_os = "macos"), |key| std::env::var(key).ok()) {
-        let _ = (install_options, companion_exists);
+        let _ = install_options;
         let (pid, log) = spawn_detached_restart(home, &managed, std::process::id())?;
         println!(
             "restart\thanded to process {pid}, which outlives this one because this update runs \
@@ -2076,13 +1799,7 @@ fn finish(
             log.display()
         );
     } else {
-        crate::service::install_at_for_update(
-            home,
-            &managed,
-            install_options,
-            companion_exists,
-            supervised,
-        )?;
+        crate::service::install_at_for_update(home, &managed, install_options, supervised)?;
     }
     schedule_supervisor(home, rollback, generation, expect)?;
     if supervised {
@@ -2103,55 +1820,14 @@ mod tests {
     /// An install that would change no bytes must not restart anything: the
     /// macOS supervisor cannot tell it from an install that never began.
     #[test]
-    fn a_release_identical_to_the_installed_pair_installs_nothing() -> Result<()> {
+    fn a_release_identical_to_the_installed_binary_installs_nothing() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let fabric = dir.path().join("fabric");
-        let companion = dir.path().join("fabric-sync");
         std::fs::write(&fabric, b"fabric 1")?;
-        std::fs::write(&companion, b"sync 1")?;
-        let release = |fabric: &[u8], sync: Option<&[u8]>| ReleaseBinaries {
-            fabric: fabric.to_vec(),
-            fabric_sync: sync.map(<[u8]>::to_vec),
-        };
-
-        assert!(release_matches_installed(
-            &release(b"fabric 1", Some(b"sync 1")),
-            &fabric,
-            &companion
-        ));
-        assert!(!release_matches_installed(
-            &release(b"fabric 2", Some(b"sync 1")),
-            &fabric,
-            &companion
-        ));
-        assert!(!release_matches_installed(
-            &release(b"fabric 1", Some(b"sync 2")),
-            &fabric,
-            &companion
-        ));
-        // A fabric-only release removes the installed companion: a change.
-        assert!(!release_matches_installed(
-            &release(b"fabric 1", None),
-            &fabric,
-            &companion
-        ));
-        std::fs::remove_file(&companion)?;
-        assert!(release_matches_installed(
-            &release(b"fabric 1", None),
-            &fabric,
-            &companion
-        ));
-        assert!(!release_matches_installed(
-            &release(b"fabric 1", Some(b"sync 1")),
-            &fabric,
-            &companion
-        ));
+        assert!(release_matches_installed(b"fabric 1", &fabric));
+        assert!(!release_matches_installed(b"fabric 2", &fabric));
         std::fs::remove_file(&fabric)?;
-        assert!(!release_matches_installed(
-            &release(b"fabric 1", None),
-            &fabric,
-            &companion
-        ));
+        assert!(!release_matches_installed(b"fabric 1", &fabric));
         Ok(())
     }
 
@@ -2664,22 +2340,18 @@ mod tests {
     }
 
     #[test]
-    fn a_release_archive_yields_the_matched_pair() {
+    fn an_older_paired_release_archive_yields_only_fabric() {
         let archive = make_archive(&[
             ("fabric", b"daemon ELF-ish"),
             ("fabric-sync", b"companion ELF-ish"),
         ]);
-        let binaries = extract_release_binaries(&archive).unwrap();
-        assert_eq!(binaries.fabric, b"daemon ELF-ish");
-        assert_eq!(binaries.fabric_sync.unwrap(), b"companion ELF-ish");
+        assert_eq!(extract_release_binary(&archive).unwrap(), b"daemon ELF-ish");
     }
 
     #[test]
     fn a_fabric_only_release_archive_is_accepted() {
         let archive = make_archive(&[("fabric", b"daemon ELF-ish")]);
-        let binaries = extract_release_binaries(&archive).unwrap();
-        assert_eq!(binaries.fabric, b"daemon ELF-ish");
-        assert!(binaries.fabric_sync.is_none());
+        assert_eq!(extract_release_binary(&archive).unwrap(), b"daemon ELF-ish");
     }
 
     /// Write a tar header by hand so the stored name is EXACTLY what we say.
@@ -2741,7 +2413,7 @@ mod tests {
         );
 
         assert!(
-            extract_release_binaries(&archive).is_err(),
+            extract_release_binary(&archive).is_err(),
             "./fabric is not the member name a fabric release has"
         );
     }
@@ -2754,15 +2426,15 @@ mod tests {
             ("install.sh", b"rm -rf /"),
         ]);
         assert!(
-            extract_release_binaries(&archive).is_err(),
-            "a release holds two members; a third one is somebody else's archive"
+            extract_release_binary(&archive).is_err(),
+            "an older release holds two members; a third one is somebody else's archive"
         );
     }
 
     #[test]
     fn an_archive_without_fabric_is_refused() {
         let archive = make_archive(&[("fabric", b"ELF-ish"), ("something-else", b"nope")]);
-        assert!(extract_release_binaries(&archive).is_err());
+        assert!(extract_release_binary(&archive).is_err());
     }
 
     #[test]
@@ -2826,16 +2498,11 @@ mod tests {
     }
 
     #[test]
-    fn the_release_workflow_packages_both_reader_shapes() {
+    fn the_release_workflow_packages_only_fabric() {
         let workflow = include_str!("../.github/workflows/release.yml");
-        assert!(workflow.contains("release/fabric-sync\" dist/package/fabric-sync"));
-        assert!(workflow.contains("-C dist/package fabric fabric-sync"));
-        assert!(workflow.contains("$'fabric\\nfabric-sync'"));
-        assert!(workflow.contains("fabric-only-${{ matrix.target }}.tar.gz"));
         assert!(workflow.contains("-C dist/package fabric\n"));
-        assert!(workflow.contains("[[ \"$single_members\" != \"fabric\" ]]"));
-        assert!(workflow.contains("for artifact in \"$archive\" \"$single_archive\""));
-        assert!(workflow.contains("\"$artifact\" > \"$artifact.sha256\""));
+        assert!(workflow.contains("[[ \"$members\" != \"fabric\" ]]"));
+        assert!(!workflow.contains("fabric-sync"));
     }
 }
 
@@ -2913,109 +2580,21 @@ mod io_tests {
     }
 
     #[test]
-    fn one_stamp_stages_and_preserves_a_matched_pair() {
+    fn supervision_is_armed_before_the_binary_is_replaced() {
         let dir = tempfile::tempdir().unwrap();
         let fabric = dir.path().join("fabric");
-        let companion = dir.path().join("fabric-sync");
         std::fs::write(&fabric, b"old daemon").unwrap();
-        std::fs::write(&companion, b"old companion").unwrap();
-
-        let staged_fabric = stage_binary(&fabric, b"new daemon", "pair").unwrap();
-        let staged_companion = stage_binary(&companion, b"new companion", "pair").unwrap();
-        assert_ne!(staged_fabric, staged_companion);
-        let rollback = commit_staged(&staged_fabric, &fabric, "pair").unwrap();
-        let companion_rollback = commit_staged(&staged_companion, &companion, "pair").unwrap();
-
-        assert_eq!(std::fs::read(&rollback).unwrap(), b"old daemon");
-        assert_eq!(
-            companion_rollback_path(&rollback).unwrap(),
-            companion_rollback
-        );
-        assert_eq!(
-            std::fs::read(&companion_rollback).unwrap(),
-            b"old companion"
-        );
-    }
-
-    #[test]
-    fn supervision_is_armed_before_the_first_pair_rename() {
-        let dir = tempfile::tempdir().unwrap();
-        let fabric = dir.path().join("fabric");
-        let companion = dir.path().join("fabric-sync");
-        std::fs::write(&fabric, b"old daemon").unwrap();
-        std::fs::write(&companion, b"old companion").unwrap();
         let staged = stage_binary(&fabric, b"new daemon", "ordered").unwrap();
-        let staged_companion = stage_binary(&companion, b"new companion", "ordered").unwrap();
 
-        let (rollback, companion_rollback) = commit_staged_pair(
-            &staged,
-            &fabric,
-            &staged_companion,
-            &companion,
-            "ordered",
-            |rollback, companion_rollback| {
-                assert_eq!(std::fs::read(&fabric)?, b"old daemon");
-                assert_eq!(std::fs::read(&companion)?, b"old companion");
-                assert_eq!(std::fs::read(rollback)?, b"old daemon");
-                assert_eq!(std::fs::read(companion_rollback)?, b"old companion");
-                Ok(())
-            },
-        )
+        let rollback = commit_staged_supervised(&staged, &fabric, "ordered", |rollback| {
+            assert_eq!(std::fs::read(&fabric)?, b"old daemon");
+            assert_eq!(std::fs::read(rollback)?, b"old daemon");
+            Ok(())
+        })
         .unwrap();
 
         assert_eq!(std::fs::read(&fabric).unwrap(), b"new daemon");
-        assert_eq!(std::fs::read(&companion).unwrap(), b"new companion");
         assert_eq!(std::fs::read(rollback).unwrap(), b"old daemon");
-        assert_eq!(std::fs::read(companion_rollback).unwrap(), b"old companion");
-    }
-
-    #[test]
-    fn a_fabric_only_release_removes_the_companion_and_keeps_pair_rollback() {
-        let dir = tempfile::tempdir().unwrap();
-        let fabric = dir.path().join("fabric");
-        let companion = dir.path().join("fabric-sync");
-        std::fs::write(&fabric, b"old daemon").unwrap();
-        std::fs::write(&companion, b"old companion").unwrap();
-        let staged = stage_binary(&fabric, b"new daemon", "single").unwrap();
-
-        let (rollback, companion_rollback) = commit_staged_single(
-            &staged,
-            &fabric,
-            &companion,
-            "single",
-            |rollback, companion_rollback| {
-                assert_eq!(std::fs::read(rollback)?, b"old daemon");
-                assert_eq!(std::fs::read(companion_rollback)?, b"old companion");
-                Ok(())
-            },
-        )
-        .unwrap();
-
-        assert_eq!(std::fs::read(&fabric).unwrap(), b"new daemon");
-        assert!(!companion.exists());
-        assert_eq!(std::fs::read(rollback).unwrap(), b"old daemon");
-        assert_eq!(std::fs::read(companion_rollback).unwrap(), b"old companion");
-    }
-
-    /// Nothing partial may survive a run. A leftover `.fabric-incoming-*` beside
-    /// the binary would be a half-written binary sitting in the install
-    /// directory, which is the sort of thing somebody later runs by mistake.
-    #[test]
-    fn installing_leaves_no_temporary_files_behind() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("fabric");
-        std::fs::write(&path, b"old").unwrap();
-        install_binary(&path, b"new", "stamp").unwrap();
-
-        let leftovers: Vec<String> = std::fs::read_dir(dir.path())
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-            .filter(|name| name.starts_with(".fabric-"))
-            .collect();
-        assert!(
-            leftovers.is_empty(),
-            "temporary files were left: {leftovers:?}"
-        );
     }
 
     #[test]
@@ -3048,91 +2627,61 @@ mod supervisor_tests {
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
 
-    const REAL_PAIR_WORKER: &str = "FABRIC_REAL_PAIR_ROLLBACK_WORKER";
-    const REAL_PAIR_INSTALLED: &str = "FABRIC_REAL_PAIR_INSTALLED";
-    const REAL_PAIR_ROLLBACK: &str = "FABRIC_REAL_PAIR_ROLLBACK";
+    const REAL_ROLLBACK_WORKER: &str = "FABRIC_REAL_ROLLBACK_WORKER";
+    const REAL_INSTALLED: &str = "FABRIC_REAL_INSTALLED";
+    const REAL_ROLLBACK: &str = "FABRIC_REAL_ROLLBACK";
 
     fn executable(path: &Path, body: &str) {
         std::fs::write(path, body).unwrap();
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    fn run_real_pair_worker() -> bool {
-        if std::env::var_os(REAL_PAIR_WORKER).is_none() {
+    fn run_real_rollback_worker() -> bool {
+        if std::env::var_os(REAL_ROLLBACK_WORKER).is_none() {
             return false;
         }
-        let installed = PathBuf::from(std::env::var_os(REAL_PAIR_INSTALLED).unwrap());
-        let rollback = PathBuf::from(std::env::var_os(REAL_PAIR_ROLLBACK).unwrap());
-        let companion = companion_binary_path(&installed).unwrap();
-        let companion_rollback = companion_rollback_path(&rollback).unwrap();
+        let installed = PathBuf::from(std::env::var_os(REAL_INSTALLED).unwrap());
+        let rollback = PathBuf::from(std::env::var_os(REAL_ROLLBACK).unwrap());
 
         assert_ne!(
             std::fs::read(&installed).unwrap(),
             std::fs::read(&rollback).unwrap()
         );
-        assert_ne!(
-            std::fs::read(&companion).unwrap(),
-            std::fs::read(&companion_rollback).unwrap()
-        );
-        let companion_restored = restore_rollback_machine(
-            &installed,
-            &rollback,
-            |exists| {
-                assert!(exists, "the supervisor did not find the companion rollback");
-                Ok(())
-            },
-            |path, exists| {
-                assert_eq!(path, installed);
-                assert!(exists, "the supervisor would restore only fabric");
-                Ok(())
-            },
-        )
+        restore_rollback_machine(&installed, &rollback, |path| {
+            assert_eq!(path, installed);
+            Ok(())
+        })
         .unwrap();
 
-        assert!(companion_restored);
         assert_eq!(
             std::fs::read(&installed).unwrap(),
             std::fs::read(&rollback).unwrap()
-        );
-        assert_eq!(
-            std::fs::read(&companion).unwrap(),
-            std::fs::read(&companion_rollback).unwrap()
         );
         true
     }
 
-    fn real_pair_fixture(dir: &Path, test_name: &str) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+    fn real_rollback_fixture(dir: &Path, test_name: &str) -> (PathBuf, PathBuf) {
         let installed = dir.join("fabric");
-        let companion = dir.join("fabric-sync");
         let rollback = dir.join("fabric.rollback-real");
-        let companion_rollback = dir.join("fabric-sync.rollback-real");
         executable(
             &installed,
             "#!/bin/sh\n# broken candidate fabric\nexit 99\n",
-        );
-        executable(
-            &companion,
-            "#!/bin/sh\n# broken candidate fabric-sync\nexit 98\n",
-        );
-        executable(
-            &companion_rollback,
-            "#!/bin/sh\n# known-good fabric-sync\nexit 0\n",
         );
         let test_exe = std::env::current_exe().unwrap();
         executable(
             &rollback,
             &format!(
                 "#!/bin/sh\n{}=1 \\\n{}='{}' \\\n{}='{}' \\\nexec '{}' --exact '{}' --ignored --nocapture\n",
-                REAL_PAIR_WORKER,
-                REAL_PAIR_INSTALLED,
+                REAL_ROLLBACK_WORKER,
+                REAL_INSTALLED,
                 installed.display(),
-                REAL_PAIR_ROLLBACK,
+                REAL_ROLLBACK,
                 rollback.display(),
                 test_exe.display(),
                 test_name,
             ),
         );
-        (installed, companion, rollback, companion_rollback)
+        (installed, rollback)
     }
 
     fn run_macos_wrapper(
@@ -3272,92 +2821,38 @@ mod supervisor_tests {
     }
 
     #[test]
-    fn an_older_fabric_only_supervisor_restores_a_broken_first_pair() {
+    fn a_rollback_restores_the_prior_binary_before_its_service() {
         let dir = tempfile::tempdir().unwrap();
         let installed = dir.path().join("fabric");
-        let companion = dir.path().join("fabric-sync");
         let rollback = dir.path().join("fabric.rollback-release-a");
-        executable(&installed, "#!/bin/sh\n# broken paired fabric\nexit 99\n");
-        executable(&companion, "#!/bin/sh\n# new companion\nexit 99\n");
+        executable(&installed, "#!/bin/sh\n# broken fabric\nexit 99\n");
         executable(&rollback, "#!/bin/sh\n# proven Release A fabric\nexit 0\n");
         let expected = std::fs::read(&rollback).unwrap();
         let home = crate::config::FabricHome::new(dir.path().join("home"));
         let main_definition = dir.path().join("fabric.service");
-        let companion_definition = dir.path().join("fabric-sync.service");
         std::fs::write(&main_definition, b"new-only main arguments").unwrap();
-        std::fs::write(&companion_definition, b"new companion service").unwrap();
-        let actions = std::cell::RefCell::new(Vec::new());
 
-        let companion_restored = restore_rollback_machine(
-            &installed,
-            &rollback,
-            |companion_exists| {
-                assert!(!companion_exists, "Release A unexpectedly had a companion");
-                std::fs::remove_file(&companion_definition)?;
-                actions.borrow_mut().push("companion stopped and removed");
-                Ok(())
-            },
-            |restored, companion_exists| {
-                let spec =
-                    crate::service::ServiceSpec::new(restored, home.root(), false, false, None)?;
-                let systemd =
-                    crate::service::rollback_systemd_definitions(&spec, companion_exists)?;
-                let launchd =
-                    crate::service::rollback_launchd_definitions(&home, &spec, companion_exists)?;
-                assert!(systemd.companion.is_none());
-                assert!(launchd.companion.is_none());
-                std::fs::write(&main_definition, systemd.main)?;
-                actions.borrow_mut().push("old main service restored");
-                Ok(())
-            },
-        )
+        restore_rollback_machine(&installed, &rollback, |restored| {
+            assert_eq!(
+                std::fs::read(restored)?,
+                expected,
+                "the service was restored before the binary"
+            );
+            let spec = crate::service::ServiceSpec::new(restored, home.root(), false, false, None)?;
+            std::fs::write(
+                &main_definition,
+                crate::service::render_systemd_user_unit(&spec),
+            )?;
+            Ok(())
+        })
         .unwrap();
 
-        assert!(!companion_restored);
         assert_eq!(std::fs::read(&installed).unwrap(), expected);
-        assert!(
-            !companion.exists(),
-            "the new companion binary survived rollback"
-        );
-        assert!(
-            !companion_definition.exists(),
-            "the new companion service survived rollback"
-        );
         assert!(
             std::fs::read_to_string(&main_definition)
                 .unwrap()
                 .contains(&installed.display().to_string()),
             "the old reader did not restore its main service definition"
-        );
-        assert_eq!(
-            actions.into_inner(),
-            ["companion stopped and removed", "old main service restored"]
-        );
-    }
-
-    #[test]
-    fn a_pair_rollback_restores_both_matching_members() {
-        let dir = tempfile::tempdir().unwrap();
-        let installed = dir.path().join("fabric");
-        let companion = dir.path().join("fabric-sync");
-        let rollback = dir.path().join("fabric.rollback-old-pair");
-        let companion_rollback = dir.path().join("fabric-sync.rollback-old-pair");
-        executable(&installed, "#!/bin/sh\n# broken main\nexit 99\n");
-        executable(&companion, "#!/bin/sh\n# broken companion\nexit 99\n");
-        executable(&rollback, "#!/bin/sh\n# old main\nexit 0\n");
-        executable(&companion_rollback, "#!/bin/sh\n# old companion\nexit 0\n");
-
-        let companion_restored =
-            restore_rollback_machine(&installed, &rollback, |_| Ok(()), |_, _| Ok(())).unwrap();
-
-        assert!(companion_restored);
-        assert_eq!(
-            std::fs::read(&installed).unwrap(),
-            std::fs::read(&rollback).unwrap()
-        );
-        assert_eq!(
-            std::fs::read(&companion).unwrap(),
-            std::fs::read(&companion_rollback).unwrap()
         );
     }
 
@@ -3550,7 +3045,7 @@ mod supervisor_tests {
     #[test]
     #[ignore = "uses the live user launchd domain"]
     fn a_real_launchd_supervisor_rolls_back_and_removes_its_job() {
-        if run_real_pair_worker() {
+        if run_real_rollback_worker() {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
@@ -3561,7 +3056,7 @@ mod supervisor_tests {
             b"generation-1\n",
         )
         .unwrap();
-        let (installed, companion, rollback, companion_rollback) = real_pair_fixture(
+        let (installed, rollback) = real_rollback_fixture(
             dir.path(),
             "update::supervisor_tests::a_real_launchd_supervisor_rolls_back_and_removes_its_job",
         );
@@ -3595,7 +3090,6 @@ mod supervisor_tests {
             if !loaded
                 && !spec.plist.exists()
                 && std::fs::read(&installed).unwrap() == std::fs::read(&rollback).unwrap()
-                && std::fs::read(&companion).unwrap() == std::fs::read(&companion_rollback).unwrap()
             {
                 removed = true;
                 break;
@@ -3609,7 +3103,7 @@ mod supervisor_tests {
         }
         assert!(
             removed,
-            "the real launchd job did not restore both members and remove itself"
+            "the real launchd job did not restore the binary and remove itself"
         );
     }
 
@@ -3619,11 +3113,11 @@ mod supervisor_tests {
     #[test]
     #[ignore = "uses the live user systemd manager"]
     fn a_real_systemd_supervisor_rolls_back_and_removes_its_jobs() {
-        if run_real_pair_worker() {
+        if run_real_rollback_worker() {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
-        let (installed, companion, rollback, companion_rollback) = real_pair_fixture(
+        let (installed, rollback) = real_rollback_fixture(
             dir.path(),
             "update::supervisor_tests::a_real_systemd_supervisor_rolls_back_and_removes_its_jobs",
         );
@@ -3670,7 +3164,6 @@ mod supervisor_tests {
             if !service_loaded
                 && !timer_loaded
                 && std::fs::read(&installed).unwrap() == std::fs::read(&rollback).unwrap()
-                && std::fs::read(&companion).unwrap() == std::fs::read(&companion_rollback).unwrap()
             {
                 removed = true;
                 break;
@@ -3689,7 +3182,7 @@ mod supervisor_tests {
         }
         assert!(
             removed,
-            "the real systemd jobs did not restore both members and remove themselves"
+            "the real systemd jobs did not restore the binary and remove themselves"
         );
     }
 }

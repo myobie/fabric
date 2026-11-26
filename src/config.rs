@@ -52,15 +52,6 @@ pub const DEFAULT_SERVER_SESSION_DETACHED_TTL_SECS: u64 = 15 * 60;
 
 pub use fabric_config::FabricHome;
 
-/// A sync entry may name a trusted peer by its local name or its full id.
-impl fabric_config::sync::config::KnownPeers for PeerBook {
-    fn knows(&self, selector: &str) -> bool {
-        self.peers()
-            .iter()
-            .any(|peer| peer.name.as_deref() == Some(selector) || peer.id.to_string() == selector)
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct IdentityFile {
     secret_key: SecretKey,
@@ -139,13 +130,13 @@ pub struct Peer {
     #[serde(default, skip_serializing_if = "is_false")]
     pub roaming: bool,
     /// This machine may dial the peer, and the peer may never use anything
-    /// here: no service, no exposure, no sync, no file transfer, and it is not
+    /// here: no service, no exposure, no file transfer, and it is not
     /// let in as an inbound connection at all.
     ///
     /// For a host that runs code this machine does not trust, such as a CI
     /// runner. Fabric enforces it where grants are decided, so it holds
-    /// whatever `allow` says, and whatever a later `fabric add`, `fabric join`
-    /// or hand edit writes there. A saved file always carries `allow = []` for
+    /// whatever `allow` says, and whatever a later `fabric add` or hand edit
+    /// writes there. A saved file always carries `allow = []` for
     /// such a peer, so a rolled-back build that has never heard of this field
     /// grants it nothing either.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -160,7 +151,7 @@ pub struct Peer {
     #[serde(default, skip_serializing_if = "is_false")]
     pub inbound_only: bool,
     /// Which services this peer may reach, by the NAME a person types:
-    /// `shell`, `exec`, `sync`, `echo`, or any exposed protocol such as `web`.
+    /// `shell`, `exec`, `echo`, `send-file`, or any exposed protocol such as `web`.
     ///
     /// NAMES A SERVICE, NOT A PORT, and that is deliberate. Fabric publishes
     /// named services; the port is a detail of the exposing side that never
@@ -498,7 +489,7 @@ impl PeerBook {
 # roaming  whether this peer is expected to disconnect and return. Defaults
 #        to false. An absent roaming peer is away, not failed.
 # dial_only  this machine may dial the peer, and the peer may never use
-#        anything here: no service, no sync, no files, and no inbound
+#        anything here: no service, no files, and no inbound
 #        connection at all. For a host that runs code you do not trust, such
 #        as a CI runner. Whatever allow says, it grants such a peer nothing,
 #        and fabric keeps allow = [] beside it. Set it with `fabric add --dial-only`;
@@ -509,7 +500,7 @@ impl PeerBook {
 #        The opposite of dial_only; the two cannot be combined. Set it with
 #        `fabric add --inbound-only`; undo it by removing the peer.
 # allow  which services this peer may reach, by the name a person types:
-#        shell, exec, sync, echo, or any protocol you expose such as web.
+#        shell, exec, echo, send-file, or any protocol you expose such as web.
 #        Fabric is an allow list. Anything unlisted is refused, including a
 #        service you expose later. Omit this field to grant no services.
 #
@@ -2272,25 +2263,6 @@ mod tests {
                 service: "shell".into()
             })
         );
-    }
-
-    /// The refusing side's sentence and the dialling side's matcher have to
-    /// agree, or a refusal reads as a network fault and a person waits forever
-    /// for weather that is actually a chore.
-    #[test]
-    fn a_sync_selector_names_a_trusted_peer_by_name_or_full_id() {
-        use fabric_config::sync::config::KnownPeers;
-        let mut peers = PeerBook::default();
-        let id = SecretKey::generate().public();
-        peers.add(id, Some("desk".into()), None);
-        assert!(peers.knows("desk"));
-        assert!(peers.knows(&id.to_string()));
-        assert!(!peers.knows("laptop"));
-        assert!(
-            !peers.knows(&id.to_string()[..8]),
-            "a short id is not a selector"
-        );
-        assert!(!PeerBook::default().knows("desk"));
     }
 
     #[test]

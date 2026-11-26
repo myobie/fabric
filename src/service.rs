@@ -14,9 +14,13 @@ use crate::config::{FabricConfig, FabricHome};
 /// platform. A Linux-only string cannot be tested from a Mac, and this is the
 /// exact shape whose regression takes a remote machine down.
 const SERVICE_NAME: &str = "fabric.service";
-const SYNC_SERVICE_NAME: &str = "fabric-sync.service";
+/// The file-sync companion's service, from releases that shipped one. Install
+/// and uninstall remove it if it is still there.
+#[cfg(target_os = "linux")]
+const LEGACY_SYNC_SERVICE_NAME: &str = "fabric-sync.service";
 const LAUNCHD_LABEL: &str = "com.compoundingtech.fabric";
-const LAUNCHD_SYNC_LABEL: &str = "com.compoundingtech.fabric-sync";
+#[cfg(target_os = "macos")]
+const LEGACY_LAUNCHD_SYNC_LABEL: &str = "com.compoundingtech.fabric-sync";
 /// How long to wait for launchd to fully unload a booted-out service before
 /// bootstrapping the same label again — bootout is async, and bootstrapping a
 /// still-loaded label races into "Bootstrap failed: 5: Input/output error".
@@ -53,40 +57,6 @@ pub struct ServiceSpec {
     app_dir: Option<PathBuf>,
 }
 
-#[cfg(any(target_os = "linux", test))]
-#[derive(Debug)]
-pub(crate) struct RollbackServiceDefinitions {
-    pub main: String,
-    pub companion: Option<String>,
-}
-
-#[cfg(any(target_os = "linux", test))]
-pub(crate) fn rollback_systemd_definitions(
-    spec: &ServiceSpec,
-    companion_exists: bool,
-) -> Result<RollbackServiceDefinitions> {
-    Ok(RollbackServiceDefinitions {
-        main: render_systemd_user_unit(spec),
-        companion: companion_exists
-            .then(|| render_systemd_sync_user_unit(spec))
-            .transpose()?,
-    })
-}
-
-#[cfg(test)]
-pub(crate) fn rollback_launchd_definitions(
-    home: &FabricHome,
-    spec: &ServiceSpec,
-    companion_exists: bool,
-) -> Result<RollbackServiceDefinitions> {
-    Ok(RollbackServiceDefinitions {
-        main: render_launch_agent_plist(home, spec)?,
-        companion: companion_exists
-            .then(|| render_launch_sync_agent_plist(home, spec))
-            .transpose()?,
-    })
-}
-
 impl ServiceSpec {
     pub fn new(
         exe: impl Into<PathBuf>,
@@ -117,10 +87,6 @@ impl ServiceSpec {
         self.app_dir.as_ref().map(|dir| dir.join("fabric"))
     }
 
-    fn sync_program(&self) -> Option<PathBuf> {
-        self.app_dir.as_ref().map(|dir| dir.join("fabric-sync"))
-    }
-
     fn current(
         home: &FabricHome,
         allow_shell: bool,
@@ -138,23 +104,6 @@ impl ServiceSpec {
             self.home.display().to_string(),
             "daemon".to_string(),
         ]
-    }
-
-    fn sync_exe(&self) -> Result<PathBuf> {
-        let dir = self
-            .exe
-            .parent()
-            .context("the fabric executable has no parent directory")?;
-        Ok(dir.join("fabric-sync"))
-    }
-
-    fn sync_program_arguments(&self) -> Result<Vec<String>> {
-        Ok(vec![
-            self.sync_exe()?.display().to_string(),
-            "--home".to_string(),
-            self.home.display().to_string(),
-            "--standby".to_string(),
-        ])
     }
 }
 
@@ -203,14 +152,13 @@ fn control_socket_state(
 /// That is the same trap as installing at `command -v fabric`, entered from the
 /// other side.
 pub fn install_at(home: &FabricHome, exe: &Path, options: ServiceInstallOptions) -> Result<()> {
-    install_at_with_verification(home, exe, options, InstallVerification::Immediate, true)
+    install_at_with_verification(home, exe, options, InstallVerification::Immediate)
 }
 
 pub(crate) fn install_at_for_update(
     home: &FabricHome,
     exe: &Path,
     options: ServiceInstallOptions,
-    companion_exists: bool,
     detached_supervisor: bool,
 ) -> Result<()> {
     let verification = if detached_supervisor {
@@ -218,7 +166,7 @@ pub(crate) fn install_at_for_update(
     } else {
         InstallVerification::Immediate
     };
-    install_at_with_verification(home, exe, options, verification, companion_exists)
+    install_at_with_verification(home, exe, options, verification)
 }
 
 fn install_at_with_verification(
@@ -226,7 +174,6 @@ fn install_at_with_verification(
     exe: &Path,
     options: ServiceInstallOptions,
     verification: InstallVerification,
-    companion_exists: bool,
 ) -> Result<()> {
     // The managed OS-service is a PROD-only concept, under a single global label.
     // Installing it against a dev/custom home would register a SECOND service on
@@ -253,14 +200,11 @@ fn install_at_with_verification(
     let macos_signing_identity =
         resolve_macos_signing_identity(home, options.macos_signing_identity)?;
     let spec = ServiceSpec::new(exe, home.root(), false, false, memory_max_mb)?;
-    if companion_exists {
-        require_sync_companion(&spec)?;
-    }
     match ServiceManager::current()? {
         #[cfg(target_os = "linux")]
         ServiceManager::SystemdUser => {
             let _ = macos_signing_identity;
-            install_systemd_user(&spec, companion_exists)?;
+            install_systemd_user(&spec)?;
         }
         #[cfg(target_os = "macos")]
         ServiceManager::LaunchdUser => {
@@ -269,16 +213,10 @@ fn install_at_with_verification(
             if !launchd_domain_available(&domain) {
                 bail!("{}", launchd_domain_unavailable_message(&domain));
             }
-            let app_dir =
-                prepare_macos_app(&spec, companion_exists, macos_signing_identity.as_deref())?;
+            let app_dir = prepare_macos_app(&spec, macos_signing_identity.as_deref())?;
             let spec = spec.running_app(app_dir);
-            if !companion_exists {
-                remove_launchd_sync_for_rollback()?;
-            }
+            remove_legacy_launchd_sync();
             install_launchd_user(home, &spec)?;
-            if companion_exists {
-                install_launchd_sync_user(home, &spec)?;
-            }
         }
     }
 
@@ -319,54 +257,26 @@ fn install_at_with_verification(
     Ok(())
 }
 
-/// Stop and remove a companion service that does not exist in the rollback
-/// target. A running process may still hold the replaced executable inode, so
-/// this step proves that the new companion no longer owns machine state.
-pub(crate) fn prepare_update_rollback(companion_will_exist: bool) -> Result<()> {
-    if companion_will_exist {
-        return Ok(());
-    }
-    match ServiceManager::current()? {
-        #[cfg(target_os = "linux")]
-        ServiceManager::SystemdUser => remove_systemd_sync_for_rollback(),
-        #[cfg(target_os = "macos")]
-        ServiceManager::LaunchdUser => remove_launchd_sync_for_rollback(),
-    }
-}
-
 /// Restore the native service definitions with the known-good reader.
 ///
 /// The new release may have changed these files. Re-rendering them from the
 /// rollback binary keeps the service-manager contract matched to the restored
-/// executable. The companion is installed only when the rollback set has one.
-pub(crate) fn restore_after_update_rollback(
-    home: &FabricHome,
-    exe: &Path,
-    companion_exists: bool,
-) -> Result<()> {
+/// executable.
+pub(crate) fn restore_after_update_rollback(home: &FabricHome, exe: &Path) -> Result<()> {
     home.prepare()?;
     let memory_max_mb = resolve_memory_max_mb(home, None)?;
     let spec = ServiceSpec::new(exe, home.root(), false, false, memory_max_mb)?;
-    if companion_exists {
-        require_sync_companion(&spec)?;
-    }
     match ServiceManager::current()? {
         #[cfg(target_os = "linux")]
-        ServiceManager::SystemdUser => {
-            restore_systemd_after_update_rollback(&spec, companion_exists)
-        }
+        ServiceManager::SystemdUser => restore_systemd_after_update_rollback(&spec),
         #[cfg(target_os = "macos")]
         ServiceManager::LaunchdUser => {
             // The known-good binary is back in place, so the app mirrors it
             // again. Its signature still satisfies every grant macOS holds.
             let identity = resolve_macos_signing_identity(home, None)?;
-            let app_dir = prepare_macos_app(&spec, companion_exists, identity.as_deref())?;
+            let app_dir = prepare_macos_app(&spec, identity.as_deref())?;
             let spec = spec.running_app(app_dir);
-            install_launchd_user(home, &spec)?;
-            if companion_exists {
-                install_launchd_sync_user(home, &spec)?;
-            }
-            Ok(())
+            install_launchd_user(home, &spec)
         }
     }
 }
@@ -374,29 +284,9 @@ pub(crate) fn restore_after_update_rollback(
 /// Build or refresh the signed app for `spec`'s binaries. `None` means the
 /// service runs the installed binaries directly.
 #[cfg(target_os = "macos")]
-fn prepare_macos_app(
-    spec: &ServiceSpec,
-    companion_exists: bool,
-    identity: Option<&str>,
-) -> Result<Option<PathBuf>> {
+fn prepare_macos_app(spec: &ServiceSpec, identity: Option<&str>) -> Result<Option<PathBuf>> {
     let bundle = crate::macos_app::bundle_path(&home_dir()?);
-    Ok(crate::macos_app::prepare(
-        &bundle,
-        &spec.exe,
-        companion_exists,
-        identity,
-    ))
-}
-
-fn require_sync_companion(spec: &ServiceSpec) -> Result<PathBuf> {
-    let sync_exe = spec.sync_exe()?;
-    if !sync_exe.is_file() {
-        bail!(
-            "the managed fabric binary has no fabric-sync companion at {}",
-            sync_exe.display()
-        );
-    }
-    Ok(sync_exe)
+    Ok(crate::macos_app::prepare(&bundle, &spec.exe, identity))
 }
 
 /// Poll the daemon's control socket until it accepts, or the deadline passes.
@@ -420,28 +310,13 @@ pub(crate) fn wait_for_control_socket(home: &FabricHome, timeout: Duration) -> b
 pub fn status() -> Result<()> {
     match ServiceManager::current()? {
         #[cfg(target_os = "linux")]
-        ServiceManager::SystemdUser => {
-            println!("daemon service");
-            let daemon = run_command(
-                "systemctl",
-                &["--user", "status", SERVICE_NAME, "--no-pager"],
-            );
-            println!("sync companion service");
-            let sync = run_command(
-                "systemctl",
-                &["--user", "status", SYNC_SERVICE_NAME, "--no-pager"],
-            );
-            daemon.and(sync)
-        }
+        ServiceManager::SystemdUser => run_command(
+            "systemctl",
+            &["--user", "status", SERVICE_NAME, "--no-pager"],
+        ),
         #[cfg(target_os = "macos")]
         ServiceManager::LaunchdUser => {
-            let target = launchd_service_target();
-            let sync_target = launchd_sync_service_target();
-            println!("daemon service");
-            let daemon = run_command("launchctl", &["print", &target]);
-            println!("sync companion service");
-            let sync = run_command("launchctl", &["print", &sync_target]);
-            daemon.and(sync)
+            run_command("launchctl", &["print", &launchd_service_target()])
         }
     }
 }
@@ -468,8 +343,8 @@ pub fn uninstall() -> Result<()> {
 /// No `--unit` name is passed on purpose. systemd names the transient unit
 /// itself, so two updates close together cannot collide on a name that already
 /// exists — which would fail the second one for a reason nobody would guess.
-fn systemd_restart_argv(companion_exists: bool) -> (&'static str, Vec<String>) {
-    let mut args = vec![
+fn systemd_restart_argv() -> (&'static str, Vec<String>) {
+    let args = vec![
         "--user".into(),
         // THE VERIFIER TRUSTS THIS DELAY, so systemd must honour it.
         //
@@ -492,9 +367,6 @@ fn systemd_restart_argv(companion_exists: bool) -> (&'static str, Vec<String>) {
         "restart".into(),
         SERVICE_NAME.into(),
     ];
-    if companion_exists {
-        args.push(SYNC_SERVICE_NAME.into());
-    }
     ("systemd-run", args)
 }
 
@@ -562,14 +434,6 @@ pub fn service_enablement() -> ServiceEnablement {
     }
 }
 
-/// Query whether the independently supervised sync companion starts on boot.
-pub fn sync_service_enablement() -> ServiceEnablement {
-    match ServiceManager::current() {
-        Ok(manager) => manager.sync_enablement(),
-        Err(_) => ServiceEnablement::Unknown,
-    }
-}
-
 /// Refuse the standalone restart helper when the native service owns this home.
 ///
 /// The helper starts an unmanaged daemon. If it stops a launchd- or
@@ -593,19 +457,14 @@ pub async fn restart_identity_service(home: &FabricHome) -> Result<bool> {
     if !home.is_default_state_root() {
         return Ok(false);
     }
-    match identity_service_enablement(false).await? {
+    match identity_service_enablement().await? {
         ServiceEnablement::NotInstalled => return Ok(false),
         ServiceEnablement::Unknown => bail!("cannot establish native service ownership"),
         ServiceEnablement::Enabled | ServiceEnablement::PresentNotEnabled => {}
     }
     #[cfg(target_os = "linux")]
     {
-        let companion = match identity_service_enablement(true).await? {
-            ServiceEnablement::NotInstalled => false,
-            ServiceEnablement::Unknown => bail!("cannot establish sync service ownership"),
-            _ => true,
-        };
-        let (program, args) = systemd_restart_argv(companion);
+        let (program, args) = systemd_restart_argv();
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let output = identity_service_output(program, &args, Duration::from_secs(15)).await?;
         if !output.status.success() {
@@ -653,35 +512,20 @@ async fn identity_service_output(
         .with_context(|| format!("run {program} for identity restart"))
 }
 
-async fn identity_service_enablement(sync: bool) -> Result<ServiceEnablement> {
+async fn identity_service_enablement() -> Result<ServiceEnablement> {
     #[cfg(target_os = "linux")]
     {
-        let path = if sync {
-            systemd_sync_user_unit_path()
-        } else {
-            systemd_user_unit_path()
-        };
-        let present = path.map(|path| path.exists()).unwrap_or(false);
-        let name = if sync {
-            SYNC_SERVICE_NAME
-        } else {
-            SERVICE_NAME
-        };
-        identity_systemd_enablement("systemctl", name, present).await
+        let present = systemd_user_unit_path()
+            .map(|path| path.exists())
+            .unwrap_or(false);
+        identity_systemd_enablement("systemctl", SERVICE_NAME, present).await
     }
     #[cfg(target_os = "macos")]
     {
-        let path = if sync {
-            launch_sync_agent_path()
-        } else {
-            launch_agent_path()
-        };
-        let present = path.map(|path| path.exists()).unwrap_or(false);
-        let target = if sync {
-            launchd_sync_service_target()
-        } else {
-            launchd_service_target()
-        };
+        let present = launch_agent_path()
+            .map(|path| path.exists())
+            .unwrap_or(false);
+        let target = launchd_service_target();
         let loaded =
             match identity_service_output("launchctl", &["print", &target], Duration::from_secs(5))
                 .await
@@ -882,188 +726,79 @@ impl ServiceManager {
             }
         }
     }
-
-    fn sync_enablement(&self) -> ServiceEnablement {
-        match self {
-            #[cfg(target_os = "linux")]
-            ServiceManager::SystemdUser => {
-                let present = systemd_sync_user_unit_path()
-                    .map(|path| path.exists())
-                    .unwrap_or(false);
-                let query = Command::new("systemctl")
-                    .args(["--user", "is-enabled", SYNC_SERVICE_NAME])
-                    .output();
-                let (ran, stdout) = match &query {
-                    Ok(output) => (true, String::from_utf8_lossy(&output.stdout).into_owned()),
-                    Err(_) => (false, String::new()),
-                };
-                interpret_systemd_is_enabled(present, ran, &stdout)
-            }
-            #[cfg(target_os = "macos")]
-            ServiceManager::LaunchdUser => {
-                let present = launch_sync_agent_path()
-                    .map(|path| path.exists())
-                    .unwrap_or(false);
-                let target = launchd_sync_service_target();
-                let loaded = Command::new("launchctl")
-                    .args(["print", &target])
-                    .output()
-                    .map(|output| output.status.success())
-                    .unwrap_or(false);
-                interpret_launchd(present, loaded)
-            }
-        }
-    }
 }
 
 #[cfg(target_os = "linux")]
-fn install_systemd_user(spec: &ServiceSpec, companion_exists: bool) -> Result<()> {
+fn install_systemd_user(spec: &ServiceSpec) -> Result<()> {
     let unit_path = systemd_user_unit_path()?;
-    let sync_unit_path = systemd_sync_user_unit_path()?;
-    if !companion_exists {
-        remove_systemd_sync_for_rollback()?;
-    }
+    remove_legacy_systemd_sync();
     if let Some(parent) = unit_path.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("failed to create {}", parent.display()))?;
     }
     fs::write(&unit_path, render_systemd_user_unit(spec))
         .with_context(|| format!("failed to write {}", unit_path.display()))?;
-    if companion_exists {
-        fs::write(&sync_unit_path, render_systemd_sync_user_unit(spec)?)
-            .with_context(|| format!("failed to write {}", sync_unit_path.display()))?;
-    }
 
     run_command("systemctl", &["--user", "daemon-reload"])?;
     run_command("systemctl", &["--user", "enable", SERVICE_NAME])?;
-    if companion_exists {
-        run_command("systemctl", &["--user", "enable", SYNC_SERVICE_NAME])?;
-    }
-    let (program, args) = systemd_restart_argv(companion_exists);
+    let (program, args) = systemd_restart_argv();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     run_command(program, &args)?;
     println!("unit\t{}", unit_path.display());
-    if companion_exists {
-        println!("sync-unit\t{}", sync_unit_path.display());
-    }
     // Say scheduled, because it is. Claiming a restart that has not happened yet
     // would make a failed start look like a successful install.
     println!("restart\tscheduled");
     Ok(())
 }
 
+/// Stop and remove the file-sync companion's unit left by an older release.
+/// Best effort: a leftover unit must not block installing the daemon.
 #[cfg(target_os = "linux")]
-fn remove_systemd_sync_for_rollback() -> Result<()> {
-    let stop = Command::new("systemctl")
-        .args(["--user", "stop", SYNC_SERVICE_NAME])
-        .output()
-        .context("failed to stop the fabric-sync service")?;
-    let active = Command::new("systemctl")
-        .args(["--user", "is-active", SYNC_SERVICE_NAME])
-        .output()
-        .context("failed to check the fabric-sync service")?;
-    let still_active = systemd_unit_is_active(
-        &String::from_utf8_lossy(&active.stdout),
-        &String::from_utf8_lossy(&active.stderr),
-    )?;
-    rollback_service_command_result(
-        "stop the fabric-sync service",
-        still_active,
-        &String::from_utf8_lossy(&stop.stderr),
-    )?;
-
-    let disable = Command::new("systemctl")
-        .args(["--user", "disable", SYNC_SERVICE_NAME])
-        .output()
-        .context("failed to disable the fabric-sync service")?;
-    let still_enabled = match ServiceManager::SystemdUser.sync_enablement() {
-        ServiceEnablement::Enabled => true,
-        ServiceEnablement::PresentNotEnabled | ServiceEnablement::NotInstalled => false,
-        ServiceEnablement::Unknown => {
-            bail!("could not verify that the fabric-sync service is disabled")
-        }
+fn remove_legacy_systemd_sync() {
+    let Ok(unit_path) =
+        systemd_user_unit_path().map(|path| path.with_file_name(LEGACY_SYNC_SERVICE_NAME))
+    else {
+        return;
     };
-    rollback_service_command_result(
-        "disable the fabric-sync service",
-        still_enabled,
-        &String::from_utf8_lossy(&disable.stderr),
-    )?;
-
-    let sync_unit_path = systemd_sync_user_unit_path()?;
-    if sync_unit_path.exists() {
-        fs::remove_file(&sync_unit_path)
-            .with_context(|| format!("failed to remove {}", sync_unit_path.display()))?;
+    if !unit_path.exists() {
+        return;
     }
-    run_command("systemctl", &["--user", "daemon-reload"])
-}
-
-#[cfg(any(target_os = "linux", test))]
-fn systemd_unit_is_active(stdout: &str, stderr: &str) -> Result<bool> {
-    match stdout.split_whitespace().next().unwrap_or("") {
-        "active" | "activating" | "reloading" | "deactivating" => Ok(true),
-        "inactive" | "failed" => Ok(false),
-        state => {
-            let detail = stderr.trim();
-            bail!("could not determine the fabric-sync service state: {state} {detail}")
-        }
-    }
+    let _ = Command::new("systemctl")
+        .args(["--user", "disable", "--now", LEGACY_SYNC_SERVICE_NAME])
+        .status();
+    let _ = fs::remove_file(&unit_path);
+    let _ = Command::new("systemctl")
+        .args(["--user", "daemon-reload"])
+        .status();
 }
 
 #[cfg(target_os = "linux")]
-fn restore_systemd_after_update_rollback(spec: &ServiceSpec, companion_exists: bool) -> Result<()> {
-    let definitions = rollback_systemd_definitions(spec, companion_exists)?;
+fn restore_systemd_after_update_rollback(spec: &ServiceSpec) -> Result<()> {
     let unit_path = systemd_user_unit_path()?;
     if let Some(parent) = unit_path.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("failed to create {}", parent.display()))?;
     }
-    fs::write(&unit_path, definitions.main)
+    fs::write(&unit_path, render_systemd_user_unit(spec))
         .with_context(|| format!("failed to write {}", unit_path.display()))?;
-    let sync_unit_path = systemd_sync_user_unit_path()?;
-    if let Some(companion) = definitions.companion {
-        fs::write(&sync_unit_path, companion)
-            .with_context(|| format!("failed to write {}", sync_unit_path.display()))?;
-    } else if sync_unit_path.exists() {
-        fs::remove_file(&sync_unit_path)
-            .with_context(|| format!("failed to remove {}", sync_unit_path.display()))?;
-    }
     run_command("systemctl", &["--user", "daemon-reload"])?;
     run_command("systemctl", &["--user", "enable", SERVICE_NAME])?;
-    if companion_exists {
-        run_command("systemctl", &["--user", "enable", SYNC_SERVICE_NAME])?;
-        run_command(
-            "systemctl",
-            &["--user", "restart", SERVICE_NAME, SYNC_SERVICE_NAME],
-        )
-    } else {
-        run_command("systemctl", &["--user", "restart", SERVICE_NAME])
-    }
+    run_command("systemctl", &["--user", "restart", SERVICE_NAME])
 }
 
 #[cfg(target_os = "linux")]
 fn uninstall_systemd_user() -> Result<()> {
-    for service in systemd_uninstall_order() {
-        let _ = Command::new("systemctl")
-            .args(["--user", "disable", "--now", service])
-            .status();
-    }
+    remove_legacy_systemd_sync();
+    let _ = Command::new("systemctl")
+        .args(["--user", "disable", "--now", SERVICE_NAME])
+        .status();
     let unit_path = systemd_user_unit_path()?;
     if unit_path.exists() {
         fs::remove_file(&unit_path)
             .with_context(|| format!("failed to remove {}", unit_path.display()))?;
     }
-    let sync_unit_path = systemd_sync_user_unit_path()?;
-    if sync_unit_path.exists() {
-        fs::remove_file(&sync_unit_path)
-            .with_context(|| format!("failed to remove {}", sync_unit_path.display()))?;
-    }
     run_command("systemctl", &["--user", "daemon-reload"])?;
     Ok(())
-}
-
-#[cfg(any(target_os = "linux", test))]
-fn systemd_uninstall_order() -> [&'static str; 2] {
-    [SYNC_SERVICE_NAME, SERVICE_NAME]
 }
 
 #[cfg(target_os = "macos")]
@@ -1109,72 +844,25 @@ fn install_launchd_user(home: &FabricHome, spec: &ServiceSpec) -> Result<()> {
     Ok(())
 }
 
+/// Unload and remove the file-sync companion's agent left by an older release.
+/// Best effort: a leftover agent must not block installing the daemon.
 #[cfg(target_os = "macos")]
-fn install_launchd_sync_user(home: &FabricHome, spec: &ServiceSpec) -> Result<()> {
-    let plist_path = launch_sync_agent_path()?;
-    let domain = launchd_domain();
-    let target = launchd_sync_service_target();
-    if !launchd_domain_available(&domain) {
-        bail!("{}", launchd_domain_unavailable_message(&domain));
+fn remove_legacy_launchd_sync() {
+    let Ok(plist_path) = home_dir().map(|home| {
+        home.join("Library/LaunchAgents")
+            .join(format!("{LEGACY_LAUNCHD_SYNC_LABEL}.plist"))
+    }) else {
+        return;
+    };
+    let target = format!("{}/{}", launchd_domain(), LEGACY_LAUNCHD_SYNC_LABEL);
+    if !plist_path.exists() && !launchd_service_loaded(&target) {
+        return;
     }
-    if let Some(parent) = plist_path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create {}", parent.display()))?;
-    }
-    let previously_disabled = launchd_label_disabled(&domain, LAUNCHD_SYNC_LABEL);
-    let previous = fs::read(&plist_path).ok();
-    fs::write(&plist_path, render_launch_sync_agent_plist(home, spec)?)
-        .with_context(|| format!("failed to write {}", plist_path.display()))?;
-    let result = bootstrap_and_start(&plist_path, &domain, &target);
-    if result.is_err() {
-        restore_plist(&plist_path, previous.as_deref());
-        if previously_disabled == Some(true) {
-            let _ = Command::new("launchctl")
-                .args(["disable", &target])
-                .status();
-        }
-        return result;
-    }
-    println!("sync-plist\t{}", plist_path.display());
-    Ok(())
-}
-
-#[cfg(target_os = "macos")]
-fn remove_launchd_sync_for_rollback() -> Result<()> {
-    let target = launchd_sync_service_target();
-    let bootout = Command::new("launchctl")
+    let _ = Command::new("launchctl")
         .args(["bootout", &target])
-        .output()
-        .context("failed to unload the fabric-sync service")?;
+        .output();
     wait_for_launchd_unloaded(&target, LAUNCHD_UNLOAD_TIMEOUT);
-    rollback_service_command_result(
-        "unload the fabric-sync service",
-        launchd_service_loaded(&target),
-        &String::from_utf8_lossy(&bootout.stderr),
-    )?;
-    let plist_path = launch_sync_agent_path()?;
-    if plist_path.exists() {
-        fs::remove_file(&plist_path)
-            .with_context(|| format!("failed to remove {}", plist_path.display()))?;
-    }
-    // Do not call `launchctl disable`. That override survives the plist and
-    // would poison a later paired install.
-    Ok(())
-}
-
-fn rollback_service_command_result(
-    action: &str,
-    service_remains: bool,
-    stderr: &str,
-) -> Result<()> {
-    if !service_remains {
-        return Ok(());
-    }
-    let detail = stderr.trim();
-    if detail.is_empty() {
-        bail!("failed to {action}; the service remains present");
-    }
-    bail!("failed to {action}; the service remains present: {detail}")
+    let _ = fs::remove_file(&plist_path);
 }
 
 /// Restore a plist to what it was before a failed install: its previous bytes,
@@ -1371,18 +1059,7 @@ fn bootstrap_launchd_with_retry(domain: &str, plist: &str, target: &str) -> Resu
 
 #[cfg(target_os = "macos")]
 fn uninstall_launchd_user() -> Result<()> {
-    let sync_plist_path = launch_sync_agent_path()?;
-    let sync_target = launchd_sync_service_target();
-    let _ = Command::new("launchctl")
-        .args(["bootout", &sync_target])
-        .status();
-    let _ = Command::new("launchctl")
-        .args(["disable", &sync_target])
-        .status();
-    if sync_plist_path.exists() {
-        fs::remove_file(&sync_plist_path)
-            .with_context(|| format!("failed to remove {}", sync_plist_path.display()))?;
-    }
+    remove_legacy_launchd_sync();
     let plist_path = launch_agent_path()?;
     let target = launchd_service_target();
     let _ = Command::new("launchctl")
@@ -1425,23 +1102,11 @@ pub(crate) fn systemd_user_unit_path() -> Result<PathBuf> {
     Ok(base.join("systemd/user").join(SERVICE_NAME))
 }
 
-#[cfg(target_os = "linux")]
-pub(crate) fn systemd_sync_user_unit_path() -> Result<PathBuf> {
-    Ok(systemd_user_unit_path()?.with_file_name(SYNC_SERVICE_NAME))
-}
-
 #[cfg(target_os = "macos")]
 pub(crate) fn launch_agent_path() -> Result<PathBuf> {
     Ok(home_dir()?
         .join("Library/LaunchAgents")
         .join(format!("{LAUNCHD_LABEL}.plist")))
-}
-
-#[cfg(target_os = "macos")]
-pub(crate) fn launch_sync_agent_path() -> Result<PathBuf> {
-    Ok(home_dir()?
-        .join("Library/LaunchAgents")
-        .join(format!("{LAUNCHD_SYNC_LABEL}.plist")))
 }
 
 #[cfg(target_os = "macos")]
@@ -1452,11 +1117,6 @@ fn launchd_domain() -> String {
 #[cfg(target_os = "macos")]
 fn launchd_service_target() -> String {
     format!("{}/{}", launchd_domain(), LAUNCHD_LABEL)
-}
-
-#[cfg(target_os = "macos")]
-fn launchd_sync_service_target() -> String {
-    format!("{}/{}", launchd_domain(), LAUNCHD_SYNC_LABEL)
 }
 
 pub fn render_systemd_user_unit(spec: &ServiceSpec) -> String {
@@ -1489,32 +1149,6 @@ WantedBy=default.target\n",
     )
 }
 
-pub fn render_systemd_sync_user_unit(spec: &ServiceSpec) -> Result<String> {
-    let exec_start = spec
-        .sync_program_arguments()?
-        .iter()
-        .map(|arg| systemd_quote_arg(arg))
-        .collect::<Vec<_>>()
-        .join(" ");
-    Ok(format!(
-        "[Unit]\n\
-Description=fabric sync compatibility companion\n\
-After=fabric.service\n\
-\n\
-[Service]\n\
-Type=simple\n\
-ExecStart={exec_start}\n\
-Restart=on-failure\n\
-RestartSec=5s\n\
-LimitNOFILE=8192\n\
-WorkingDirectory={}\n\
-\n\
-[Install]\n\
-WantedBy=default.target\n",
-        systemd_quote_arg(&spec.home.display().to_string())
-    ))
-}
-
 pub fn render_launch_agent_plist(home: &FabricHome, spec: &ServiceSpec) -> Result<String> {
     render_launch_agent_plist_for(
         home,
@@ -1523,17 +1157,6 @@ pub fn render_launch_agent_plist(home: &FabricHome, spec: &ServiceSpec) -> Resul
         spec.program_arguments(),
         "service",
         spec.memory_max_mb,
-    )
-}
-
-pub fn render_launch_sync_agent_plist(home: &FabricHome, spec: &ServiceSpec) -> Result<String> {
-    render_launch_agent_plist_for(
-        home,
-        LAUNCHD_SYNC_LABEL,
-        spec.sync_program(),
-        spec.sync_program_arguments()?,
-        "sync-service",
-        None,
     )
 }
 
@@ -1553,15 +1176,15 @@ fn render_launch_agent_plist_for(
     //
     // A launchd agent inherits launchd's own default, and that default is small.
     // This daemon holds a QUIC endpoint, a connection per peer, a control
-    // socket, a dial socket per tunnel and the files it is syncing, so the
-    // default is not a ceiling anybody chose for it.
+    // socket and a dial socket per tunnel, so the default is not a ceiling
+    // anybody chose for it.
     //
     // It ran out: `service.err.log` on the Mac carries
     // `Error: Too many open files (os error 24)` and the daemon died there.
     //
     // 8192 is not a measurement, and saying so matters. It is simply far above
-    // any working set this daemon has shown, which for the entry that syncs
-    // 17,600 files sat at a few dozen descriptors. The point is to remove an
+    // any working set this daemon has shown, which sat at a few dozen
+    // descriptors. The point is to remove an
     // arbitrary small number, not to install a different arbitrary number close
     // enough to matter.
     let mut soft_limits = String::from(
@@ -1731,8 +1354,7 @@ mod tests {
 
     use super::{
         ControlSocketState, InstallVerification, ServiceEnablement, control_socket_state,
-        interpret_launchd, interpret_systemd_is_enabled, rollback_service_command_result,
-        systemd_unit_is_active,
+        interpret_launchd, interpret_systemd_is_enabled,
     };
 
     #[test]
@@ -1757,23 +1379,6 @@ mod tests {
 
         assert_eq!(state, ControlSocketState::Ready);
         assert!(waited, "the direct install skipped its readiness check");
-    }
-
-    #[test]
-    fn rollback_ignores_only_a_failed_command_for_an_absent_service() {
-        rollback_service_command_result("stop it", false, "not found")
-            .expect("an absent service made rollback noisy");
-
-        let error = rollback_service_command_result("stop it", true, "permission denied")
-            .expect_err("a service that remained active was ignored");
-        assert!(error.to_string().contains("permission denied"));
-    }
-
-    #[test]
-    fn systemd_absence_is_inactive_but_an_unknown_reply_is_not_safe() {
-        assert!(!systemd_unit_is_active("inactive\n", "").unwrap());
-        assert!(systemd_unit_is_active("active\n", "").unwrap());
-        assert!(systemd_unit_is_active("", "bus error").is_err());
     }
 
     #[test]
@@ -1935,7 +1540,7 @@ mod tests {
     /// the effect would be the thing that got killed.
     #[test]
     fn the_linux_service_restart_is_detached_from_the_caller() {
-        let (program, args) = systemd_restart_argv(true);
+        let (program, args) = systemd_restart_argv();
         assert_eq!(
             program, "systemd-run",
             "the restart is issued in place, so it kills its own caller"
@@ -1959,20 +1564,10 @@ mod tests {
                 .any(|w| w == ["systemctl", "--user", "restart", SERVICE_NAME]),
             "whatever wrapping it gains, it must still restart {SERVICE_NAME}: {args:?}"
         );
-        assert!(
-            args.contains(&SYNC_SERVICE_NAME),
-            "the same detached action must restart the companion: {args:?}"
-        );
-
-        let (_, single_args) = systemd_restart_argv(false);
-        assert!(
-            !single_args.iter().any(|arg| arg == SYNC_SERVICE_NAME),
-            "a fabric-only release must not restart the absent companion: {single_args:?}"
-        );
     }
 
     #[test]
-    fn a_service_that_runs_the_app_still_names_the_installed_binaries() -> Result<()> {
+    fn a_service_that_runs_the_app_still_names_the_installed_binary() -> Result<()> {
         let home = FabricHome::new("/Users/alex/.local/share/fabric");
         let app = PathBuf::from("/Users/alex/Applications/Fabric.app/Contents/MacOS");
         let spec = ServiceSpec::new(
@@ -1983,18 +1578,11 @@ mod tests {
             None,
         )?
         .running_app(Some(app));
-        let plists = [
-            (
-                render_launch_agent_plist(&home, &spec)?,
-                "/Users/alex/Applications/Fabric.app/Contents/MacOS/fabric",
-                "/Users/alex/.local/bin/fabric",
-            ),
-            (
-                render_launch_sync_agent_plist(&home, &spec)?,
-                "/Users/alex/Applications/Fabric.app/Contents/MacOS/fabric-sync",
-                "/Users/alex/.local/bin/fabric-sync",
-            ),
-        ];
+        let plists = [(
+            render_launch_agent_plist(&home, &spec)?,
+            "/Users/alex/Applications/Fabric.app/Contents/MacOS/fabric",
+            "/Users/alex/.local/bin/fabric",
+        )];
         for (plist, program, argv0) in plists {
             // The app's copy is what launchd executes and what macOS privacy
             // controls see.
@@ -2042,59 +1630,6 @@ mod tests {
         assert!(!plist.contains("<key>Program</key>"));
         assert!(!plist.contains("AssociatedBundleIdentifiers"));
         Ok(())
-    }
-
-    #[test]
-    fn companion_units_run_only_the_compatibility_standby() -> Result<()> {
-        let home = FabricHome::new("/Users/alex/.local/share/fabric");
-        let spec = ServiceSpec::new(
-            "/Users/alex/.local/bin/fabric",
-            home.root(),
-            true,
-            true,
-            Some(512),
-        )?;
-
-        let unit = render_systemd_sync_user_unit(&spec)?;
-        assert!(unit.contains("After=fabric.service"));
-        assert!(unit.contains("ExecStart=/Users/alex/.local/bin/fabric-sync --home /Users/alex/.local/share/fabric --standby"));
-        assert!(unit.contains("Restart=on-failure"));
-        assert!(!unit.contains(" daemon"));
-
-        let plist = render_launch_sync_agent_plist(&home, &spec)?;
-        assert!(plist.contains("<string>com.compoundingtech.fabric-sync</string>"));
-        assert!(plist.contains("<string>/Users/alex/.local/bin/fabric-sync</string>"));
-        assert!(plist.contains("<string>--standby</string>"));
-        assert!(plist.contains("sync-service.out.log"));
-        assert!(plist.contains("sync-service.err.log"));
-        assert!(!plist.contains("<string>daemon</string>"));
-        assert!(
-            !plist.contains("ResidentSetSize"),
-            "the daemon memory setting must not become an unmeasured companion limit"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn service_install_requires_the_sibling_companion() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let fabric = dir.path().join("fabric");
-        std::fs::write(&fabric, b"daemon")?;
-        let spec = ServiceSpec::new(&fabric, dir.path(), false, false, None)?;
-
-        let error = require_sync_companion(&spec)
-            .expect_err("a service without the companion was accepted");
-        assert!(format!("{error:#}").contains("fabric-sync"));
-
-        let companion = dir.path().join("fabric-sync");
-        std::fs::write(&companion, b"companion")?;
-        assert_eq!(require_sync_companion(&spec)?, companion);
-        Ok(())
-    }
-
-    #[test]
-    fn uninstall_stops_the_companion_before_the_daemon() {
-        assert_eq!(systemd_uninstall_order(), [SYNC_SERVICE_NAME, SERVICE_NAME]);
     }
 
     /// A ceiling an operator set once must survive a re-install that does not
@@ -2450,7 +1985,6 @@ mod plist_validity {
             );
             for (name, plist) in [
                 ("fabric", render_launch_agent_plist(&home, &spec)?),
-                ("fabric-sync", render_launch_sync_agent_plist(&home, &spec)?),
                 ("app-info", info),
             ] {
                 let path = std::env::temp_dir().join(format!(

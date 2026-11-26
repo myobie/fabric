@@ -3,10 +3,6 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-pub use fabric_config::sync::status::{
-    SyncEntryStatus, SyncPublishFile, SyncPublishedFile, SyncRuntimeStatus,
-};
-
 use crate::{
     config::DialOptions,
     error::ErrorFields,
@@ -106,8 +102,6 @@ pub enum ControlRequest {
     Restart {
         allow_shell: Option<bool>,
     },
-    /// Re-read syncs.toml into the running daemon (mirrors ReloadPeers).
-    SyncReload,
     /// Send one local file to a peer's inbox.
     ///
     /// Carries the PATH rather than the bytes. The daemon runs as the same user
@@ -118,35 +112,6 @@ pub enum ControlRequest {
         path: std::path::PathBuf,
         /// The relative name it should land under in the peer's inbox.
         name: String,
-    },
-    /// Report the daemon's configured sync entries and their state.
-    SyncStatus,
-    /// Report whether this build can host the companion sync process.
-    SyncIpcCompatibility,
-    /// Register one heartbeat from the companion. When the daemon delegates
-    /// sync, the answer carries the session the companion needs to attach:
-    /// the daemon's bridge socket, the instance nonce, and the sync author.
-    SyncCompanionHello {
-        version: String,
-        sync_ipc_magic: String,
-        sync_ipc_version: u16,
-        /// Where the daemon can reach this companion's bridge listener.
-        #[serde(default)]
-        companion_socket: Option<PathBuf>,
-    },
-    /// Report which process owns sync and whether its companion is present.
-    SyncRuntimeStatus,
-    /// Publish staged files into one sync entry under its operation guard, so
-    /// the set becomes one scan, one persist, and one reconcile on each peer.
-    ///
-    /// Carries the bytes rather than a path: the daemon writes exactly what the
-    /// caller reviewed, and a staged file is small by the nature of the thing
-    /// being staged.
-    SyncPublish {
-        name: String,
-        files: Vec<SyncPublishFile>,
-        #[serde(default)]
-        force: bool,
     },
     Shutdown,
 }
@@ -262,34 +227,6 @@ pub enum ControlResponse {
         name: String,
         bytes: u64,
     },
-    SyncStatus {
-        entries: Vec<SyncEntryStatus>,
-        runtime: SyncRuntimeStatus,
-    },
-    SyncIpcCompatibility {
-        version: String,
-        sync_ipc_magic: String,
-        sync_ipc_version: u16,
-        /// `embedded` when this daemon runs its own engine, `companion` when
-        /// it delegates sync to the companion process.
-        owner: String,
-        /// The daemon-instance nonce, only when `owner` is `companion` and the
-        /// caller is the companion. A restart mints a new one.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        nonce: Option<String>,
-        /// The daemon's bridge socket for the companion's requests.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        daemon_socket: Option<PathBuf>,
-        /// This daemon's public node id, the stable sync author.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        node_id: Option<String>,
-    },
-    SyncRuntimeStatus {
-        runtime: SyncRuntimeStatus,
-    },
-    SyncPublished {
-        files: Vec<SyncPublishedFile>,
-    },
     Error {
         message: String,
         /// The failure's code (docs/errors.md), absent from daemons before codes.
@@ -335,177 +272,6 @@ pub struct PeerReachability {
 mod tests {
     use super::*;
     use crate::telemetry::{LatencySummary, PeerTelemetry};
-    use fabric_config::daemon_control::{
-        Request as CompanionRequest, Response as CompanionResponse,
-    };
-
-    /// The companion writes its two control messages without this crate. Each
-    /// must be the same JSON as the daemon's own definition, in both
-    /// directions, or a companion and a daemon of one build stop talking.
-    #[test]
-    fn the_companions_control_messages_are_the_daemons() {
-        let hello = CompanionRequest::SyncCompanionHello {
-            version: "0.2.16+abc1234".into(),
-            sync_ipc_magic: "fabric/sync-ipc".into(),
-            sync_ipc_version: 1,
-            companion_socket: Some(PathBuf::from("/home/example/run/sync-companion.sock")),
-        };
-        let daemon_hello = ControlRequest::SyncCompanionHello {
-            version: "0.2.16+abc1234".into(),
-            sync_ipc_magic: "fabric/sync-ipc".into(),
-            sync_ipc_version: 1,
-            companion_socket: Some(PathBuf::from("/home/example/run/sync-companion.sock")),
-        };
-        assert_eq!(
-            serde_json::to_value(&hello).unwrap(),
-            serde_json::to_value(&daemon_hello).unwrap()
-        );
-        let parsed: ControlRequest =
-            serde_json::from_slice(&serde_json::to_vec(&hello).unwrap()).unwrap();
-        assert!(matches!(parsed, ControlRequest::SyncCompanionHello { .. }));
-        assert_eq!(
-            serde_json::to_value(CompanionRequest::SyncIpcCompatibility).unwrap(),
-            serde_json::to_value(ControlRequest::SyncIpcCompatibility).unwrap()
-        );
-
-        for (nonce, daemon_socket, node_id) in [
-            (
-                Some("ab".repeat(24)),
-                Some(PathBuf::from("/home/example/run/sync-ipc.sock")),
-                Some("cd".repeat(32)),
-            ),
-            (None, None, None),
-        ] {
-            let daemon = ControlResponse::SyncIpcCompatibility {
-                version: "0.2.16+abc1234".into(),
-                sync_ipc_magic: "fabric/sync-ipc".into(),
-                sync_ipc_version: 1,
-                owner: "companion".into(),
-                nonce: nonce.clone(),
-                daemon_socket: daemon_socket.clone(),
-                node_id: node_id.clone(),
-            };
-            let companion = CompanionResponse::SyncIpcCompatibility {
-                version: "0.2.16+abc1234".into(),
-                sync_ipc_magic: "fabric/sync-ipc".into(),
-                sync_ipc_version: 1,
-                owner: "companion".into(),
-                nonce,
-                daemon_socket,
-                node_id,
-            };
-            assert_eq!(
-                serde_json::from_value::<CompanionResponse>(serde_json::to_value(&daemon).unwrap())
-                    .unwrap(),
-                companion
-            );
-            assert_eq!(
-                serde_json::to_value(&companion).unwrap(),
-                serde_json::to_value(&daemon).unwrap()
-            );
-        }
-        let error = ControlResponse::Error {
-            message: "fabric-sync 0.2.15 cannot attach to 0.2.16".into(),
-            fields: Default::default(),
-        };
-        assert_eq!(
-            serde_json::from_value::<CompanionResponse>(serde_json::to_value(&error).unwrap())
-                .unwrap(),
-            CompanionResponse::Error {
-                message: "fabric-sync 0.2.15 cannot attach to 0.2.16".into(),
-                fields: Default::default(),
-            }
-        );
-        assert_eq!(
-            serde_json::from_value::<CompanionResponse>(
-                serde_json::to_value(ControlResponse::Ok).unwrap()
-            )
-            .unwrap(),
-            CompanionResponse::Ok
-        );
-        assert_eq!(
-            serde_json::from_value::<CompanionResponse>(
-                serde_json::to_value(ControlResponse::Restarting {
-                    log: PathBuf::from("/home/example/logs/restart.log"),
-                    allow_shell: false,
-                })
-                .unwrap()
-            )
-            .unwrap(),
-            CompanionResponse::Other
-        );
-
-        // The `fabric sync` commands' three.
-        for (companion, daemon) in [
-            (CompanionRequest::SyncReload, ControlRequest::SyncReload),
-            (CompanionRequest::SyncStatus, ControlRequest::SyncStatus),
-            (
-                CompanionRequest::SyncPublish {
-                    name: "catalog".into(),
-                    files: vec![SyncPublishFile {
-                        rel: "a/b.md".into(),
-                        bytes: b"hello".to_vec(),
-                        executable: true,
-                        base: Some("ef".repeat(32)),
-                    }],
-                    force: true,
-                },
-                ControlRequest::SyncPublish {
-                    name: "catalog".into(),
-                    files: vec![SyncPublishFile {
-                        rel: "a/b.md".into(),
-                        bytes: b"hello".to_vec(),
-                        executable: true,
-                        base: Some("ef".repeat(32)),
-                    }],
-                    force: true,
-                },
-            ),
-        ] {
-            assert_eq!(
-                serde_json::to_value(&companion).unwrap(),
-                serde_json::to_value(&daemon).unwrap()
-            );
-        }
-        let entry = SyncEntryStatus {
-            name: "catalog".into(),
-            folder: "/catalog".into(),
-            digest: "0123456789abcdef".into(),
-            stopped_peers: vec![("vps".into(), "denied".into())],
-            sync_passes: 7,
-            ..SyncEntryStatus::default()
-        };
-        let status = ControlResponse::SyncStatus {
-            entries: vec![entry.clone()],
-            runtime: SyncRuntimeStatus::new("companion", "active"),
-        };
-        assert_eq!(
-            serde_json::from_value::<CompanionResponse>(serde_json::to_value(&status).unwrap())
-                .unwrap(),
-            CompanionResponse::SyncStatus {
-                entries: vec![entry],
-                runtime: SyncRuntimeStatus::new("companion", "active"),
-            }
-        );
-        let published = ControlResponse::SyncPublished {
-            files: vec![SyncPublishedFile {
-                rel: "a/b.md".into(),
-                version: 3,
-                hash: "ab".repeat(32),
-            }],
-        };
-        assert_eq!(
-            serde_json::from_value::<CompanionResponse>(serde_json::to_value(&published).unwrap())
-                .unwrap(),
-            CompanionResponse::SyncPublished {
-                files: vec![SyncPublishedFile {
-                    rel: "a/b.md".into(),
-                    version: 3,
-                    hash: "ab".repeat(32),
-                }],
-            }
-        );
-    }
 
     fn populated_peer() -> PeerTelemetry {
         let mut reconnect = LatencySummary::default();
