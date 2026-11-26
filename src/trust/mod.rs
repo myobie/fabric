@@ -3,6 +3,7 @@
 //! See docs/trust.md.
 
 pub mod admit;
+pub mod cli;
 pub mod keys;
 pub mod members;
 pub mod proof;

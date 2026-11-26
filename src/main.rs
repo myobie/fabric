@@ -101,6 +101,12 @@ enum Commands {
     },
     /// List trusted peers and their service grants.
     Peers,
+    /// Admission keys and `[[trust]]` rules: who may join this machine and
+    /// what they may do. See docs/trust.md.
+    Trust {
+        #[command(subcommand)]
+        command: TrustCommands,
+    },
     /// Share Git repositories with exact per-peer read and write grants.
     Git {
         #[command(subcommand)]
@@ -208,6 +214,10 @@ enum Commands {
     },
     /// Start the local fabric daemon.
     Up {
+        /// Hold the admission key in this ticket (as `fabric trust key import`
+        /// would), then start and join the machines it names.
+        #[arg(long)]
+        key: Option<String>,
         /// Keep owner-scoped runtime peers and grants in daemon-owned state.
         #[arg(long)]
         runtime_peers: bool,
@@ -487,6 +497,104 @@ enum GitCommands {
     Ls,
     /// Check Git, the helper link, the daemon, and each declaration.
     Status,
+}
+
+/// Grants and limits for a `[[trust]]` rule, shared by every command that
+/// writes one.
+#[derive(Debug, clap::Args, Default)]
+struct RuleArgs {
+    /// Services the subject may use, by name (shell, exec, sync, echo, mcp,
+    /// smalltalk, or any exposed protocol). Anything unlisted is refused.
+    #[arg(long, value_delimiter = ',')]
+    allow: Vec<String>,
+    /// Services the subject may never use; "*" means every service. Wins over
+    /// any grant.
+    #[arg(long, value_delimiter = ',')]
+    deny: Vec<String>,
+    /// A label for people.
+    #[arg(long)]
+    label: Option<String>,
+    /// Key rules only: stop admitting and trusting at this RFC 3339 time, or
+    /// after a duration from now such as 30d.
+    #[arg(long)]
+    expires: Option<String>,
+    /// Key rules only: forget members not seen for this long, such as 24h.
+    #[arg(long)]
+    ephemeral_after: Option<String>,
+    /// Key rules only: admit at most this many live members.
+    #[arg(long)]
+    max_members: Option<u32>,
+}
+
+impl RuleArgs {
+    fn options(self) -> fabric::trust::cli::RuleOptions {
+        fabric::trust::cli::RuleOptions {
+            name: self.label,
+            allow: self.allow,
+            deny: self.deny,
+            expires: self.expires,
+            ephemeral_after: self.ephemeral_after,
+            max_members: self.max_members,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum TrustCommands {
+    /// List `[[trust]]` rules.
+    List,
+    /// Add a rule, or replace the rule for WHO. WHO is key:<id>, node:<id>,
+    /// or the name of a key this machine holds.
+    Add {
+        who: String,
+        #[command(flatten)]
+        rule: RuleArgs,
+    },
+    /// Remove the rule for WHO. Removing a key's rule cuts off every member
+    /// it admitted.
+    Rm { who: String },
+    /// List the members this machine admitted by admission key.
+    Members,
+    /// Forget members idle past their key's ephemeral_after; with --orphans,
+    /// also members whose key has no rule.
+    Prune {
+        #[arg(long)]
+        orphans: bool,
+    },
+    /// Admission keys this machine holds.
+    Key {
+        #[command(subcommand)]
+        command: TrustKeyCommands,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum TrustKeyCommands {
+    /// Make a new admission key, hold it, accept it with these grants, and
+    /// print its ticket.
+    New {
+        name: String,
+        /// Hold the key without accepting other holders here.
+        #[arg(long)]
+        no_accept: bool,
+        #[command(flatten)]
+        rule: RuleArgs,
+    },
+    /// Hold the key in a ticket. With --accept, also accept its holders here
+    /// with the given grants.
+    Import {
+        ticket: String,
+        #[arg(long)]
+        accept: bool,
+        #[command(flatten)]
+        rule: RuleArgs,
+    },
+    /// Print the ticket for a held key. A ticket is a secret.
+    Ticket { name: String },
+    /// List held keys.
+    List,
+    /// Stop holding a key. Rules that accept it are not changed.
+    Rm { name: String },
 }
 
 #[derive(Debug, Subcommand)]
@@ -814,6 +922,9 @@ async fn run(cli: Cli) -> Result<()> {
                         response => bail!("unexpected daemon response: {response:?}"),
                     }
                 }
+                Commands::Trust { command } => {
+                    run_trust(&home, command, json).await?;
+                }
                 Commands::Peers => {
                     let book = PeerBook::load(&home)?;
                     if json {
@@ -1075,6 +1186,7 @@ async fn run(cli: Cli) -> Result<()> {
                     let _ = send_control(&home, ControlRequest::ReloadPeers).await;
                 }
                 Commands::Up {
+                    key,
                     runtime_peers,
                     foreground,
                     allow_shell,
@@ -1083,6 +1195,10 @@ async fn run(cli: Cli) -> Result<()> {
                     server_session_max_per_peer,
                     server_session_detached_ttl_secs,
                 } => {
+                    if let Some(ticket) = key {
+                        let held = fabric::trust::cli::import_key(&home, &ticket, None)?;
+                        eprintln!("holding admission key {:?}", held.name);
+                    }
                     let options = daemon_options(
                         allow_shell,
                         allow_exec,
@@ -2486,6 +2602,126 @@ fn parse_include(value: Option<&str>) -> Option<Vec<String>> {
 }
 
 /// One JSON object on stdout, and nothing else.
+async fn run_trust(home: &FabricHome, command: TrustCommands, json: bool) -> Result<()> {
+    use fabric::trust::cli;
+    let reload = |home: FabricHome| async move {
+        let _ = send_control(&home, ControlRequest::ReloadPeers).await;
+    };
+    match command {
+        TrustCommands::List => {
+            let book = PeerBook::load(home)?;
+            let rules = book.trust().rules();
+            if json {
+                print_json(&serde_json::to_value(rules)?)?;
+            } else if rules.is_empty() {
+                println!("no trust rules");
+            } else {
+                #[derive(serde::Serialize)]
+                struct Rules<'a> {
+                    trust: &'a [fabric::trust::TrustRule],
+                }
+                print!("{}", toml::to_string(&Rules { trust: rules })?);
+            }
+        }
+        TrustCommands::Add { who, rule } => {
+            let rule = cli::add_rule(home, &who, rule.options())?;
+            println!("trusting {}", rule.who);
+            reload(home.clone()).await;
+        }
+        TrustCommands::Rm { who } => {
+            if cli::remove_rule(home, &who)? {
+                println!("removed the rule for {who}");
+                reload(home.clone()).await;
+            } else {
+                println!("no rule for {who}");
+            }
+        }
+        TrustCommands::Members => {
+            let members = PeerBook::member_store(home).load()?;
+            if json {
+                print_json(&serde_json::to_value(members.all())?)?;
+            } else if members.all().is_empty() {
+                println!("no members");
+            } else {
+                for member in members.all() {
+                    println!(
+                        "{}  key:{}  last seen {}",
+                        member.node,
+                        member.key.fmt_short(),
+                        member.last_seen
+                    );
+                }
+            }
+        }
+        TrustCommands::Prune { orphans } => {
+            let removed = cli::prune(home, orphans)?;
+            println!("forgot {removed} member(s)");
+            if removed > 0 {
+                reload(home.clone()).await;
+            }
+        }
+        TrustCommands::Key { command } => match command {
+            TrustKeyCommands::New {
+                name,
+                no_accept,
+                rule,
+            } => {
+                let local = load_or_create_identity(home)?.public();
+                let key = cli::new_key(home, local, &name, rule.options(), !no_accept)?;
+                eprintln!(
+                    "made admission key {:?} (key:{}). Its ticket is a secret:",
+                    key.name,
+                    key.id()
+                );
+                println!("{}", key.to_ticket());
+                reload(home.clone()).await;
+            }
+            TrustKeyCommands::Import {
+                ticket,
+                accept,
+                rule,
+            } => {
+                let key = cli::import_key(home, &ticket, accept.then(|| rule.options()))?;
+                println!("holding admission key {:?} (key:{})", key.name, key.id());
+                reload(home.clone()).await;
+            }
+            TrustKeyCommands::Ticket { name } => {
+                let local = load_or_create_identity(home)?.public();
+                println!("{}", cli::ticket(home, local, &name)?);
+            }
+            TrustKeyCommands::List => {
+                let keys = cli::list_keys(home)?;
+                if json {
+                    print_json(&serde_json::to_value(&keys)?)?;
+                } else if keys.is_empty() {
+                    println!("no admission keys held");
+                } else {
+                    for key in keys {
+                        println!(
+                            "{}  {}  {}",
+                            key.name,
+                            key.id,
+                            if key.accepted_here {
+                                "held, accepted here"
+                            } else {
+                                "held"
+                            }
+                        );
+                    }
+                }
+            }
+            TrustKeyCommands::Rm { name } => {
+                if cli::remove_key(home, &name)? {
+                    println!("no longer holding {name:?}");
+                } else {
+                    println!("no key named {name:?}");
+                }
+            }
+        },
+    }
+    Ok(())
+}
+
 fn print_json(value: &serde_json::Value) -> Result<()> {
     println!("{}", serde_json::to_string(value)?);
     Ok(())
