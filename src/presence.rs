@@ -101,9 +101,6 @@ impl Presence {
     ) {
         self.observe(peer, true, Some(connection_id), path, cause);
     }
-    pub fn legacy_online(&self, peer: EndpointId, path: Option<String>) {
-        self.observe(peer, true, None, path, "connected");
-    }
     pub fn away(&self, peer: EndpointId) {
         self.observe(peer, false, None, None, "unreachable");
     }

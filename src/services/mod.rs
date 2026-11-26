@@ -188,9 +188,8 @@ mod tests {
             services.names().collect::<Vec<_>>(),
             ["shell", "exec", "send-file"]
         );
+        assert!(services.find(b"fabric/shell/0").is_none());
         let (service, protocol) = services.find(shell::SHELL_ALPN).unwrap();
-        assert_eq!((service.name(), protocol.resumable), ("shell", false));
-        let (service, protocol) = services.find(shell::RESUMABLE_SHELL_ALPN).unwrap();
         assert_eq!((service.name(), protocol.resumable), ("shell", true));
         assert!(services.find(b"fabric/echo/0").is_none());
     }

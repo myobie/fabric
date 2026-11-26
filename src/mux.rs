@@ -21,7 +21,7 @@
 //! weakening the simultaneous-open tie-break for equal generations.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     fmt,
     sync::Arc,
     time::{Duration, Instant},
@@ -44,8 +44,6 @@ use tokio::{
 
 /// The reserved ALPN for the multiplexed per-peer connection.
 pub const MUX_ALPN: &[u8] = b"fabric/mux/2";
-/// Mux version 2 exchanges endpoint generations before it admits streams.
-pub const MUX_ENABLED: bool = true;
 /// A diagnostic block that can clear without a config change.
 pub(crate) const TEMPORARY_TUNNEL_BLOCK: &str = "fabric tunnel blocked";
 
@@ -59,7 +57,6 @@ const OPEN_ATTEMPTS: usize = 4;
 const UNKNOWN_CONNECTION_FAILURES_BEFORE_REPLACE: usize = OPEN_ATTEMPTS - 1;
 const DUPLICATE_OPEN_ATTEMPTS: usize = 8;
 const DUPLICATE_RETRY_DELAY: Duration = Duration::from_millis(100);
-const LEGACY_MUX_REPROBE_INTERVAL: Duration = Duration::from_secs(60);
 const VALIDATION_LOG_TARGET: &str = "fabric::validation";
 const NO_APPLICATION_PROTOCOL_ALERT: u8 = 0x78;
 const DUPLICATE_CONNECTION_REASON: &[u8] = b"duplicate mux connection";
@@ -353,12 +350,6 @@ impl ConnectionHealthState {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-struct LegacyFallback {
-    retry_after: Instant,
-    uses: u64,
-}
-
 /// Manages exactly one multipath QUIC connection per peer, opening streams on it.
 #[derive(Debug)]
 pub struct PeerConnections {
@@ -371,8 +362,6 @@ pub struct PeerConnections {
     /// Outgoing generic tunnel admission is shared across every listener to
     /// this peer, independently of connection generation and protocol.
     dial_queues: crate::dial_queue::DialQueues,
-    legacy_notices: Mutex<HashSet<(EndpointId, u64)>>,
-    legacy_fallbacks: Mutex<HashMap<(EndpointId, u64), LegacyFallback>>,
     opened_tx: mpsc::UnboundedSender<Connection>,
     pub(crate) presence: Arc<crate::presence::Presence>,
     #[cfg(test)]
@@ -386,8 +375,6 @@ impl PeerConnections {
             conns: Mutex::new(HashMap::new()),
             peer_gates: Mutex::new(HashMap::new()),
             dial_queues: crate::dial_queue::DialQueues::default(),
-            legacy_notices: Mutex::new(HashSet::new()),
-            legacy_fallbacks: Mutex::new(HashMap::new()),
             opened_tx,
             presence: Arc::new(crate::presence::Presence::default()),
             #[cfg(test)]
@@ -405,18 +392,6 @@ impl PeerConnections {
         tokio::task::spawn_blocking(move || crate::config::PeerBook::load(&home)?.resolve(&peer))
             .await?
     }
-    pub(crate) async fn resolve_peer_or_legacy_hint(
-        &self,
-        home: &crate::config::FabricHome,
-        peer: &str,
-        hint: EndpointAddr,
-    ) -> Result<EndpointAddr> {
-        match self.resolve_peer(home, peer).await {
-            Ok(addr) => Ok(addr),
-            Err(_) => Ok(hint),
-        }
-    }
-
     /// How many times this manager has started to dial a peer.
     #[cfg(test)]
     pub(crate) fn connect_attempts(&self) -> usize {
@@ -443,14 +418,8 @@ impl PeerConnections {
         generation: u64,
         peer: &EndpointAddr,
     ) -> Result<()> {
-        self.get_or_open(
-            endpoint,
-            generation,
-            peer,
-            "presence",
-            StreamActivity::Probe,
-        )
-        .await?;
+        self.get_or_open(endpoint, generation, peer, StreamActivity::Probe)
+            .await?;
         Ok(())
     }
 
@@ -467,12 +436,8 @@ impl PeerConnections {
         protocol: &str,
         activity: StreamActivity,
     ) -> Result<MuxStream> {
-        if MUX_ENABLED {
-            self.open_mux_stream(endpoint, generation, peer_addr, protocol, activity)
-                .await
-        } else {
-            self.open_legacy(endpoint, peer_addr, protocol).await
-        }
+        self.open_mux_stream(endpoint, generation, peer_addr, protocol, activity)
+            .await
     }
 
     /// Open through the shared transport for focused tests.
@@ -490,15 +455,10 @@ impl PeerConnections {
         let last_error = loop {
             attempts += 1;
             let connection = match self
-                .get_or_open(endpoint, generation, peer_addr, protocol, activity)
+                .get_or_open(endpoint, generation, peer_addr, activity)
                 .await
             {
-                Ok(Some(connection)) => connection,
-                Ok(None) => {
-                    self.note_legacy_use(peer_addr.id, generation, protocol)
-                        .await;
-                    return self.open_legacy(endpoint, peer_addr, protocol).await;
-                }
+                Ok(connection) => connection,
                 Err(error) => {
                     if is_duplicate_connection(&error) && attempts < DUPLICATE_OPEN_ATTEMPTS {
                         tokio::time::sleep(DUPLICATE_RETRY_DELAY).await;
@@ -514,7 +474,6 @@ impl PeerConnections {
                     return Err(error);
                 }
             };
-            self.clear_legacy_retry(peer_addr.id, generation).await;
             match self.open_on(&connection, &header).await {
                 Ok(stream) => return Ok(stream),
                 Err(error) => {
@@ -549,128 +508,6 @@ impl PeerConnections {
             }
         };
         Err(last_error).context("open mux stream after reconnect")
-    }
-
-    /// Open one direct legacy ALPN connection without caching a downgrade.
-    async fn open_legacy(
-        &self,
-        endpoint: &Endpoint,
-        peer_addr: &EndpointAddr,
-        protocol: &str,
-    ) -> Result<MuxStream> {
-        let connection = match tokio::time::timeout(
-            Duration::from_secs(2),
-            endpoint.connect(peer_addr.clone(), protocol.as_bytes()),
-        )
-        .await
-        {
-            Ok(Ok(connection)) => connection,
-            Ok(Err(error)) => {
-                let error = anyhow::Error::new(error);
-                if is_mux_unsupported(&error) {
-                    return Err(error);
-                }
-                self.presence.away(peer_addr.id);
-                return Err(error.context(peer_offline(ErrorCode::Unreachable)));
-            }
-            Err(_) => {
-                self.presence.away(peer_addr.id);
-                return Err(peer_offline(ErrorCode::Unreachable).into());
-            }
-        };
-        self.presence.legacy_online(
-            peer_addr.id,
-            crate::daemon::classify_connection_transport(&connection),
-        );
-        let (send, recv) = connection
-            .open_bi()
-            .await
-            .with_context(|| format!("open_bi on legacy protocol {protocol}"))?;
-        Ok(MuxStream {
-            connection,
-            send,
-            recv,
-        })
-    }
-
-    async fn note_legacy_fallback(
-        &self,
-        peer: EndpointId,
-        generation: u64,
-        protocol: &str,
-        reason: &anyhow::Error,
-    ) {
-        let key = (peer, generation);
-        let retry_after = Instant::now() + LEGACY_MUX_REPROBE_INTERVAL;
-        let mut fallbacks = self.legacy_fallbacks.lock().await;
-        fallbacks.retain(|(logged_peer, logged_generation), _| {
-            *logged_peer != peer || *logged_generation == generation
-        });
-        fallbacks
-            .entry(key)
-            .and_modify(|fallback| fallback.retry_after = retry_after)
-            .or_insert(LegacyFallback {
-                retry_after,
-                uses: 0,
-            });
-        drop(fallbacks);
-
-        let first_for_generation = {
-            let mut notices = self.legacy_notices.lock().await;
-            notices.retain(|(logged_peer, logged_generation)| {
-                *logged_peer != peer || *logged_generation == generation
-            });
-            notices.insert((peer, generation))
-        };
-        if first_for_generation {
-            tracing::warn!(
-                target: VALIDATION_LOG_TARGET,
-                event = "mux_legacy_fallback",
-                peer = %peer.fmt_short(),
-                endpoint_generation = generation,
-                protocol,
-                reprobe_after_seconds = LEGACY_MUX_REPROBE_INTERVAL.as_secs(),
-                reason = %format!("{reason:#}"),
-                "peer rejected the mux ALPN; using an uncached direct ALPN connection"
-            );
-        }
-    }
-
-    async fn note_legacy_use(&self, peer: EndpointId, generation: u64, protocol: &str) {
-        let uses = {
-            let mut fallbacks = self.legacy_fallbacks.lock().await;
-            let Some(fallback) = fallbacks.get_mut(&(peer, generation)) else {
-                return;
-            };
-            fallback.uses = fallback.uses.saturating_add(1);
-            fallback.uses
-        };
-        if uses > 1 && uses.is_power_of_two() {
-            tracing::info!(
-                target: VALIDATION_LOG_TARGET,
-                event = "mux_legacy_fallback_uses",
-                peer = %peer.fmt_short(),
-                endpoint_generation = generation,
-                protocol,
-                fallback_uses = uses,
-                "legacy fallback remains active"
-            );
-        }
-    }
-
-    async fn mux_probe_deferred(&self, peer: EndpointId, generation: u64) -> bool {
-        self.legacy_fallbacks
-            .lock()
-            .await
-            .get(&(peer, generation))
-            .is_some_and(|fallback| fallback.retry_after > Instant::now())
-    }
-
-    async fn clear_legacy_retry(&self, peer: EndpointId, generation: u64) {
-        self.legacy_fallbacks
-            .lock()
-            .await
-            .remove(&(peer, generation));
     }
 
     async fn open_on(
@@ -745,16 +582,15 @@ impl PeerConnections {
         endpoint: &Endpoint,
         generation: u64,
         peer_addr: &EndpointAddr,
-        protocol: &str,
         activity: StreamActivity,
-    ) -> Result<Option<Connection>> {
+    ) -> Result<Connection> {
         {
             let conns = self.conns.lock().await;
             if let Some(existing) = conns.get(&peer_addr.id)
                 && existing.generation == generation
                 && existing.connection.close_reason().is_none()
             {
-                return Ok(Some(existing.connection.clone()));
+                return Ok(existing.connection.clone());
             }
             if let Some(existing) = conns.get(&peer_addr.id)
                 && existing.generation > generation
@@ -778,7 +614,7 @@ impl PeerConnections {
             && existing.generation == generation
             && existing.connection.close_reason().is_none()
         {
-            return Ok(Some(existing.connection.clone()));
+            return Ok(existing.connection.clone());
         }
         if let Some(existing) = conns.get(&peer_addr.id)
             && existing.generation > generation
@@ -803,9 +639,6 @@ impl PeerConnections {
         {
             return Err(peer_offline(ErrorCode::PeerOffline).into());
         }
-        if self.mux_probe_deferred(peer_addr.id, generation).await {
-            return Ok(None);
-        }
         #[cfg(test)]
         self.mux_connect_attempts
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -823,9 +656,7 @@ impl PeerConnections {
             Ok(Err(connect_error)) => {
                 let error = anyhow::Error::new(connect_error).context("connect mux connection");
                 if is_mux_unsupported(&error) {
-                    self.note_legacy_fallback(peer_addr.id, generation, protocol, &error)
-                        .await;
-                    return Ok(None);
+                    return Err(error);
                 }
                 if is_duplicate_connection(&error) {
                     return Err(error);
@@ -845,7 +676,7 @@ impl PeerConnections {
                     && current.generation == generation
                     && current.connection.close_reason().is_none()
                 {
-                    return Ok(Some(current.connection.clone()));
+                    return Ok(current.connection.clone());
                 }
                 connection.close(0u32.into(), DUPLICATE_CONNECTION_REASON);
                 return Err(error);
@@ -855,7 +686,7 @@ impl PeerConnections {
         if selected.stable_id() == connection.stable_id() {
             let _ = self.opened_tx.send(connection);
         }
-        Ok(Some(selected))
+        Ok(selected)
     }
 
     async fn close_and_forget_if(&self, peer: EndpointId, stable_id: usize) {
@@ -1145,8 +976,6 @@ mod tests {
         protocol::{AcceptError, ProtocolHandler, Router},
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
-
-    const LEGACY_ECHO_ALPN: &[u8] = b"fabric/test-legacy-echo/1";
 
     #[test]
     fn brief_progress_does_not_clear_consecutive_attach_failures() {
@@ -1725,8 +1554,6 @@ mod tests {
             1,
             "failed probes must retain no connection beside the healthy one"
         );
-        assert!(manager.legacy_notices.lock().await.is_empty());
-        assert!(manager.legacy_fallbacks.lock().await.is_empty());
 
         healthy.shutdown().await?;
         client.close().await;
@@ -2043,33 +1870,9 @@ mod tests {
         Ok(())
     }
 
-    /// An old-style server that accepts a service as its connection ALPN.
-    #[derive(Debug, Clone)]
-    struct LegacyEcho {
-        connections: Arc<AtomicUsize>,
-    }
-
-    impl ProtocolHandler for LegacyEcho {
-        async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
-            self.connections.fetch_add(1, Ordering::SeqCst);
-            loop {
-                let (mut send, mut recv) = match connection.accept_bi().await {
-                    Ok(pair) => pair,
-                    Err(_) => break,
-                };
-                tokio::spawn(async move {
-                    let _ = tokio::io::copy(&mut recv, &mut send).await;
-                    let _ = send.finish();
-                });
-            }
-            Ok(())
-        }
-    }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn production_streams_use_generation_aware_mux() -> Result<()> {
         let mux_connections = Arc::new(AtomicUsize::new(0));
-        let legacy_connections = Arc::new(AtomicUsize::new(0));
         let server_ep = Endpoint::bind(presets::N0).await?;
         let router = Router::builder(server_ep)
             .accept(
@@ -2077,12 +1880,6 @@ mod tests {
                 MuxEcho {
                     connections: mux_connections.clone(),
                     headers: Arc::new(Mutex::new(Vec::new())),
-                },
-            )
-            .accept(
-                LEGACY_ECHO_ALPN,
-                LegacyEcho {
-                    connections: legacy_connections.clone(),
                 },
             )
             .spawn();
@@ -2096,13 +1893,12 @@ mod tests {
                 &client,
                 0,
                 &router.endpoint().addr(),
-                str::from_utf8(LEGACY_ECHO_ALPN)?,
+                "fabric/test-echo/1",
                 StreamActivity::Application,
             )
             .await?;
-        assert_echo(stream, b"stable-legacy").await?;
+        assert_echo(stream, b"stable").await?;
 
-        assert_eq!(legacy_connections.load(Ordering::SeqCst), 0);
         assert_eq!(mux_connections.load(Ordering::SeqCst), 1);
 
         router.shutdown().await?;
@@ -2116,128 +1912,6 @@ mod tests {
         let mut echoed = vec![0; message.len()];
         stream.recv.read_exact(&mut echoed).await?;
         assert_eq!(echoed, message);
-        Ok(())
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn mixed_versions_work_both_ways_then_converge_to_mux() -> Result<()> {
-        let mux_connections = Arc::new(AtomicUsize::new(0));
-        let legacy_connections = Arc::new(AtomicUsize::new(0));
-        let headers = Arc::new(Mutex::new(Vec::new()));
-        let server_ep = Endpoint::bind(presets::N0).await?;
-        let router = Router::builder(server_ep)
-            .accept(
-                MUX_ALPN,
-                MuxEcho {
-                    connections: mux_connections.clone(),
-                    headers,
-                },
-            )
-            .accept(
-                LEGACY_ECHO_ALPN,
-                LegacyEcho {
-                    connections: legacy_connections.clone(),
-                },
-            )
-            .spawn();
-        router.endpoint().online().await;
-        let server_addr = router.endpoint().addr();
-
-        // The same peer first behaves like an old build with no mux ALPN.
-        router.endpoint().set_alpns(vec![LEGACY_ECHO_ALPN.to_vec()]);
-        let new_client = Endpoint::bind(presets::N0).await?;
-        let (opened_tx, _opened_rx) = mpsc::unbounded_channel();
-        let manager = PeerConnections::new(new_client.id(), opened_tx);
-        let legacy_protocol = str::from_utf8(LEGACY_ECHO_ALPN)?;
-        let (first, second) = tokio::join!(
-            manager.open_mux_stream(
-                &new_client,
-                0,
-                &server_addr,
-                legacy_protocol,
-                StreamActivity::Application,
-            ),
-            manager.open_mux_stream(
-                &new_client,
-                0,
-                &server_addr,
-                legacy_protocol,
-                StreamActivity::Application,
-            ),
-        );
-        assert_echo(first?, b"new-to-old-1").await?;
-        assert_echo(second?, b"new-to-old-2").await?;
-        assert_eq!(legacy_connections.load(Ordering::SeqCst), 2);
-        assert_eq!(mux_connections.load(Ordering::SeqCst), 0);
-        assert_eq!(manager.peer_count().await, 0, "fallback must not be cached");
-        assert_eq!(
-            manager.mux_connect_attempts.load(Ordering::SeqCst),
-            1,
-            "the compatibility window must suppress repeated rejected mux handshakes"
-        );
-        assert_eq!(
-            manager
-                .legacy_fallbacks
-                .lock()
-                .await
-                .get(&(server_addr.id, 0))
-                .map(|fallback| fallback.uses),
-            Some(2),
-            "every direct fallback use must be countable"
-        );
-        assert_eq!(
-            manager.legacy_notices.lock().await.len(),
-            1,
-            "repeated fallback must log once per peer and generation"
-        );
-
-        // An old-style client can still use a direct ALPN on a new server.
-        let old_client = Endpoint::bind(presets::N0).await?;
-        let old_connection = old_client
-            .connect(server_addr.clone(), LEGACY_ECHO_ALPN)
-            .await?;
-        let (send, recv) = old_connection.open_bi().await?;
-        assert_echo(
-            MuxStream {
-                connection: old_connection,
-                send,
-                recv,
-            },
-            b"old-to-new",
-        )
-        .await?;
-        assert_eq!(legacy_connections.load(Ordering::SeqCst), 3);
-
-        // Once the bounded re-probe is due, an upgraded peer returns to mux.
-        router
-            .endpoint()
-            .set_alpns(vec![MUX_ALPN.to_vec(), LEGACY_ECHO_ALPN.to_vec()]);
-        manager
-            .legacy_fallbacks
-            .lock()
-            .await
-            .get_mut(&(server_addr.id, 0))
-            .expect("the old peer must have a fallback record")
-            .retry_after = Instant::now();
-        for message in [b"upgraded-1".as_slice(), b"upgraded-2".as_slice()] {
-            let stream = manager
-                .open_mux_stream(
-                    &new_client,
-                    0,
-                    &server_addr,
-                    str::from_utf8(LEGACY_ECHO_ALPN)?,
-                    StreamActivity::Application,
-                )
-                .await?;
-            assert_echo(stream, message).await?;
-        }
-        assert_eq!(mux_connections.load(Ordering::SeqCst), 1);
-        assert_eq!(manager.peer_count().await, 1);
-        assert_eq!(manager.mux_connect_attempts.load(Ordering::SeqCst), 2);
-
-        router.shutdown().await?;
-        new_client.close().await;
-        old_client.close().await;
         Ok(())
     }
 
@@ -2449,215 +2123,11 @@ mod tests {
         Ok(())
     }
 
-    #[derive(Debug, Clone, Copy)]
-    struct ProcessSample {
-        cpu_seconds: f64,
-        rss_bytes: u64,
-        package_idle_wakes: u64,
-        interrupt_wakes: u64,
-    }
-
-    #[cfg(target_os = "macos")]
-    fn process_sample() -> Result<ProcessSample> {
-        let mut info = std::mem::MaybeUninit::<libc::rusage_info_v4>::zeroed();
-        // SAFETY: proc_pid_rusage writes one rusage_info_v4 into this aligned,
-        // zeroed buffer. A zero return confirms that it initialized the buffer.
-        let status = unsafe {
-            libc::proc_pid_rusage(
-                libc::getpid(),
-                libc::RUSAGE_INFO_V4,
-                info.as_mut_ptr().cast(),
-            )
-        };
-        if status != 0 {
-            return Err(std::io::Error::last_os_error()).context("read process resource use");
-        }
-        // SAFETY: the successful call initialized the complete version 4 value.
-        let info = unsafe { info.assume_init() };
-        Ok(ProcessSample {
-            cpu_seconds: (info.ri_user_time + info.ri_system_time) as f64 / 1_000_000_000.0,
-            rss_bytes: info.ri_resident_size,
-            package_idle_wakes: info.ri_pkg_idle_wkups,
-            interrupt_wakes: info.ri_interrupt_wkups,
-        })
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    fn process_sample() -> Result<ProcessSample> {
-        bail!("the wake-frequency measurement requires macOS process counters")
-    }
-
-    fn unique_connections(streams: &[MuxStream]) -> Vec<Connection> {
-        let mut seen = HashSet::new();
-        streams
-            .iter()
-            .filter(|&stream| seen.insert(stream.connection.stable_id()))
-            .map(|stream| stream.connection.clone())
-            .collect()
-    }
-
-    fn network_totals(connections: &[Connection]) -> (u64, u64, u64) {
-        connections.iter().fold((0, 0, 0), |totals, connection| {
-            let stats = connection.stats();
-            (
-                totals.0 + stats.udp_tx.bytes + stats.udp_rx.bytes,
-                totals.1 + stats.udp_tx.datagrams + stats.udp_rx.datagrams,
-                totals.2 + stats.udp_tx.ios + stats.udp_rx.ios,
-            )
-        })
-    }
-
-    async fn open_measurement_stream(
-        mode: &str,
-        manager: &PeerConnections,
-        client: &Endpoint,
-        server: &EndpointAddr,
-    ) -> Result<MuxStream> {
-        if mode == "mux" {
-            manager
-                .open_mux_stream(client, 1, server, "measure", StreamActivity::Application)
-                .await
-        } else {
-            manager.open_legacy(client, server, "measure").await
-        }
-    }
-
     async fn prove_measurement_stream(stream: &mut MuxStream) -> Result<()> {
         stream.send.write_all(b"x").await?;
         let mut reply = [0u8; 1];
         stream.recv.read_exact(&mut reply).await?;
         assert_eq!(&reply, b"x");
-        Ok(())
-    }
-
-    /// Compare the idle cost of 16 mux streams against 16 direct connections.
-    ///
-    /// Run each mode in a fresh process. The default window is 30 minutes:
-    /// `FABRIC_MUX_MEASURE_MODE=mux cargo test --lib idle_mux_value_measurement -- --ignored --nocapture`
-    /// Repeat with `FABRIC_MUX_MEASURE_MODE=direct`.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[ignore = "30-minute mux value measurement"]
-    async fn idle_mux_value_measurement() -> Result<()> {
-        let mode = std::env::var("FABRIC_MUX_MEASURE_MODE")
-            .context("set FABRIC_MUX_MEASURE_MODE to mux or direct")?;
-        if mode != "mux" && mode != "direct" {
-            bail!("FABRIC_MUX_MEASURE_MODE must be mux or direct");
-        }
-        let window_seconds = std::env::var("FABRIC_MUX_MEASURE_SECONDS")
-            .ok()
-            .map(|value| value.parse::<u64>())
-            .transpose()?
-            .unwrap_or(30 * 60);
-        if window_seconds == 0 {
-            bail!("FABRIC_MUX_MEASURE_SECONDS must be greater than zero");
-        }
-
-        let mux_connections = Arc::new(AtomicUsize::new(0));
-        let legacy_connections = Arc::new(AtomicUsize::new(0));
-        let server_endpoint = Endpoint::bind(presets::N0).await?;
-        let router = Router::builder(server_endpoint)
-            .accept(
-                MUX_ALPN,
-                MuxEcho {
-                    connections: mux_connections,
-                    headers: Arc::new(Mutex::new(Vec::new())),
-                },
-            )
-            .accept(
-                b"measure",
-                LegacyEcho {
-                    connections: legacy_connections,
-                },
-            )
-            .spawn();
-        router.endpoint().online().await;
-        let server = router.endpoint().addr();
-        let client = Endpoint::bind(presets::N0).await?;
-        let (opened_tx, _opened_rx) = mpsc::unbounded_channel();
-        let manager = Arc::new(PeerConnections::new(client.id(), opened_tx));
-
-        let mut streams = Vec::with_capacity(16);
-        for _ in 0..16 {
-            let mut stream = open_measurement_stream(&mode, &manager, &client, &server).await?;
-            prove_measurement_stream(&mut stream).await?;
-            streams.push(stream);
-        }
-        let idle_connections = unique_connections(&streams);
-        let network_start = network_totals(&idle_connections);
-        let process_start = process_sample()?;
-        println!(
-            "measurement_start mode={mode} window_seconds={window_seconds} logical_sessions=16 connections={} pid={} cpu_seconds={:.6} rss_bytes={} package_idle_wakes={} interrupt_wakes={} network_bytes={} datagrams={} ios={}",
-            idle_connections.len(),
-            std::process::id(),
-            process_start.cpu_seconds,
-            process_start.rss_bytes,
-            process_start.package_idle_wakes,
-            process_start.interrupt_wakes,
-            network_start.0,
-            network_start.1,
-            network_start.2,
-        );
-
-        tokio::time::sleep(Duration::from_secs(window_seconds)).await;
-
-        let process_end = process_sample()?;
-        let network_end = network_totals(&idle_connections);
-        let cpu_seconds = process_end.cpu_seconds - process_start.cpu_seconds;
-        let package_idle_wakes = process_end
-            .package_idle_wakes
-            .saturating_sub(process_start.package_idle_wakes);
-        let interrupt_wakes = process_end
-            .interrupt_wakes
-            .saturating_sub(process_start.interrupt_wakes);
-        let network_bytes = network_end.0.saturating_sub(network_start.0);
-        println!(
-            "measurement_idle mode={mode} window_seconds={window_seconds} connections={} cpu_seconds={cpu_seconds:.6} cpu_one_core_percent={:.6} rss_start_bytes={} rss_end_bytes={} package_idle_wakes={package_idle_wakes} package_idle_wakes_per_second={:.6} interrupt_wakes={interrupt_wakes} interrupt_wakes_per_second={:.6} network_bytes={network_bytes} network_bytes_per_second={:.3} datagrams={} ios={}",
-            idle_connections.len(),
-            cpu_seconds / window_seconds as f64 * 100.0,
-            process_start.rss_bytes,
-            process_end.rss_bytes,
-            package_idle_wakes as f64 / window_seconds as f64,
-            interrupt_wakes as f64 / window_seconds as f64,
-            network_bytes as f64 / window_seconds as f64,
-            network_end.1.saturating_sub(network_start.1),
-            network_end.2.saturating_sub(network_start.2),
-        );
-
-        let mut recovery_micros = Vec::with_capacity(160);
-        for _ in 0..10 {
-            for connection in unique_connections(&streams) {
-                connection.close(0u32.into(), b"mux value recovery sample");
-            }
-            let mut attempts = tokio::task::JoinSet::new();
-            for _ in 0..16 {
-                let mode = mode.clone();
-                let manager = manager.clone();
-                let client = client.clone();
-                let server = server.clone();
-                attempts.spawn(async move {
-                    let started = Instant::now();
-                    let stream = open_measurement_stream(&mode, &manager, &client, &server).await?;
-                    Ok::<_, anyhow::Error>((started.elapsed(), stream))
-                });
-            }
-            streams.clear();
-            while let Some(result) = attempts.join_next().await {
-                let (duration, mut stream) = result??;
-                prove_measurement_stream(&mut stream).await?;
-                recovery_micros.push(duration.as_micros() as u64);
-                streams.push(stream);
-            }
-        }
-        recovery_micros.sort_unstable();
-        let p95 = recovery_micros[(recovery_micros.len() * 95).div_ceil(100) - 1];
-        println!(
-            "measurement_recovery mode={mode} samples={} p95_micros={p95} final_connections={}",
-            recovery_micros.len(),
-            unique_connections(&streams).len(),
-        );
-
-        router.shutdown().await?;
-        client.close().await;
         Ok(())
     }
 }

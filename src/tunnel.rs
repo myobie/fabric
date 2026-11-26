@@ -1274,10 +1274,7 @@ async fn run_client_attach_loop(
             )
             .await
         } else {
-            let peer_addr = match connections
-                .resolve_peer_or_legacy_hint(&home, &peer, EndpointAddr::new(session.peer_id()))
-                .await
-            {
+            let peer_addr = match connections.resolve_peer(&home, &peer).await {
                 Ok(addr) => addr,
                 Err(error) => return fail_permanently(&session, notices.as_ref(), error).await,
             };

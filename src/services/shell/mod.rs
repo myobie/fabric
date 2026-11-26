@@ -24,15 +24,10 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-/// Legacy one-shot shell framing. This ALPN is wire-compatible with every
-/// released Fabric shell and must never carry generic tunnel frames.
-pub const SHELL_ALPN: &[u8] = b"fabric/shell/0";
-pub const SHELL_PROTOCOL: &str = "fabric/shell/0";
 /// Resumable shell framing carried by the generic tunnel session protocol.
-pub const RESUMABLE_SHELL_ALPN: &[u8] = b"fabric/shell/1";
-/// The word a peer's allow array uses for this service. Both wire versions
-/// answer to it: a permission is about the service, not about which version
-/// negotiated it.
+pub const SHELL_ALPN: &[u8] = b"fabric/shell/1";
+pub const SHELL_PROTOCOL: &str = "fabric/shell/1";
+/// The word a peer's allow array uses for this service.
 pub const SERVICE: &str = "shell";
 
 pub mod client;
@@ -84,18 +79,11 @@ where
     write_server_frame(send, ServerFrame::Exit(exit_code)).await
 }
 
-const PROTOCOLS: &[Protocol] = &[
-    Protocol {
-        alpn: RESUMABLE_SHELL_ALPN,
-        resumable: true,
-        accept_event: "builtin_resumable_shell_accept",
-    },
-    Protocol {
-        alpn: SHELL_ALPN,
-        resumable: false,
-        accept_event: "builtin_legacy_shell_accept",
-    },
-];
+const PROTOCOLS: &[Protocol] = &[Protocol {
+    alpn: SHELL_ALPN,
+    resumable: true,
+    accept_event: "builtin_resumable_shell_accept",
+}];
 
 /// The status that ends a wait inside a live session. The client stops treating
 /// Ctrl-C as "stop waiting" when it sees this, so the key reaches the remote
@@ -141,9 +129,6 @@ impl Service for Shell {
                 return Some(bytes);
             }
             Notice::Unavailable { .. } => return None,
-            Notice::FallingBack => {
-                encode_server_status("peer does not support resumable shell; using legacy shell/0")
-            }
             Notice::Connecting { waited, delay } => encode_server_status(&format!(
                 "waiting for a connection to the peer ({}s so far); trying again in {:.1}s; \
                  Ctrl-C stops",
@@ -152,10 +137,6 @@ impl Service for Shell {
             )),
             Notice::Probing { error, delay } => encode_server_status(&format!(
                 "connection unavailable ({error}); probing remote shell protocol again in {:.1}s",
-                delay.as_secs_f32()
-            )),
-            Notice::RetryingFallback { error, delay } => encode_server_status(&format!(
-                "legacy shell unavailable ({error}); retrying before session start in {:.1}s",
                 delay.as_secs_f32()
             )),
             Notice::Reconnecting {
@@ -969,24 +950,12 @@ mod tests {
     async fn waits_in_progress_read_as_they_always_have() {
         let delay = Duration::from_millis(2_500);
         assert_eq!(
-            only_status(Notice::FallingBack).await,
-            "peer does not support resumable shell; using legacy shell/0"
-        );
-        assert_eq!(
             only_status(Notice::Probing {
                 error: "gone: reset",
                 delay
             })
             .await,
             "connection unavailable (gone: reset); probing remote shell protocol again in 2.5s"
-        );
-        assert_eq!(
-            only_status(Notice::RetryingFallback {
-                error: "gone",
-                delay
-            })
-            .await,
-            "legacy shell unavailable (gone); retrying before session start in 2.5s"
         );
         assert_eq!(
             only_status(Notice::Reconnecting {

@@ -138,7 +138,7 @@ const PRIVATE_MODES: &[(u16, bool)] = &[
     (7, true),     // DECAWM: auto-wrap
     (9, false),    // X10 mouse reporting
     (25, true),    // DECTCEM: cursor visible
-    (47, false),   // alternate screen (legacy)
+    (47, false),   // alternate screen (mode 47)
     (66, false),   // DECNKM: application keypad
     (1000, false), // mouse reporting: clicks
     (1001, false), // mouse reporting: highlight

@@ -2026,8 +2026,7 @@ impl DaemonState {
 
         let queue_timeout_ms = Arc::new(AtomicU64::new(options.queue_timeout_ms));
         // A service's one-shot protocol is one raw stream per local connection.
-        // A resumable protocol negotiates its own tunnel session and falls back
-        // to the service's one-shot protocol when the peer does not speak it.
+        // A resumable protocol negotiates its own tunnel session.
         let listener_task = match self.services.find(&alpn) {
             Some((service, protocol)) if protocol.resumable => {
                 tokio::spawn(run_resumable_dial_socket(
@@ -5160,9 +5159,7 @@ impl DaemonState {
 fn accepted_alpns(services: &Services, exposures: &HashMap<Vec<u8>, Exposure>) -> Vec<Vec<u8>> {
     let mut alpns = Vec::with_capacity(exposures.len() + 8);
     alpns.push(crate::trust::admit::ADMIT_ALPN.to_vec());
-    if mux::MUX_ENABLED {
-        alpns.push(mux::MUX_ALPN.to_vec());
-    }
+    alpns.push(mux::MUX_ALPN.to_vec());
     alpns.push(BUILTIN_ECHO_ALPN.to_vec());
     alpns.extend(services.alpns().map(<[u8]>::to_vec));
     alpns.extend(exposures.keys().cloned());
@@ -5552,7 +5549,6 @@ async fn run_resumable_dial_socket(
                 let endpoint_rx = endpoint_rx.clone();
                 let home = home.clone();
                 let peer = peer.clone();
-                let peer_addr = peer_addr.clone();
                 let service = service.clone();
                 let cancel = daemon_cancel.clone();
                 let drop_rx = drop_rx.clone();
@@ -5577,7 +5573,6 @@ async fn run_resumable_dial_socket(
                         peer_connections,
                         home,
                         peer,
-                        peer_addr,
                         service,
                         protocol,
                         cancel,
@@ -5609,7 +5604,6 @@ async fn handle_resumable_dial_socket_connection(
     peer_connections: Arc<mux::PeerConnections>,
     home: FabricHome,
     peer: String,
-    peer_addr: EndpointAddr,
     service: Arc<dyn Service>,
     protocol: &'static services::Protocol,
     cancel: CancellationToken,
@@ -5618,16 +5612,10 @@ async fn handle_resumable_dial_socket_connection(
     recorder: ConnectionRecorder,
 ) -> Result<()> {
     let name = service.name();
-    let fallback = service
-        .protocols()
-        .iter()
-        .find(|candidate| !candidate.resumable);
     let mut attempt = 0usize;
     let mut waiting_since: Option<Instant> = None;
     loop {
-        let current_peer_addr = peer_connections
-            .resolve_peer_or_legacy_hint(&home, &peer, peer_addr.clone())
-            .await?;
+        let current_peer_addr = peer_connections.resolve_peer(&home, &peer).await?;
         let endpoint = {
             let current = endpoint_rx.borrow();
             current.clone()
@@ -5698,24 +5686,6 @@ async fn handle_resumable_dial_socket_connection(
                 if tunnel::is_permanent_failure(&error) {
                     return Err(error.context(format!("peer refused resumable {name}")));
                 }
-                if let Some(fallback) = fallback
-                    && alpn_unsupported(&error)
-                {
-                    write_service_notice(&mut local, service.as_ref(), Notice::FallingBack).await?;
-                    return run_fallback_after_selection(
-                        local,
-                        endpoint_rx,
-                        peer_connections,
-                        home,
-                        peer,
-                        current_peer_addr,
-                        service,
-                        protocol,
-                        fallback,
-                        cancel,
-                    )
-                    .await;
-                }
                 attempt = attempt.saturating_add(1);
                 let delay = protocol_probe_delay(attempt);
                 if mux::is_peer_offline(&error)
@@ -5752,78 +5722,6 @@ async fn handle_resumable_dial_socket_connection(
             }
         }
     }
-}
-
-/// The peer does not speak the service's resumable protocol: connect its
-/// one-shot protocol directly, retrying until a session starts.
-#[allow(clippy::too_many_arguments)]
-async fn run_fallback_after_selection(
-    mut local: UnixStream,
-    mut endpoint_rx: watch::Receiver<CurrentEndpoint>,
-    peer_connections: Arc<mux::PeerConnections>,
-    home: FabricHome,
-    peer: String,
-    peer_addr: EndpointAddr,
-    service: Arc<dyn Service>,
-    newest: &'static services::Protocol,
-    fallback: &'static services::Protocol,
-    cancel: CancellationToken,
-) -> Result<()> {
-    let mut attempt = 0usize;
-    loop {
-        let current_peer_addr = peer_connections
-            .resolve_peer_or_legacy_hint(&home, &peer, peer_addr.clone())
-            .await?;
-        let endpoint = endpoint_rx.borrow().endpoint.clone();
-        let connected = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Ok(()),
-            changed = endpoint_rx.changed() => {
-                if changed.is_err() {
-                    return Ok(());
-                }
-                continue;
-            }
-            connected = endpoint.connect(current_peer_addr, fallback.alpn) => connected,
-        };
-        match connected {
-            Ok(connection) => {
-                let (send, recv) = connection.open_bi().await?;
-                return pipe_unix_iroh(local, send, recv, service.bridge()).await;
-            }
-            Err(error) => {
-                let error = anyhow::Error::new(error);
-                if alpn_unsupported(&error) {
-                    return Err(error.context(format!(
-                        "peer supports neither {} nor {}",
-                        short_protocol_name(newest),
-                        short_protocol_name(fallback)
-                    )));
-                }
-                attempt = attempt.saturating_add(1);
-                let delay = protocol_probe_delay(attempt);
-                let error = format!("{error:#}");
-                write_service_notice(
-                    &mut local,
-                    service.as_ref(),
-                    Notice::RetryingFallback {
-                        error: &error,
-                        delay,
-                    },
-                )
-                .await?;
-                if !wait_for_protocol_retry(delay, &cancel, &mut endpoint_rx).await {
-                    return Ok(());
-                }
-            }
-        }
-    }
-}
-
-/// `shell/1` for `fabric/shell/1`: the words an error names a protocol by.
-fn short_protocol_name(protocol: &services::Protocol) -> &'static str {
-    let name = protocol.name();
-    name.strip_prefix("fabric/").unwrap_or(name)
 }
 
 /// Tell a service's local command something in the service's own framing.
@@ -6857,8 +6755,8 @@ mod tests {
             FAILURE_LOG_INTERVAL,
         );
         let cancel = CancellationToken::new();
-        let absent = BackoffKey::dial("peer-a", shell::RESUMABLE_SHELL_ALPN);
-        let healthy = BackoffKey::dial("peer-b", shell::RESUMABLE_SHELL_ALPN);
+        let absent = BackoffKey::dial("peer-a", shell::SHELL_ALPN);
+        let healthy = BackoffKey::dial("peer-b", shell::SHELL_ALPN);
 
         for _ in 0..6 {
             backoff
@@ -6926,7 +6824,7 @@ mod tests {
         );
         let cancel = CancellationToken::new();
         let exec = BackoffKey::dial("peer-a", exec::EXEC_ALPN);
-        let shell = BackoffKey::dial("peer-a", shell::RESUMABLE_SHELL_ALPN);
+        let shell = BackoffKey::dial("peer-a", shell::SHELL_ALPN);
 
         for _ in 0..4 {
             backoff
@@ -6957,7 +6855,7 @@ mod tests {
             FAILURE_LOG_INTERVAL,
         );
         let cancel = CancellationToken::new();
-        let key = BackoffKey::dial("peer-a", shell::RESUMABLE_SHELL_ALPN);
+        let key = BackoffKey::dial("peer-a", shell::SHELL_ALPN);
 
         backoff.record_failure(&key, "dial", &"boom").await;
         assert_eq!(backoff.states.lock().await.len(), 1);
@@ -7911,7 +7809,7 @@ mod tests {
             .dial_alpn(
                 "server",
                 shell::SHELL_PROTOCOL,
-                shell::RESUMABLE_SHELL_ALPN.to_vec(),
+                shell::SHELL_ALPN.to_vec(),
                 false,
             )
             .await?;
@@ -8721,7 +8619,7 @@ mod tests {
             .dial_alpn(
                 "server",
                 shell::SHELL_PROTOCOL,
-                shell::RESUMABLE_SHELL_ALPN.to_vec(),
+                shell::SHELL_ALPN.to_vec(),
                 false,
             )
             .await?;
@@ -8837,7 +8735,7 @@ mod tests {
             .dial_alpn(
                 "server",
                 shell::SHELL_PROTOCOL,
-                shell::RESUMABLE_SHELL_ALPN.to_vec(),
+                shell::SHELL_ALPN.to_vec(),
                 false,
             )
             .await?;
@@ -9060,7 +8958,7 @@ mod tests {
             .dial_alpn(
                 "server",
                 shell::SHELL_PROTOCOL,
-                shell::RESUMABLE_SHELL_ALPN.to_vec(),
+                shell::SHELL_ALPN.to_vec(),
                 false,
             )
             .await?;
@@ -9131,7 +9029,7 @@ mod tests {
             .dial_alpn(
                 "server",
                 shell::SHELL_PROTOCOL,
-                shell::RESUMABLE_SHELL_ALPN.to_vec(),
+                shell::SHELL_ALPN.to_vec(),
                 false,
             )
             .await?;
@@ -9522,7 +9420,7 @@ mod tests {
             .dial_alpn(
                 "shell-peer",
                 shell::SHELL_PROTOCOL,
-                shell::RESUMABLE_SHELL_ALPN.to_vec(),
+                shell::SHELL_ALPN.to_vec(),
                 false,
             )
             .await?;
@@ -9774,7 +9672,7 @@ mod tests {
             .dial_alpn(
                 "server",
                 shell::SHELL_PROTOCOL,
-                shell::RESUMABLE_SHELL_ALPN.to_vec(),
+                shell::SHELL_ALPN.to_vec(),
                 false,
             )
             .await?;
@@ -10543,7 +10441,7 @@ mod tests {
 
         // A CI host dialling in by itself, on each ALPN it could use. It is
         // not let in at all, so none of them gets as far as a stream.
-        for alpn in [exec::EXEC_ALPN, shell::RESUMABLE_SHELL_ALPN, mux::MUX_ALPN] {
+        for alpn in [exec::EXEC_ALPN, shell::SHELL_ALPN, mux::MUX_ALPN] {
             match outsider.connect(dev.addr(), alpn).await {
                 Err(_) => {}
                 Ok(connection) => {
@@ -10899,11 +10797,6 @@ mod tests {
             service_name_for_alpn(&services, crate::services::send_file::SEND_FILE_ALPN),
         ];
         assert_eq!(mapped, ["shell", "exec", "echo", "send-file"]);
-        assert_eq!(
-            service_name_for_alpn(&services, shell::RESUMABLE_SHELL_ALPN),
-            "shell",
-            "both shell wire versions must use one permission name"
-        );
         // Every protocol of every service answers to that service's word.
         for name in services.names() {
             for protocol in services.named(name).unwrap().protocols() {

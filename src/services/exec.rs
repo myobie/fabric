@@ -958,7 +958,6 @@ mod notice_tests {
     #[test]
     fn exec_has_nothing_to_say_about_a_resumable_session() {
         assert!(Exec.notice(&Notice::Resumed).is_none());
-        assert!(Exec.notice(&Notice::FallingBack).is_none());
     }
 }
 

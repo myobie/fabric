@@ -135,8 +135,6 @@ pub enum Notice<'a> {
     Refused { error: &'a str },
     /// The daemon could not open a stream to the peer for the service.
     Unavailable { error: &'a str },
-    /// The peer does not speak the newest protocol; the older one is used.
-    FallingBack,
     /// The peer is away, so the daemon is waiting for a connection to it:
     /// `waited` so far, the next attempt after `delay`. A roaming peer is not
     /// an error, and this is not reported as one.
@@ -146,12 +144,6 @@ pub enum Notice<'a> {
     },
     /// No resumable session could be started yet; trying again after `delay`.
     Probing {
-        error: &'a str,
-        delay: std::time::Duration,
-    },
-    /// The older protocol could not be reached either; trying again after
-    /// `delay`.
-    RetryingFallback {
         error: &'a str,
         delay: std::time::Duration,
     },

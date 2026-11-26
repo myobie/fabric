@@ -92,10 +92,10 @@ impl ProtocolHandler for LegacyDisabledShell {
 #[test]
 fn legacy_and_resumable_shell_alpns_stay_separate() {
     assert_eq!(shell::SHELL_ALPN, b"fabric/shell/0");
-    assert_eq!(shell::RESUMABLE_SHELL_ALPN, b"fabric/shell/1");
+    assert_eq!(shell::SHELL_ALPN, b"fabric/shell/1");
     assert_ne!(
         shell::SHELL_ALPN,
-        shell::RESUMABLE_SHELL_ALPN,
+        shell::SHELL_ALPN,
         "the resumable tunnel framing must never reuse the legacy ALPN"
     );
 }
