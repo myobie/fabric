@@ -9,7 +9,7 @@
 use std::{collections::HashSet, fmt, str::FromStr, time::Duration};
 
 use anyhow::{Context, Result, bail};
-use iroh::{EndpointId, PublicKey};
+use iroh::{EndpointAddr, EndpointId, PublicKey};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use time::OffsetDateTime;
 
@@ -65,14 +65,37 @@ impl<'de> Deserialize<'de> for Subject {
 /// The service name that, in `deny`, means every service.
 pub const EVERYTHING: &str = "*";
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// One `[[trust]]` entry, as written in the file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TrustRule {
     pub who: Subject,
-    /// A label for people. Policy never keys on it.
+    /// A label for people. Policy never keys on it. On a node rule it is also
+    /// the name commands accept for the peer, so node rule names are unique.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// Node rules only: where to dial the node, when discovery should not be
+    /// asked. Mainly for deterministic tests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub addr: Option<EndpointAddr>,
+    /// Node rules only: the node is expected to disconnect and return, such as
+    /// a laptop. Its absence is normal and must not drive failure recovery.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub roaming: bool,
+    /// Node rules only: this machine may dial the node, and the node may never
+    /// use anything here, nor connect here at all, whatever `allow` says. For a
+    /// host that runs code this machine does not trust, such as a CI runner.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub dial_only: bool,
+    /// Node rules only: the node only ever connects to this machine, such as a
+    /// phone. It is served under its grants; this machine never dials, probes
+    /// or announces to it. The opposite of `dial_only`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub inbound_only: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allow: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -102,6 +125,10 @@ impl TrustRule {
         Self {
             who,
             name: None,
+            addr: None,
+            roaming: false,
+            dial_only: false,
+            inbound_only: false,
             allow: Vec::new(),
             deny: Vec::new(),
             expires: None,
@@ -116,6 +143,40 @@ impl TrustRule {
     }
 
     fn validate(&self) -> Result<()> {
+        if let Some(name) = &self.name
+            && name.trim().is_empty()
+        {
+            bail!("trust rule for {}: name cannot be empty", self.who);
+        }
+        match self.who {
+            Subject::Key(_) => {
+                let node_only = [
+                    ("addr", self.addr.is_some()),
+                    ("roaming", self.roaming),
+                    ("dial_only", self.dial_only),
+                    ("inbound_only", self.inbound_only),
+                ];
+                if let Some((field, _)) = node_only.iter().find(|(_, set)| *set) {
+                    bail!(
+                        "trust rule for {}: {field} only applies to node: rules",
+                        self.who
+                    );
+                }
+            }
+            Subject::Node(node) => {
+                if let Some(addr) = &self.addr
+                    && addr.id != node
+                {
+                    bail!("address hint for {node} points at {}", addr.id);
+                }
+                if self.dial_only && self.inbound_only {
+                    bail!(
+                        "trust rule for {}: dial_only and inbound_only are opposite directions",
+                        self.who
+                    );
+                }
+            }
+        }
         if let Subject::Node(_) = self.who {
             let key_only = [
                 ("expires", self.expires.is_some()),
@@ -186,10 +247,16 @@ pub struct TrustRules {
 impl TrustRules {
     pub fn new(rules: Vec<TrustRule>) -> Result<Self> {
         let mut seen = HashSet::new();
+        let mut names = HashSet::new();
         for rule in &rules {
             rule.validate()?;
             if !seen.insert(rule.who) {
                 bail!("two trust rules name {}; merge them into one", rule.who);
+            }
+            if let (Subject::Node(_), Some(name)) = (rule.who, &rule.name)
+                && !names.insert(name.as_str())
+            {
+                bail!("duplicate peer name {name:?}");
             }
         }
         Ok(Self { rules })
@@ -302,6 +369,10 @@ impl TrustRules {
     ) -> Vec<&TrustRule> {
         let mut rules = Vec::with_capacity(2);
         if let Some(rule) = self.rule_for(&Subject::Node(*node)) {
+            if rule.dial_only {
+                // Dialled from here, never let in or granted anything.
+                return Vec::new();
+            }
             rules.push(rule);
         }
         if let Some(key) = admitted_by
@@ -314,15 +385,12 @@ impl TrustRules {
 
     /// Add a rule, or replace the one with the same subject.
     pub fn upsert(&mut self, rule: TrustRule) -> Result<()> {
-        rule.validate()?;
-        match self
-            .rules
-            .iter_mut()
-            .find(|existing| existing.who == rule.who)
-        {
+        let mut rules = self.rules.clone();
+        match rules.iter_mut().find(|existing| existing.who == rule.who) {
             Some(existing) => *existing = rule,
-            None => self.rules.push(rule),
+            None => rules.push(rule),
         }
+        *self = Self::new(rules)?;
         Ok(())
     }
 

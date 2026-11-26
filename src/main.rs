@@ -165,12 +165,6 @@ enum Commands {
         /// Run in the foreground instead of spawning a background daemon.
         #[arg(long)]
         foreground: bool,
-        /// Accepted for compatibility. peers.toml decides shell availability.
-        #[arg(long, hide = true)]
-        allow_shell: bool,
-        /// Accepted for compatibility. peers.toml decides exec availability.
-        #[arg(long, hide = true)]
-        allow_exec: bool,
         /// Maximum total server-side tunnel sessions.
         #[arg(long)]
         server_session_max_total: Option<usize>,
@@ -184,14 +178,7 @@ enum Commands {
     /// Stop the local fabric daemon.
     Down,
     /// Restart the local fabric daemon through a detached helper.
-    Restart {
-        /// Accepted for compatibility. peers.toml decides shell availability.
-        #[arg(long, hide = true, conflicts_with = "no_allow_shell")]
-        allow_shell: bool,
-        /// Accepted for compatibility. peers.toml decides shell availability.
-        #[arg(long, hide = true)]
-        no_allow_shell: bool,
-    },
+    Restart,
     /// Expose a local service to trusted peers under an ALPN protocol.
     Expose {
         protocol: String,
@@ -375,10 +362,6 @@ enum Commands {
     #[command(hide = true)]
     Daemon {
         #[arg(long)]
-        allow_shell: bool,
-        #[arg(long)]
-        allow_exec: bool,
-        #[arg(long)]
         server_session_max_total: Option<usize>,
         #[arg(long)]
         server_session_max_per_peer: Option<usize>,
@@ -387,16 +370,10 @@ enum Commands {
     },
     /// Internal restart detacher.
     #[command(hide = true)]
-    RestartDetacher {
-        #[arg(long)]
-        allow_shell: bool,
-    },
+    RestartDetacher,
     /// Internal restart worker.
     #[command(hide = true)]
-    RestartHelper {
-        #[arg(long)]
-        allow_shell: bool,
-    },
+    RestartHelper,
 }
 
 /// Grants and limits for a `[[trust]]` rule, shared by every command that
@@ -548,18 +525,6 @@ enum IdentityCommands {
 enum ServiceCommands {
     /// Install and start a user service for the foreground daemon.
     Install {
-        /// Accepted for compatibility. peers.toml decides shell availability.
-        #[arg(long, hide = true, conflicts_with = "no_allow_shell")]
-        allow_shell: bool,
-        /// Accepted for compatibility. peers.toml decides shell availability.
-        #[arg(long, hide = true)]
-        no_allow_shell: bool,
-        /// Accepted for compatibility. peers.toml decides exec availability.
-        #[arg(long, hide = true, conflicts_with = "no_allow_exec")]
-        allow_exec: bool,
-        /// Accepted for compatibility. peers.toml decides exec availability.
-        #[arg(long, hide = true)]
-        no_allow_exec: bool,
         /// Memory ceiling applied by systemd/launchd, in MiB. Unset by default:
         /// a healthy working set depends on the node's load, so Fabric
         /// declares no ceiling unless an operator measures one and asks for it.
@@ -758,8 +723,6 @@ async fn run(cli: Cli) -> Result<()> {
                             endpoint_addr,
                             exposed_protocols,
                             dial_sockets,
-                            allow_shell,
-                            allow_exec,
                             peers,
                             connection_telemetry,
                             connection_telemetry_window,
@@ -789,8 +752,6 @@ async fn run(cli: Cli) -> Result<()> {
                                 &endpoint_addr,
                                 &exposed_protocols,
                                 &dial_sockets,
-                                allow_shell,
-                                allow_exec,
                                 &peers,
                                 &connection_telemetry,
                                 &connection_telemetry_window,
@@ -911,8 +872,6 @@ async fn run(cli: Cli) -> Result<()> {
                     proxy,
                     ca_roots,
                     foreground,
-                    allow_shell,
-                    allow_exec,
                     server_session_max_total,
                     server_session_max_per_peer,
                     server_session_detached_ttl_secs,
@@ -943,8 +902,6 @@ async fn run(cli: Cli) -> Result<()> {
                         config.save(&home)?;
                     }
                     let options = daemon_options(
-                        allow_shell,
-                        allow_exec,
                         server_session_max_total,
                         server_session_max_per_peer,
                         server_session_detached_ttl_secs,
@@ -969,24 +926,18 @@ async fn run(cli: Cli) -> Result<()> {
                     wait_for_daemon_stop(&home, Duration::from_secs(15)).await?;
                     println!("stopped");
                 }
-                Commands::Restart {
-                    allow_shell,
-                    no_allow_shell,
-                } => {
-                    let allow_shell = allow_override(allow_shell, no_allow_shell);
-                    let response =
-                        match send_control(&home, ControlRequest::Restart { allow_shell }).await {
-                            Ok(response) => response,
-                            Err(error) => {
-                                warn_home_daemon_mismatch(&home).await;
-                                return Err(error);
-                            }
-                        };
+                Commands::Restart => {
+                    let response = match send_control(&home, ControlRequest::Restart).await {
+                        Ok(response) => response,
+                        Err(error) => {
+                            warn_home_daemon_mismatch(&home).await;
+                            return Err(error);
+                        }
+                    };
                     match response {
-                        ControlResponse::Restarting { log, allow_shell } => {
+                        ControlResponse::Restarting { log } => {
                             println!("restart scheduled");
                             println!("log\t{}", log.display());
-                            let _ = allow_shell;
                         }
                         response => bail!("unexpected daemon response: {response:?}"),
                     }
@@ -1295,10 +1246,6 @@ async fn run(cli: Cli) -> Result<()> {
                 }
                 Commands::Service { command } => match command {
                     ServiceCommands::Install {
-                        allow_shell,
-                        no_allow_shell,
-                        allow_exec,
-                        no_allow_exec,
                         memory_max_mb,
                         no_memory_max_mb,
                         macos_signing_identity,
@@ -1307,8 +1254,6 @@ async fn run(cli: Cli) -> Result<()> {
                         service::install(
                             &home,
                             ServiceInstallOptions {
-                                allow_shell: allow_override(allow_shell, no_allow_shell),
-                                allow_exec: allow_override(allow_exec, no_allow_exec),
                                 memory_max_mb: optional_override(memory_max_mb, no_memory_max_mb),
                                 macos_signing_identity: optional_override(
                                     macos_signing_identity,
@@ -1409,8 +1354,6 @@ async fn run(cli: Cli) -> Result<()> {
                     }
                 },
                 Commands::Daemon {
-                    allow_shell,
-                    allow_exec,
                     server_session_max_total,
                     server_session_max_per_peer,
                     server_session_detached_ttl_secs,
@@ -1418,8 +1361,6 @@ async fn run(cli: Cli) -> Result<()> {
                     if let Err(error) = run_daemon_with_options(
                         home,
                         daemon_options(
-                            allow_shell,
-                            allow_exec,
                             server_session_max_total,
                             server_session_max_per_peer,
                             server_session_detached_ttl_secs,
@@ -1431,11 +1372,11 @@ async fn run(cli: Cli) -> Result<()> {
                         std::process::exit(1);
                     }
                 }
-                Commands::RestartDetacher { allow_shell } => {
-                    run_restart_detacher(&home, allow_shell)?;
+                Commands::RestartDetacher => {
+                    run_restart_detacher(&home)?;
                 }
-                Commands::RestartHelper { allow_shell } => {
-                    run_restart_helper(&home, allow_shell).await?;
+                Commands::RestartHelper => {
+                    run_restart_helper(&home).await?;
                 }
             }
         }
@@ -2352,8 +2293,6 @@ fn print_status(
     endpoint_addr: &serde_json::Value,
     exposed_protocols: &[String],
     dial_sockets: &[PathBuf],
-    _allow_shell: bool,
-    _allow_exec: bool,
     peers: &[PeerReachability],
     connection_telemetry: &BTreeMap<String, PeerTelemetry>,
     connection_telemetry_window: &TelemetryWindow,
@@ -2702,26 +2641,14 @@ fn joined_or_dash(values: &[String]) -> String {
     }
 }
 
-/// Resolve an enable/disable flag pair into a tri-state override: `Some(true)` to
-/// enable, `Some(false)` to explicitly disable, `None` to leave the persisted
-/// value untouched. Shared by the shell and exec allow flags.
-/// The same tri-state as `allow_override`, for a value that is itself optional.
-/// Nothing said keeps the persisted value; the `--no-` flag clears it.
+/// A tri-state override for an optional value: `Some(Some(v))` sets it,
+/// `Some(None)` clears it with the `--no-` flag, and `None` keeps the
+/// persisted value.
 fn optional_override<T>(value: Option<T>, clear: bool) -> Option<Option<T>> {
     if clear {
         return Some(None);
     }
     value.map(Some)
-}
-
-fn allow_override(enable: bool, disable: bool) -> Option<bool> {
-    if enable {
-        Some(true)
-    } else if disable {
-        Some(false)
-    } else {
-        None
-    }
 }
 
 /// Probe exit codes are the machine-readable answer. 0 through 3 are answers
@@ -2791,22 +2718,18 @@ fn print_probe_line(
 }
 
 fn daemon_options(
-    allow_shell: bool,
-    allow_exec: bool,
     server_session_max_total: Option<usize>,
     server_session_max_per_peer: Option<usize>,
     server_session_detached_ttl_secs: Option<u64>,
 ) -> DaemonOptions {
     DaemonOptions {
-        allow_shell,
-        allow_exec,
         server_session_max_total,
         server_session_max_per_peer,
         server_session_detached_ttl_secs,
     }
 }
 
-fn run_restart_detacher(home: &FabricHome, _allow_shell: bool) -> Result<()> {
+fn run_restart_detacher(home: &FabricHome) -> Result<()> {
     println!(
         "restart detacher started: version={}",
         fabric::version_string()
@@ -3051,7 +2974,7 @@ async fn reconcile_identity_daemon(home: &FabricHome, expected: iroh::EndpointId
     Ok(())
 }
 
-async fn run_restart_helper(home: &FabricHome, _allow_shell: bool) -> Result<()> {
+async fn run_restart_helper(home: &FabricHome) -> Result<()> {
     println!(
         "restart helper started: version={}",
         fabric::version_string()
@@ -3451,8 +3374,6 @@ mod identity_review_tests {
                             endpoint_addr: serde_json::Value::Null,
                             exposed_protocols: vec![],
                             dial_sockets: vec![],
-                            allow_shell: false,
-                            allow_exec: false,
                             audit: None,
                         }
                     }

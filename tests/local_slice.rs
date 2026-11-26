@@ -1367,13 +1367,13 @@ async fn exec_expose_spawn_failure_closes_local_stream_and_daemon_survives() -> 
     fs::write(
         node_a_home.peers_path(),
         format!(
-            "format = 99\n\n[[peers]]\nid = \"{}\"\nname = \"node-b\"\nallow = [\"echo\"]\n",
+            "format = 99\n\n[[trust]]\nwho = \"node:{}\"\nname = \"node-b\"\nallow = [\"echo\"]\n",
             node_b.id()
         ),
     )?;
     assert!(
         run_fabric(&node_a_home, &["reload-peers"]).is_err(),
-        "unknown peers.toml format unexpectedly reloaded"
+        "a peers.toml with an unknown field unexpectedly reloaded"
     );
     // A rejected file changes nothing: the book in force stays in force.
     let ping = node_b.ping("node-a").await?;
@@ -2038,7 +2038,7 @@ async fn separate_peer_and_daemon_configs_restore_on_restart() -> Result<()> {
     let node_a_home = FabricHome::new(node_a_dir.path());
     let node_b_home = FabricHome::new(node_b_dir.path());
 
-    let node_a = FabricNode::start_with_options(node_a_home.clone(), true).await?;
+    let node_a = FabricNode::start(node_a_home.clone()).await?;
     let node_b = FabricNode::start(node_b_home.clone()).await?;
 
     trust_peer(
@@ -2072,7 +2072,7 @@ async fn separate_peer_and_daemon_configs_restore_on_restart() -> Result<()> {
     assert!(raw_config.contains("stdio-cat"));
     assert!(!raw_config.contains("node-b"));
     let raw_peers = fs::read_to_string(node_a_home.peers_path())?;
-    assert!(raw_peers.contains("allow_shell = true"));
+    assert!(raw_peers.contains("\"shell\""));
     assert!(raw_peers.contains("node-b"));
 
     node_a.shutdown().await?;
@@ -2642,7 +2642,7 @@ async fn declarative_peer_config_is_loaded_on_start() -> Result<()> {
     let node_b_id = generate_identity_file(&node_b_home.identity_path())?;
     fs::write(
         node_a_home.peers_path(),
-        format!("[[peers]]\nid = \"{node_b_id}\"\nname = \"node-b\"\nallow = [\"echo\"]\n"),
+        format!("[[trust]]\nwho = \"node:{node_b_id}\"\nname = \"node-b\"\nallow = [\"echo\"]\n"),
     )?;
 
     let node_a = FabricNode::start(node_a_home.clone()).await?;
@@ -2693,7 +2693,7 @@ async fn declarative_peer_config_can_be_reloaded_without_restart() -> Result<()>
     fs::write(
         node_a_home.peers_path(),
         format!(
-            "allow_shell = true\nallow_exec = false\n\n[[peers]]\nid = \"{}\"\nname = \"node-b\"\nallow = [\"echo\"]\n",
+            "[[trust]]\nwho = \"node:{}\"\nname = \"node-b\"\nallow = [\"echo\"]\n",
             node_b.id()
         ),
     )?;
@@ -2990,12 +2990,12 @@ async fn peer_file_remains_authoritative_when_daemon_config_is_created() -> Resu
     fs::write(
         node_a_home.peers_path(),
         format!(
-            "allow_shell = true\n\n[[peers]]\nid = \"{}\"\nname = \"node-b\"\nallow = [\"echo\"]\n",
+            "[[trust]]\nwho = \"node:{}\"\nname = \"node-b\"\nallow = [\"echo\"]\n",
             node_b.id()
         ),
     )?;
 
-    let node_a = FabricNode::start_with_options(node_a_home.clone(), true).await?;
+    let node_a = FabricNode::start(node_a_home.clone()).await?;
     trust_peer(
         &node_b_home,
         &node_b,
@@ -3005,10 +3005,7 @@ async fn peer_file_remains_authoritative_when_daemon_config_is_created() -> Resu
     )
     .await?;
 
-    let ControlResponse::Status { allow_shell, .. } = wait_for_status(&node_a_home).await? else {
-        panic!("unexpected status response");
-    };
-    assert!(!allow_shell, "legacy global key created a shell grant");
+    wait_for_status(&node_a_home).await?;
     let ping = node_b.ping("node-a").await?;
     assert_eq!(ping.bytes, 32);
     assert!(!node_a_home.config_path().exists());
@@ -3243,11 +3240,11 @@ async fn assert_status_does_not_expose(home: &FabricHome, protocol: &str) -> Res
 }
 
 async fn assert_status_has_shell_grant(home: &FabricHome) -> Result<()> {
-    let response = wait_for_status(home).await?;
-    let ControlResponse::Status { allow_shell, .. } = response else {
-        panic!("unexpected response: {response:?}");
-    };
-    assert!(allow_shell, "daemon should report a peer shell grant");
+    wait_for_status(home).await?;
+    assert!(
+        PeerBook::load(home)?.grants_service("shell"),
+        "peers.toml should grant a peer shell"
+    );
     Ok(())
 }
 

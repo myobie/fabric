@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     fs,
     io::Write,
     path::{Path, PathBuf},
@@ -7,13 +7,11 @@ use std::{
 };
 
 use crate::error::{ErrorCode, FabricError};
-use crate::log_eprintln as eprintln;
 use anyhow::{Context, Result, bail};
 use iroh::{EndpointAddr, EndpointId, SecretKey};
 use serde::{Deserialize, Serialize};
-use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, Value};
 
-use crate::trust::{Decision, MemberStore, Members, TrustRule, TrustRules};
+use crate::trust::{Decision, MemberStore, Members, Subject, TrustRule, TrustRules};
 
 pub const DEFAULT_EXEC_MAX_CHILDREN: usize = 32;
 pub const DEFAULT_SERVER_SESSION_MAX_TOTAL: usize = 64;
@@ -120,52 +118,18 @@ fn write_secret_file(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+/// A node rule, as the rest of fabric asks about peers. See `TrustRule` for
+/// what each field means.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Peer {
     pub id: EndpointId,
     pub name: Option<String>,
     pub addr: Option<EndpointAddr>,
-    /// This peer is expected to disconnect and return, such as a laptop.
-    /// Its absence is normal and must not drive failure recovery.
-    #[serde(default, skip_serializing_if = "is_false")]
     pub roaming: bool,
-    /// This machine may dial the peer, and the peer may never use anything
-    /// here: no service, no exposure, no file transfer, and it is not
-    /// let in as an inbound connection at all.
-    ///
-    /// For a host that runs code this machine does not trust, such as a CI
-    /// runner. Fabric enforces it where grants are decided, so it holds
-    /// whatever `allow` says, and whatever a later `fabric add` or hand edit
-    /// writes there. A saved file always carries `allow = []` for
-    /// such a peer, so a rolled-back build that has never heard of this field
-    /// grants it nothing either.
-    #[serde(default, skip_serializing_if = "is_false")]
     pub dial_only: bool,
-    /// The peer only ever connects to this machine, such as a phone: it is
-    /// served under its grants when it connects, and this machine never dials,
-    /// probes or announces to it.
-    ///
-    /// The opposite direction from `dial_only`, and the two cannot be combined.
-    /// Without this flag a peer that cannot be dialled is probed every few
-    /// seconds and reported offline for as long as it is not connected.
-    #[serde(default, skip_serializing_if = "is_false")]
     pub inbound_only: bool,
-    /// Which services this peer may reach, by the NAME a person types:
-    /// `shell`, `exec`, `echo`, `send-file`, or any exposed protocol such as `web`.
-    ///
-    /// NAMES A SERVICE, NOT A PORT, and that is deliberate. Fabric publishes
-    /// named services; the port is a detail of the exposing side that never
-    /// crosses the wire. A permission naming a port would name something the
-    /// peer cannot see and this machine can change without telling anyone.
-    ///
-    /// Fabric is an allow list. A service not in this list is refused,
-    /// including one exposed later. An omitted field becomes an empty list and
-    /// grants nothing.
-    ///
-    /// Policy keys on `id` and never on `name`. A name is a local label that
-    /// can be changed at any time, and a permission that follows a rename is a
-    /// permission granted to whoever inherits the label.
-    #[serde(default)]
+    /// The services the node rule allows, by the name a person types. A
+    /// service is a NAME, not a port.
     pub allow: Vec<String>,
 }
 
@@ -235,49 +199,27 @@ impl std::fmt::Display for Denied {
     }
 }
 
-const PEER_FILE_FORMAT: u8 = 2;
-const ROLLBACK_MIRROR_COMMENT: &str = "\
-# allow_shell and allow_exec are GENERATED ROLLBACK MIRRORS.\n\
-#        EDITING THEM DOES NOTHING in format 2. Change each peer's allow array.\n\
-#        Fabric overwrites both mirrors on its next save. They exist only so a\n\
-#        restored 0.2.5 binary reads the same policy after an update rollback.\n";
-
 #[derive(Debug, Clone, Default)]
 pub struct PeerBook {
-    peers: Vec<Peer>,
-    /// `[[trust]]` rules from the same file. See docs/trust.md.
+    /// The `[[trust]]` rules: the whole of `peers.toml`. See docs/trust.md.
     trust: TrustRules,
+    /// The node rules as peers, derived from `trust` whenever it changes.
+    peers: Vec<Peer>,
     /// Nodes admitted by proving an admission key. Runtime state, loaded from
     /// the member store, never written to this file.
     members: std::sync::Arc<Members>,
 }
 
+/// `peers.toml`: nothing but `[[trust]]` rules.
 #[derive(Debug, Default, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct StoredPeerBook {
-    #[serde(default)]
-    format: Option<u8>,
-    #[serde(default)]
-    allow_shell: Option<bool>,
-    #[serde(default)]
-    allow_exec: Option<bool>,
-    #[serde(default)]
-    peers: Vec<Peer>,
     #[serde(default)]
     trust: Vec<TrustRule>,
 }
 
 #[derive(Serialize)]
 struct StoredPeerBookRef<'a> {
-    format: u8,
-    // REMOVE IN 0.2.7, but only when the newest rollback binary understands
-    // format 2. A machine can skip a release, so the capability of the actual
-    // rollback binary is the condition. A release number alone is not proof.
-    //
-    // These are generated compatibility mirrors for a restored 0.2.5 binary.
-    // The format 2 reader never uses them to grant access.
-    allow_shell: bool,
-    allow_exec: bool,
-    peers: &'a [Peer],
     #[serde(skip_serializing_if = "slice_is_empty")]
     trust: &'a [TrustRule],
 }
@@ -291,7 +233,10 @@ impl Serialize for PeerBook {
     where
         S: serde::Serializer,
     {
-        self.stored().serialize(serializer)
+        StoredPeerBookRef {
+            trust: self.trust.rules(),
+        }
+        .serialize(serializer)
     }
 }
 
@@ -301,19 +246,47 @@ impl<'de> Deserialize<'de> for PeerBook {
         D: serde::Deserializer<'de>,
     {
         let stored = StoredPeerBook::deserialize(deserializer)?;
-        Self::from_stored(stored)
-            .map(|(book, _, _)| book)
-            .map_err(serde::de::Error::custom)
+        let trust = TrustRules::new(stored.trust).map_err(serde::de::Error::custom)?;
+        Ok(Self::from_rules(trust))
     }
 }
 
-/// A peer file as read: its path, the book, whether it needs migrating, and
-/// the grants a migration removed.
-type LoadedPeerFile = (PathBuf, PeerBook, bool, Vec<String>);
-
 impl PeerBook {
+    fn from_rules(trust: TrustRules) -> Self {
+        let mut book = Self {
+            trust,
+            peers: Vec::new(),
+            members: Default::default(),
+        };
+        book.derive_peers();
+        book
+    }
+
+    /// Rebuild the peer view from the node rules.
+    fn derive_peers(&mut self) {
+        let mut peers: Vec<Peer> = self
+            .trust
+            .rules()
+            .iter()
+            .filter_map(|rule| match rule.who {
+                Subject::Node(id) => Some(Peer {
+                    id,
+                    name: rule.name.clone(),
+                    addr: rule.addr.clone(),
+                    roaming: rule.roaming,
+                    dial_only: rule.dial_only,
+                    inbound_only: rule.inbound_only,
+                    allow: rule.allow.clone(),
+                }),
+                Subject::Key(_) => None,
+            })
+            .collect();
+        peers.sort_by_key(|peer| (peer.name.clone().unwrap_or_default(), peer.id.to_string()));
+        self.peers = peers;
+    }
+
     pub fn load(home: &FabricHome) -> Result<Self> {
-        let mut book = Self::load_policy(home)?;
+        let mut book = Self::read(home)?;
         book.members = std::sync::Arc::new(Self::member_store(home).load()?);
         Ok(book)
     }
@@ -323,149 +296,75 @@ impl PeerBook {
         MemberStore::new(home.trust_members_path())
     }
 
-    fn load_policy(home: &FabricHome) -> Result<Self> {
-        if let Some((path, book, migrated, removed_grants)) = Self::load_existing(home)? {
-            if migrated || path != home.peers_path() {
-                book.write_peer_file(home)?;
-                if migrated {
-                    report_legacy_policy_migration(&path, &removed_grants);
-                }
+    fn read(home: &FabricHome) -> Result<Self> {
+        let path = home.peers_path();
+        let raw = match fs::read_to_string(&path) {
+            Ok(raw) => raw,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self::default());
             }
-            if path != home.peers_path() {
-                home.remove_legacy_peer_config()?;
+            Err(error) => {
+                return Err(error).with_context(|| format!("failed to read {}", path.display()));
             }
-            Self::remove_embedded_config_peers(home)?;
-            return Ok(book);
-        }
-
-        let mut config = FabricConfig::load(home)?;
-        if config.peers.is_empty() {
-            if config.legacy_allow_shell.is_some() || config.legacy_allow_exec.is_some() {
-                config.legacy_allow_shell = None;
-                config.legacy_allow_exec = None;
-                config.save(home)?;
-            }
-            return Ok(Self::default());
-        }
-
-        let stored = StoredPeerBook {
-            format: None,
-            allow_shell: config.allow_shell(),
-            allow_exec: config.allow_exec(),
-            peers: std::mem::take(&mut config.peers),
-            trust: Vec::new(),
         };
-        let (book, _, removed_grants) = Self::from_stored(stored)?;
-        book.validate()?;
-        book.write_peer_file(home)?;
-        report_legacy_policy_migration(&home.config_path(), &removed_grants);
-        config.legacy_allow_shell = None;
-        config.legacy_allow_exec = None;
-        config.save(home)?;
-        Ok(book)
-    }
-
-    /// Read, parse and validate the peer file without writing anything.
-    pub(crate) fn check(home: &FabricHome) -> Result<()> {
-        Self::load_existing(home).map(|_| ())
-    }
-
-    fn load_existing(home: &FabricHome) -> Result<Option<LoadedPeerFile>> {
-        let Some(path) = home.existing_peers_path() else {
-            return Ok(None);
-        };
-        let raw = fs::read_to_string(&path)
-            .with_context(|| format!("failed to read {}", path.display()))?;
-        let stored: StoredPeerBook =
-            toml::from_str(&raw).with_context(|| format!("failed to parse {}", path.display()))?;
-        let (book, migrated, removed_grants) = Self::from_stored(stored)
-            .with_context(|| format!("failed to load {}", path.display()))?;
-        book.validate()?;
-        Ok(Some((path, book, migrated, removed_grants)))
-    }
-
-    fn from_stored(mut stored: StoredPeerBook) -> Result<(Self, bool, Vec<String>)> {
-        let mut removed_grants = Vec::new();
-        let migrated = match stored.format {
-            None => {
-                let allow_shell = stored.allow_shell.unwrap_or(false);
-                let allow_exec = stored.allow_exec.unwrap_or(false);
-                for peer in &mut stored.peers {
-                    let label = peer.name.as_deref().unwrap_or("unnamed peer");
-                    if !allow_shell {
-                        if peer.allow.iter().any(|grant| grant == "shell") {
-                            removed_grants.push(format!(
-                                "shell from peer {label:?} because legacy allow_shell was {}",
-                                if stored.allow_shell.is_some() {
-                                    "false"
-                                } else {
-                                    "omitted, which meant false"
-                                }
-                            ));
-                        }
-                        peer.allow.retain(|grant| grant != "shell");
-                    }
-                    if !allow_exec {
-                        if peer.allow.iter().any(|grant| grant == "exec") {
-                            removed_grants.push(format!(
-                                "exec from peer {label:?} because legacy allow_exec was {}",
-                                if stored.allow_exec.is_some() {
-                                    "false"
-                                } else {
-                                    "omitted, which meant false"
-                                }
-                            ));
-                        }
-                        peer.allow.retain(|grant| grant != "exec");
-                    }
-                }
-                true
-            }
-            Some(PEER_FILE_FORMAT) => false,
-            Some(format) => bail!(
-                "unsupported peers.toml format {format}; this binary supports format {PEER_FILE_FORMAT}"
-            ),
-        };
-        Ok((
-            Self {
-                peers: stored.peers,
-                trust: TrustRules::new(stored.trust)?,
-                members: Default::default(),
-            },
-            migrated,
-            removed_grants,
-        ))
-    }
-
-    fn stored(&self) -> StoredPeerBookRef<'_> {
-        StoredPeerBookRef {
-            format: PEER_FILE_FORMAT,
-            allow_shell: self.grants_service("shell"),
-            allow_exec: self.grants_service("exec"),
-            peers: &self.peers,
-            trust: self.trust.rules(),
-        }
+        toml::from_str(&raw).with_context(|| format!("failed to load {}", path.display()))
     }
 
     pub fn save(&self, home: &FabricHome) -> Result<()> {
-        self.validate()?;
-        // A dial-only peer is always written with an empty allow list, so a
-        // build that does not know the flag grants it nothing either.
+        // A dial-only node is always written with an empty allow list.
         if self
-            .peers
+            .trust
+            .rules()
             .iter()
-            .any(|peer| peer.dial_only && !peer.allow.is_empty())
+            .any(|rule| rule.dial_only && !rule.allow.is_empty())
         {
-            let mut clean = self.clone();
-            for peer in clean.peers.iter_mut().filter(|peer| peer.dial_only) {
-                peer.allow.clear();
-            }
-            return clean.save(home);
+            let rules = self
+                .trust
+                .rules()
+                .iter()
+                .cloned()
+                .map(|mut rule| {
+                    if rule.dial_only {
+                        rule.allow.clear();
+                    }
+                    rule
+                })
+                .collect();
+            return Self::from_rules(TrustRules::new(rules)?).save(home);
         }
-        self.write_peer_file(home)?;
-        home.remove_legacy_peer_config()?;
-        Self::remove_embedded_config_peers(home)?;
-        Ok(())
+        home.prepare()?;
+        let path = home.peers_path();
+        // Keep the comment block a person wrote above the rules. Comments
+        // inside a `[[trust]]` table do not survive a command's edit.
+        let header = match fs::read_to_string(&path) {
+            Ok(existing)
+                if toml::from_str::<StoredPeerBook>(&existing)
+                    .is_ok_and(|stored| stored.trust.as_slice() == self.trust.rules()) =>
+            {
+                // Nothing changed: leave a hand-written file exactly as it is.
+                return Ok(());
+            }
+            Ok(existing) => existing
+                .lines()
+                .take_while(|line| {
+                    let line = line.trim_start();
+                    line.is_empty() || line.starts_with('#')
+                })
+                .map(|line| format!("{line}\n"))
+                .collect::<String>(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Self::PEER_FILE_HEADER.to_string()
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("failed to read {}", path.display()));
+            }
+        };
+        let mut raw = header;
+        if !raw.is_empty() && !raw.ends_with("\n\n") {
+            raw.push('\n');
+        }
+        raw.push_str(&toml::to_string_pretty(self)?);
+        write_atomic(&path, raw.as_bytes())
     }
 
     /// The header written above a new `peers.toml`.
@@ -474,131 +373,30 @@ impl PeerBook {
     /// A rule someone has to go and read is a rule that gets designed around by
     /// somebody who did read it.
     const PEER_FILE_HEADER: &'static str = "\
-# fabric peers. Written by `fabric add` and `fabric remove`; safe to edit.
+# fabric trust rules: who may connect to this machine and what they may use.
+# Written by `fabric trust` and `fabric add`/`fabric remove`; safe to edit,
+# then run `fabric reload-peers`. See docs/trust.md.
 #
-# allow_shell and allow_exec are GENERATED ROLLBACK MIRRORS.
-#        EDITING THEM DOES NOTHING in format 2. Change each peer's allow array.
-#        Fabric overwrites both mirrors on its next save. They exist only so a
-#        restored 0.2.5 binary reads the same policy after an update rollback.
+# who    \"node:<id>\" for one machine, or \"key:<id>\" for every holder of an
+#        admission key. PERMISSIONS KEY ON THIS AND ONLY THIS.
+# name   a label. On a node rule it is also the name commands accept for that
+#        peer. Nothing about permissions follows a rename.
+# allow  which services the subject may use, by name: shell, exec, echo,
+#        send-file, or any protocol you expose such as web. Anything unlisted
+#        is refused, including a service you expose later.
+# deny   services the subject may never use; \"*\" means everything. Wins over
+#        any grant.
 #
-# id     the peer's identity. PERMISSIONS KEY ON THIS AND ONLY THIS.
-# name   a local label for your convenience. You can rename it at any time,
-#        and nothing about permissions follows the rename. Never write a rule
-#        that depends on a name.
-# roaming  whether this peer is expected to disconnect and return. Defaults
-#        to false. An absent roaming peer is away, not failed.
-# dial_only  this machine may dial the peer, and the peer may never use
-#        anything here: no service, no files, and no inbound
-#        connection at all. For a host that runs code you do not trust, such
-#        as a CI runner. Whatever allow says, it grants such a peer nothing,
-#        and fabric keeps allow = [] beside it. Set it with `fabric add --dial-only`;
-#        undo it by removing the peer.
-# inbound_only  the peer only ever connects to this machine, such as a phone.
-#        It is served under its allow list when it connects, and this machine
-#        never dials, probes or announces to it, so it is not reported offline.
-#        The opposite of dial_only; the two cannot be combined. Set it with
-#        `fabric add --inbound-only`; undo it by removing the peer.
-# allow  which services this peer may reach, by the name a person types:
-#        shell, exec, echo, send-file, or any protocol you expose such as web.
-#        Fabric is an allow list. Anything unlisted is refused, including a
-#        service you expose later. Omit this field to grant no services.
+# Node rules only:
+# addr          where to dial the node instead of asking discovery.
+# roaming       the node is expected to disconnect and return.
+# dial_only     this machine may dial the node; it may never connect here or
+#               use anything here, whatever allow says.
+# inbound_only  the node only connects here; this machine never dials it.
 #
-# A service is a NAME, not a port. The port belongs to whichever side runs
-# `fabric expose`, and it never crosses the wire.
+# Key rules only: expires, ephemeral_after, max_members (see docs/trust.md).
 
 ";
-
-    fn write_peer_file(&self, home: &FabricHome) -> Result<()> {
-        home.prepare()?;
-        let path = home.peers_path();
-        let serialized = toml::to_string_pretty(self)?;
-        let raw = match home.existing_peers_path() {
-            Some(existing_path) => {
-                let existing = fs::read_to_string(&existing_path)
-                    .with_context(|| format!("failed to read {}", existing_path.display()))?;
-                self.upsert_peer_document(&existing, &serialized, &existing_path)?
-            }
-            None => format!("{}{}", Self::PEER_FILE_HEADER, serialized),
-        };
-        write_atomic(&path, raw.as_bytes())
-    }
-
-    fn upsert_peer_document(
-        &self,
-        existing: &str,
-        serialized: &str,
-        path: &Path,
-    ) -> Result<String> {
-        let before: StoredPeerBook = toml::from_str(existing)
-            .with_context(|| format!("failed to parse {}", path.display()))?;
-        let before_book = Self {
-            peers: before.peers.clone(),
-            trust: TrustRules::new(before.trust.clone())?,
-            members: Default::default(),
-        };
-        before_book.validate()?;
-        let mut document: DocumentMut = existing
-            .parse()
-            .with_context(|| format!("failed to edit {}", path.display()))?;
-        // New nested tables need positions between existing table headers.
-        // Wide gaps preserve the parsed order and give each edit that space.
-        spread_table_positions(document.as_table_mut());
-        let desired: DocumentMut = serialized
-            .parse()
-            .context("failed to prepare the peers.toml update")?;
-        let desired_root = desired.as_table();
-        let root = document.as_table_mut();
-
-        if before.format != Some(PEER_FILE_FORMAT) {
-            upsert_table_field(root, desired_root, "format")?;
-        }
-        let stored = self.stored();
-        if before.allow_shell != Some(stored.allow_shell) {
-            upsert_table_field(root, desired_root, "allow_shell")?;
-        }
-        if before.allow_exec != Some(stored.allow_exec) {
-            upsert_table_field(root, desired_root, "allow_exec")?;
-        }
-        ensure_rollback_mirror_comment(root);
-        let appended_peers = upsert_peer_tables(root, desired_root, &before.peers, &self.peers)?;
-        // Rules are replaced as a whole when they change. Comments inside a
-        // `[[trust]]` table do not survive a rule edit made by a command.
-        if before.trust.as_slice() != self.trust.rules() {
-            upsert_table_field(root, desired_root, "trust")?;
-        }
-
-        let mut updated = document.to_string();
-        // A peer address contains nested tables. Append each complete record so
-        // its address stays directly after its own `[[peers]]` header.
-        for peer in appended_peers {
-            if !updated.ends_with('\n') {
-                updated.push('\n');
-            }
-            if !updated.ends_with("\n\n") {
-                updated.push('\n');
-            }
-            updated.push_str(&toml::to_string_pretty(&PeerEntries {
-                peers: std::slice::from_ref(&peer),
-            })?);
-        }
-        Ok(updated)
-    }
-
-    fn remove_embedded_config_peers(home: &FabricHome) -> Result<()> {
-        if !home.config_path().exists() {
-            return Ok(());
-        }
-        let mut config = FabricConfig::load(home)?;
-        let has_legacy_policy =
-            config.legacy_allow_shell.is_some() || config.legacy_allow_exec.is_some();
-        if config.peers.is_empty() && !has_legacy_policy {
-            return Ok(());
-        }
-        config.peers.clear();
-        config.legacy_allow_shell = None;
-        config.legacy_allow_exec = None;
-        config.save(home)
-    }
 
     pub fn peers(&self) -> &[Peer] {
         &self.peers
@@ -612,91 +410,63 @@ impl PeerBook {
 
     /// May `id` reach `service`? The ONLY place this question is answered.
     ///
-    /// Trusted and permitted are two different answers. A peer absent from the
-    /// book is `NotTrusted`; a peer present but restricted is `NotPermitted`.
-    ///
-    /// This peer grant is the complete policy for the service.
+    /// Trusted and permitted are two different answers. A node no rule applies
+    /// to is `NotTrusted`; one a rule applies to without this grant is
+    /// `NotPermitted`, or `NoGrants` when nothing grants it anything at all.
     pub fn may(&self, id: &EndpointId, service: &str) -> Result<(), Denied> {
-        // `[[trust]]` rules first: a deny there wins over everything, and a
-        // grant there needs no `[[peers]]` entry.
-        let ruled = self.trust_decision(id, service);
-        match &ruled {
-            Decision::Denied { .. } => {
-                return Err(Denied::NotPermitted {
-                    service: service.to_string(),
-                });
-            }
-            Decision::Permitted => return Ok(()),
-            Decision::NotPermitted | Decision::NotTrusted => {}
-        }
-        let Some(peer) = self.peers().iter().find(|peer| peer.id == *id) else {
-            return Err(match ruled {
-                Decision::NotPermitted => Denied::NotPermitted {
-                    service: service.to_string(),
-                },
-                _ => Denied::NotTrusted,
-            });
+        let refused = || Denied::NotPermitted {
+            service: service.to_string(),
         };
-        // Before the allow list is read, so nothing written there matters.
-        if peer.dial_only {
-            return Err(Denied::NotPermitted {
-                service: service.to_string(),
-            });
+        if self.is_dial_only(id) {
+            return Err(refused());
         }
-        match &peer.allow {
-            allowed if allowed.is_empty() => Err(Denied::NoGrants {
-                service: service.to_string(),
-            }),
-            allowed if allowed.iter().any(|s| s == service) => Ok(()),
-            _ => Err(Denied::NotPermitted {
-                service: service.to_string(),
-            }),
+        match self.trust_decision(id, service) {
+            Decision::Permitted => Ok(()),
+            Decision::Denied { .. } => Err(refused()),
+            Decision::NotTrusted => Err(Denied::NotTrusted),
+            Decision::NotPermitted => {
+                let granted_nothing = self
+                    .trust
+                    .grants(id, self.members.key_of(id), time::OffsetDateTime::now_utc())
+                    .is_empty()
+                    && self
+                        .trust
+                        .rule_for(&Subject::Node(*id))
+                        .is_some_and(|rule| rule.allow.is_empty() && rule.deny.is_empty());
+                if granted_nothing {
+                    Err(Denied::NoGrants {
+                        service: service.to_string(),
+                    })
+                } else {
+                    Err(refused())
+                }
+            }
         }
     }
 
-    /// The peers let in as inbound connections: every peer but a dial-only one,
-    /// which this machine dials and which never gets to dial it.
+    /// The nodes let in as inbound connections right now: node rules (but not
+    /// dial-only ones) and members admitted by a live key.
     pub fn trusted_ids(&self) -> HashSet<EndpointId> {
         let now = time::OffsetDateTime::now_utc();
-        self.peers()
+        self.members
+            .all()
             .iter()
-            .filter(|peer| !peer.dial_only)
-            .map(|peer| peer.id)
-            .chain(self.members.all().iter().map(|member| member.node))
-            .chain(self.trust.rules().iter().filter_map(|rule| match rule.who {
-                crate::trust::Subject::Node(node) => Some(node),
-                crate::trust::Subject::Key(_) => None,
-            }))
+            .map(|member| member.node)
+            .chain(self.peers.iter().map(|peer| peer.id))
             .filter(|id| self.accepts_inbound_at(id, now))
             .collect()
     }
 
-    /// Is `id` a peer that may connect to this machine at all?
+    /// Is `id` a node that may connect to this machine at all?
     pub fn accepts_inbound(&self, id: &EndpointId) -> bool {
         self.accepts_inbound_at(id, time::OffsetDateTime::now_utc())
     }
 
     fn accepts_inbound_at(&self, id: &EndpointId, now: time::OffsetDateTime) -> bool {
-        let admitted_by = self.members.key_of(id);
-        let denied_everything = self
-            .trust
-            .rule_for(&crate::trust::Subject::Node(*id))
-            .is_some_and(|rule| {
-                rule.deny
-                    .iter()
-                    .any(|s| s == crate::trust::rules::EVERYTHING)
-            });
-        if denied_everything {
-            return false;
-        }
-        self.trust.trusts(id, admitted_by, now)
-            || self
-                .peers()
-                .iter()
-                .any(|peer| peer.id == *id && !peer.dial_only)
+        self.trust.trusts(id, self.members.key_of(id), now)
     }
 
-    /// What the `[[trust]]` rules alone say about `id` reaching `service` now.
+    /// What the `[[trust]]` rules say about `id` reaching `service` now.
     pub fn trust_decision(&self, id: &EndpointId, service: &str) -> Decision {
         self.trust.decide(
             id,
@@ -711,9 +481,10 @@ impl PeerBook {
         &self.trust
     }
 
-    /// Replace the `[[trust]]` rules, validated, keeping everything else.
+    /// Replace the `[[trust]]` rules, keeping the member list.
     pub fn set_trust(&mut self, trust: TrustRules) {
         self.trust = trust;
+        self.derive_peers();
     }
 
     /// The members admitted by admission key, as last loaded.
@@ -728,14 +499,22 @@ impl PeerBook {
         book
     }
 
-    /// Is `id` a peer this machine dials and never lets in?
+    fn node_rule(&self, peer: &str) -> Option<&TrustRule> {
+        let id = EndpointId::from_str(peer).ok();
+        self.trust.rules().iter().find(|rule| match rule.who {
+            Subject::Node(node) => id == Some(node) || rule.name.as_deref() == Some(peer),
+            Subject::Key(_) => false,
+        })
+    }
+
+    /// Is `id` a node this machine dials and never lets in?
     pub fn is_dial_only(&self, id: &EndpointId) -> bool {
         self.peers()
             .iter()
             .any(|peer| peer.id == *id && peer.dial_only)
     }
 
-    /// Does this peer list grants that a dial-only flag overrides? A file in
+    /// Does this node list grants that a dial-only flag overrides? A file in
     /// that state is safe and contradicts itself; `fabric doctor` says so.
     pub fn ignored_grants(&self, id: &EndpointId) -> bool {
         self.peers()
@@ -743,15 +522,10 @@ impl PeerBook {
             .any(|peer| peer.id == *id && peer.dial_only && !peer.allow.is_empty())
     }
 
-    /// Refuse to put grants on a peer that is dial-only. `peer` is a name or a
+    /// Refuse to put grants on a node that is dial-only. `peer` is a name or a
     /// NodeID; an unknown one is fine, since it will be added without the flag.
     pub fn refuse_grants_for_dial_only(&self, peer: &str, allow: &[String]) -> Result<()> {
-        let id = EndpointId::from_str(peer).ok();
-        let existing = self
-            .peers
-            .iter()
-            .find(|entry| id == Some(entry.id) || entry.name.as_deref() == Some(peer));
-        if allow.is_empty() || !existing.is_some_and(|entry| entry.dial_only) {
+        if allow.is_empty() || !self.node_rule(peer).is_some_and(|rule| rule.dial_only) {
             return Ok(());
         }
         bail!(
@@ -768,13 +542,12 @@ impl PeerBook {
         name: Option<String>,
         addr: Option<EndpointAddr>,
     ) {
-        self.add_with_allow(id, name, addr, Some(Vec::new()));
-        if let Some(peer) = self.peers.iter_mut().find(|peer| peer.id == id) {
-            peer.dial_only = true;
-        }
+        self.upsert_node(id, name, addr, Some(Vec::new()), |rule| {
+            rule.dial_only = true
+        });
     }
 
-    /// Trust `id` as a peer that only connects here. Its grants are kept as
+    /// Trust `id` as a node that only connects here. Its grants are kept as
     /// given: it is served under them when it connects.
     pub fn add_inbound_only(
         &mut self,
@@ -783,21 +556,18 @@ impl PeerBook {
         addr: Option<EndpointAddr>,
         allow: Option<Vec<String>>,
     ) {
-        self.add_with_allow(id, name, addr, allow);
-        if let Some(peer) = self.peers.iter_mut().find(|peer| peer.id == id) {
-            peer.inbound_only = true;
-        }
+        self.upsert_node(id, name, addr, allow, |rule| rule.inbound_only = true);
     }
 
-    /// Is `id` a peer that only connects here, and that this machine never dials?
+    /// Is `id` a node that only connects here, and that this machine never dials?
     pub fn is_inbound_only(&self, id: &EndpointId) -> bool {
         self.peers()
             .iter()
             .any(|peer| peer.id == *id && peer.inbound_only)
     }
 
-    /// The peers this machine may dial, probe and announce to: every peer but
-    /// an inbound-only one.
+    /// The nodes this machine may dial, probe and announce to: every node rule
+    /// but an inbound-only one.
     pub fn dialable_peers(&self) -> impl Iterator<Item = &Peer> {
         self.peers().iter().filter(|peer| !peer.inbound_only)
     }
@@ -806,12 +576,7 @@ impl PeerBook {
     /// unknown one is fine, since it will be added with the flag asked for.
     /// `inbound_only` says which flag is being set now.
     pub fn refuse_opposite_direction(&self, peer: &str, inbound_only: bool) -> Result<()> {
-        let id = EndpointId::from_str(peer).ok();
-        let Some(existing) = self
-            .peers
-            .iter()
-            .find(|entry| id == Some(entry.id) || entry.name.as_deref() == Some(peer))
-        else {
+        let Some(existing) = self.node_rule(peer) else {
             return Ok(());
         };
         if inbound_only && existing.dial_only {
@@ -833,11 +598,11 @@ impl PeerBook {
         self.add_with_allow(id, name, addr, None)
     }
 
-    /// Add a peer, optionally restricting it to a set of services.
+    /// Write the node rule for `id`, optionally setting its grants.
     ///
-    /// An existing entry's `allow` is preserved when this is called without
-    /// one, so re-adding a peer to update its address cannot silently widen its
-    /// permissions.
+    /// An existing rule's `allow` is preserved when this is called without
+    /// one, so re-adding a node to update its address cannot silently widen
+    /// its permissions.
     pub fn add_with_allow(
         &mut self,
         id: EndpointId,
@@ -845,91 +610,82 @@ impl PeerBook {
         addr: Option<EndpointAddr>,
         allow: Option<Vec<String>>,
     ) {
-        let roaming = self
-            .peers
+        self.upsert_node(id, name, addr, allow, |_| {});
+    }
+
+    fn upsert_node(
+        &mut self,
+        id: EndpointId,
+        name: Option<String>,
+        addr: Option<EndpointAddr>,
+        allow: Option<Vec<String>>,
+        flag: impl FnOnce(&mut TrustRule),
+    ) {
+        let who = Subject::Node(id);
+        let mut rule = self
+            .trust
+            .rule_for(&who)
+            .cloned()
+            .unwrap_or_else(|| TrustRule::new(who));
+        rule.name = name;
+        rule.addr = addr;
+        if let Some(allow) = allow {
+            rule.allow = allow;
+        }
+        flag(&mut rule);
+        // A re-add never clears dial-only: undoing it means removing the node.
+        if rule.dial_only {
+            rule.allow.clear();
+        }
+        let mut rules: Vec<TrustRule> = self
+            .trust
+            .rules()
             .iter()
-            .find(|peer| peer.id == id)
-            .is_some_and(|peer| peer.roaming);
-        // A re-add never clears it: undoing dial-only means removing the peer.
-        let dial_only = self
-            .peers
-            .iter()
-            .find(|peer| peer.id == id)
-            .is_some_and(|peer| peer.dial_only);
-        let inbound_only = self
-            .peers
-            .iter()
-            .find(|peer| peer.id == id)
-            .is_some_and(|peer| peer.inbound_only);
-        let allow = allow
-            .or_else(|| {
-                self.peers
-                    .iter()
-                    .find(|peer| peer.id == id)
-                    .map(|peer| peer.allow.clone())
+            .filter(|existing| {
+                existing.who != who
+                    && !(matches!(existing.who, Subject::Node(_))
+                        && rule.name.is_some()
+                        && existing.name == rule.name)
             })
-            .unwrap_or_default();
-        self.peers.retain(|peer| peer.id != id);
-        if let Some(name) = &name {
-            self.peers
-                .retain(|peer| peer.name.as_deref() != Some(name.as_str()));
-        }
-        self.peers.push(Peer {
-            id,
-            name,
-            addr,
-            roaming,
-            dial_only,
-            inbound_only,
-            allow: if dial_only { Vec::new() } else { allow },
-        });
-        self.peers
-            .sort_by_key(|peer| (peer.name.clone().unwrap_or_default(), peer.id.to_string()));
+            .cloned()
+            .collect();
+        rules.push(rule);
+        self.set_trust(TrustRules::new(rules).expect("a node rule built from valid parts"));
     }
 
+    /// Remove the node rule for `peer`, by NodeID or name.
     pub fn remove(&mut self, peer: &str) -> bool {
-        let before = self.peers.len();
-        if let Ok(id) = EndpointId::from_str(peer) {
-            self.peers.retain(|entry| entry.id != id);
-        } else {
-            self.peers
-                .retain(|entry| entry.name.as_deref() != Some(peer));
-        }
-        self.peers.len() != before
+        let Some(who) = self.node_rule(peer).map(|rule| rule.who) else {
+            return false;
+        };
+        let mut trust = self.trust.clone();
+        let removed = trust.remove(&who);
+        self.set_trust(trust);
+        removed
     }
 
-    /// The address to dial `peer` at, by name or NodeID. An inbound-only peer
+    /// The address to dial `peer` at, by name or NodeID. An inbound-only node
     /// has none: this machine never dials it.
     pub fn resolve(&self, peer: &str) -> Result<EndpointAddr> {
         if let Ok(id) = EndpointId::from_str(peer) {
             self.refuse_inbound_only_dial(peer, &id)?;
             return Ok(self.addr_for_id(id));
         }
-
-        let matches: Vec<&Peer> = self
+        match self
             .peers()
             .iter()
-            .filter(|entry| entry.name.as_deref() == Some(peer))
-            .collect();
-        match matches.as_slice() {
-            [entry] => {
+            .find(|entry| entry.name.as_deref() == Some(peer))
+        {
+            Some(entry) => {
                 self.refuse_inbound_only_dial(peer, &entry.id)?;
                 Ok(entry
                     .addr
                     .clone()
                     .unwrap_or_else(|| EndpointAddr::new(entry.id)))
             }
-            [] => Err(FabricError::new(
+            None => Err(FabricError::new(
                 ErrorCode::UnknownPeer,
-                format!(
-                    "unknown peer {peer:?}; add it to peers.toml or use `fabric add <nodeid> [name]`"
-                ),
-            )
-            .peer(peer)
-            .into()),
-            _ => Err(FabricError::new(
-                ErrorCode::InvalidArgument,
-                format!("ambiguous peer name {peer:?}; name it by its node id"),
+                format!("unknown peer {peer:?}; add a node rule with `fabric add <nodeid> [name]`"),
             )
             .peer(peer)
             .into()),
@@ -949,286 +705,6 @@ impl PeerBook {
             .find(|entry| entry.id == id)
             .and_then(|entry| entry.addr.clone())
             .unwrap_or_else(|| EndpointAddr::new(id))
-    }
-
-    fn validate(&self) -> Result<()> {
-        let mut ids = HashSet::new();
-        let mut names = HashMap::new();
-        for peer in &self.peers {
-            if !ids.insert(peer.id) {
-                bail!("duplicate peer id {}", peer.id);
-            }
-            if let Some(name) = &peer.name {
-                if name.trim().is_empty() {
-                    bail!("peer name cannot be empty");
-                }
-                if names.insert(name, peer.id).is_some() {
-                    bail!("duplicate peer name {name:?}");
-                }
-            }
-            if let Some(addr) = &peer.addr
-                && addr.id != peer.id
-            {
-                bail!("address hint for {} points at {}", peer.id, addr.id);
-            }
-        }
-        Ok(())
-    }
-}
-
-fn upsert_peer_tables(
-    root: &mut Table,
-    desired_root: &Table,
-    before: &[Peer],
-    after: &[Peer],
-) -> Result<Vec<Peer>> {
-    if before == after {
-        return Ok(Vec::new());
-    }
-    let Some(desired_tables) = desired_root.get("peers").and_then(Item::as_array_of_tables) else {
-        upsert_table_field(root, desired_root, "peers")?;
-        return Ok(Vec::new());
-    };
-    let Some(current_tables) = root.get_mut("peers").and_then(Item::as_array_of_tables_mut) else {
-        let Some(first) = desired_tables.iter().next() else {
-            upsert_table_field(root, desired_root, "peers")?;
-            return Ok(Vec::new());
-        };
-        let mut first_table = ArrayOfTables::new();
-        first_table.push(first.clone());
-        let first_id = table_endpoint_id(first, "id")
-            .context("the prepared peers.toml update has no first peer id")?;
-        let mut first_item = Item::ArrayOfTables(first_table);
-        let first_position = root.position().unwrap_or(0).saturating_add(1);
-        if let Some(item) = root.get_mut("peers") {
-            replace_item_preserving_decor(item, first_item, first_position);
-        } else {
-            let mut next_position = first_position;
-            assign_item_positions(&mut first_item, &mut next_position);
-            root.insert("peers", first_item);
-        }
-        return Ok(after
-            .iter()
-            .filter(|peer| peer.id != first_id)
-            .cloned()
-            .collect());
-    };
-
-    let desired_ids: HashSet<EndpointId> = after.iter().map(|peer| peer.id).collect();
-    if before.iter().any(|peer| !desired_ids.contains(&peer.id)) {
-        current_tables.retain(|table| {
-            table_endpoint_id(table, "id").is_some_and(|id| desired_ids.contains(&id))
-        });
-    }
-
-    for table in current_tables.iter_mut() {
-        let id = table_endpoint_id(table, "id")
-            .context("a validated peers.toml table lost its peer id")?;
-        let old_peer = before
-            .iter()
-            .find(|peer| peer.id == id)
-            .context("a validated peers.toml table lost its old peer")?;
-        let new_peer = after
-            .iter()
-            .find(|peer| peer.id == id)
-            .context("a retained peers.toml table lost its new peer")?;
-        let desired_table = desired_tables
-            .iter()
-            .find(|candidate| table_endpoint_id(candidate, "id") == Some(id))
-            .context("the prepared peers.toml update lost a peer table")?;
-
-        if old_peer.name != new_peer.name {
-            upsert_table_field(table, desired_table, "name")?;
-        }
-        if old_peer.addr != new_peer.addr {
-            upsert_table_field(table, desired_table, "addr")?;
-        }
-        if old_peer.roaming != new_peer.roaming {
-            upsert_table_field(table, desired_table, "roaming")?;
-        }
-        if old_peer.dial_only != new_peer.dial_only {
-            upsert_table_field(table, desired_table, "dial_only")?;
-        }
-        if old_peer.inbound_only != new_peer.inbound_only {
-            upsert_table_field(table, desired_table, "inbound_only")?;
-        }
-        if old_peer.allow != new_peer.allow {
-            upsert_string_array_field(table, desired_table, "allow")?;
-        }
-    }
-
-    let present: HashSet<EndpointId> = current_tables
-        .iter()
-        .filter_map(|table| table_endpoint_id(table, "id"))
-        .collect();
-    Ok(after
-        .iter()
-        .filter(|peer| !present.contains(&peer.id))
-        .cloned()
-        .collect())
-}
-
-#[derive(Serialize)]
-struct PeerEntries<'a> {
-    peers: &'a [Peer],
-}
-
-fn table_endpoint_id(table: &Table, key: &str) -> Option<EndpointId> {
-    EndpointId::from_str(table_string(table, key)?).ok()
-}
-
-fn table_string<'a>(table: &'a Table, key: &str) -> Option<&'a str> {
-    table.get(key)?.as_str()
-}
-
-fn upsert_string_array_field(table: &mut Table, desired: &Table, key: &str) -> Result<()> {
-    let desired_item = desired
-        .get(key)
-        .with_context(|| format!("the prepared peers.toml update has no {key} field"))?;
-    let Some(current_array) = table.get_mut(key).and_then(Item::as_array_mut) else {
-        return upsert_table_field(table, desired, key);
-    };
-    let Some(desired_array) = desired_item.as_array() else {
-        return upsert_table_field(table, desired, key);
-    };
-
-    let mut old_values: Vec<Value> = current_array.iter().cloned().collect();
-    let desired_values: Vec<Value> = desired_array.iter().cloned().collect();
-    let decor = current_array.decor().clone();
-    let trailing = current_array.trailing().clone();
-    let trailing_comma = current_array.trailing_comma();
-    current_array.clear();
-    *current_array.decor_mut() = decor;
-    current_array.set_trailing(trailing);
-    current_array.set_trailing_comma(trailing_comma);
-
-    for desired_value in desired_values {
-        let matching = old_values
-            .iter()
-            .position(|old_value| old_value.as_str() == desired_value.as_str());
-        let value = matching
-            .map(|index| old_values.remove(index))
-            .unwrap_or(desired_value);
-        current_array.push_formatted(value);
-    }
-    Ok(())
-}
-
-fn upsert_table_field(table: &mut Table, desired: &Table, key: &str) -> Result<()> {
-    let Some(desired_item) = desired.get(key).cloned() else {
-        table.remove(key);
-        return Ok(());
-    };
-    let child_position = table.position().unwrap_or(0).saturating_add(1);
-    if let Some(current_item) = table.get_mut(key) {
-        let current_is_table = matches!(current_item, Item::Table(_) | Item::ArrayOfTables(_));
-        let desired_is_table = matches!(desired_item, Item::Table(_) | Item::ArrayOfTables(_));
-        replace_item_preserving_decor(current_item, desired_item, child_position);
-        if current_is_table != desired_is_table
-            && let Some(mut current_key) = table.key_mut(key)
-        {
-            // A key-value line uses one space before `=`, while a table header
-            // uses no space before `]`. Clear the old context's key decor when
-            // a field changes between these two shapes.
-            current_key.fmt();
-        }
-    } else {
-        let mut desired_item = desired_item;
-        let mut next_position = child_position;
-        assign_item_positions(&mut desired_item, &mut next_position);
-        table.insert(key, desired_item);
-    }
-    Ok(())
-}
-
-fn report_legacy_policy_migration(path: &Path, removed_grants: &[String]) {
-    if removed_grants.is_empty() {
-        eprintln!(
-            "fabric: migrated legacy shell and exec policy in {}; no peer grant was removed",
-            path.display()
-        );
-    } else {
-        for removed in removed_grants {
-            eprintln!("fabric: migrated {}: removed {removed}", path.display());
-        }
-    }
-}
-
-fn ensure_rollback_mirror_comment(table: &mut Table) {
-    let Some(mut key) = table.key_mut("allow_shell") else {
-        return;
-    };
-    let existing = key
-        .leaf_decor()
-        .prefix()
-        .and_then(|prefix| prefix.as_str())
-        .unwrap_or_default();
-    if existing.contains("GENERATED ROLLBACK MIRRORS") {
-        return;
-    }
-    let mut prefix = existing.to_string();
-    if !prefix.is_empty() && !prefix.ends_with('\n') {
-        prefix.push('\n');
-    }
-    prefix.push_str(ROLLBACK_MIRROR_COMMENT);
-    key.leaf_decor_mut().set_prefix(prefix);
-}
-
-fn replace_item_preserving_decor(current: &mut Item, mut desired: Item, fallback_position: isize) {
-    let mut next_position = match &*current {
-        Item::Table(table) => table.position().unwrap_or(fallback_position),
-        Item::ArrayOfTables(tables) => tables
-            .iter()
-            .filter_map(Table::position)
-            .min()
-            .unwrap_or(fallback_position),
-        _ => fallback_position,
-    };
-    assign_item_positions(&mut desired, &mut next_position);
-    match (&*current, &mut desired) {
-        (Item::Value(old), Item::Value(new)) => *new.decor_mut() = old.decor().clone(),
-        (Item::Table(old), Item::Table(new)) => *new.decor_mut() = old.decor().clone(),
-        _ => {}
-    }
-    *current = desired;
-}
-
-const TABLE_POSITION_GAP: isize = 1_000_000;
-
-fn spread_table_positions(table: &mut Table) {
-    if let Some(position) = table.position() {
-        table.set_position(Some(position.saturating_mul(TABLE_POSITION_GAP)));
-    }
-    for (_, item) in table.iter_mut() {
-        match item {
-            Item::Table(child) => spread_table_positions(child),
-            Item::ArrayOfTables(children) => {
-                for child in children.iter_mut() {
-                    spread_table_positions(child);
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-fn assign_item_positions(item: &mut Item, next_position: &mut isize) {
-    match item {
-        Item::Table(table) => assign_table_positions(table, next_position),
-        Item::ArrayOfTables(tables) => {
-            for table in tables.iter_mut() {
-                assign_table_positions(table, next_position);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn assign_table_positions(table: &mut Table, next_position: &mut isize) {
-    table.set_position(Some(*next_position));
-    *next_position = next_position.saturating_add(1);
-    for (_, item) in table.iter_mut() {
-        assign_item_positions(item, next_position);
     }
 }
 
@@ -1386,21 +862,8 @@ impl DialOptions {
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FabricConfig {
-    // Keep these values through unrelated config saves until PeerBook migrates
-    // them. PeerBook clears them only after the format 2 write succeeds.
-    #[serde(
-        default,
-        rename = "allow_shell",
-        skip_serializing_if = "Option::is_none"
-    )]
-    legacy_allow_shell: Option<bool>,
-    #[serde(
-        default,
-        rename = "allow_exec",
-        skip_serializing_if = "Option::is_none"
-    )]
-    legacy_allow_exec: Option<bool>,
     /// The memory ceiling the last install asked for, in MiB.
     ///
     /// The rendered plist or unit is not a place to remember an operator's
@@ -1415,8 +878,6 @@ pub struct FabricConfig {
     macos_signing_identity: Option<String>,
     #[serde(default)]
     server_sessions: ServerSessionConfig,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    peers: Vec<Peer>,
     #[serde(default)]
     exposes: Vec<PersistedExpose>,
     #[serde(default)]
@@ -1504,14 +965,6 @@ impl FabricConfig {
         Ok(())
     }
 
-    pub fn allow_shell(&self) -> Option<bool> {
-        self.legacy_allow_shell
-    }
-
-    pub fn allow_exec(&self) -> Option<bool> {
-        self.legacy_allow_exec
-    }
-
     pub fn memory_max_mb(&self) -> Option<u64> {
         self.memory_max_mb
     }
@@ -1588,12 +1041,6 @@ impl FabricConfig {
     fn validate(&self) -> Result<()> {
         self.network.validate()?;
         self.edge.validate()?;
-        PeerBook {
-            peers: self.peers.clone(),
-            ..PeerBook::default()
-        }
-        .validate()?;
-
         validate_server_session_config(
             self.server_sessions.max_total,
             self.server_sessions.max_per_peer,
@@ -1783,186 +1230,32 @@ mod tests {
 
     use super::*;
 
-    #[derive(Debug, Deserialize)]
-    struct FrozenV025PeerBook {
-        #[serde(default)]
-        allow_shell: bool,
-        #[serde(default)]
-        allow_exec: bool,
-        peers: Vec<Peer>,
-    }
-
     /// A distinct, valid identity per call. An `EndpointId` is an ed25519
     /// public key, so it cannot be conjured from an arbitrary byte pattern.
     fn an_id(_seed: u8) -> EndpointId {
         SecretKey::generate().public()
     }
 
-    /// A false legacy machine gate can be the only thing that refuses shell.
-    /// Migration must move that refusal into the peer array before the gate goes.
     #[test]
-    fn legacy_false_shell_gate_remains_closed_after_migration() {
+    fn anything_but_trust_rules_is_refused() {
         let directory = tempfile::tempdir().unwrap();
         let home = FabricHome::new(directory.path());
         home.prepare().unwrap();
-        let id = an_id(90);
+        for raw in ["format = 2\n", "peers = []\n", "allow_shell = true\n"] {
+            fs::write(home.peers_path(), raw).unwrap();
+            let error = PeerBook::load(&home).unwrap_err();
+            assert!(
+                format!("{error:#}").contains("unknown field"),
+                "{raw:?}: {error:#}"
+            );
+        }
+        let id = an_id(1);
         fs::write(
             home.peers_path(),
-            format!(
-                "allow_shell = false\nallow_exec = true\n\n\
-                 [[peers]]\nid = \"{id}\"\nallow = [\"shell\", \"exec\"]\n"
-            ),
+            format!("[[trust]]\nwho = \"node:{id}\"\nallow_shell = true\n"),
         )
         .unwrap();
-
-        let book = PeerBook::load(&home).unwrap();
-
-        assert!(book.may(&id, "shell").is_err());
-        assert_eq!(book.may(&id, "exec"), Ok(()));
-        let migrated = fs::read_to_string(home.peers_path()).unwrap();
-        assert!(migrated.contains("format = 2"));
-        assert!(!book.peers()[0].allow.iter().any(|grant| grant == "shell"));
-    }
-
-    /// The automatic update supervisor restores 0.2.5 on verification failure.
-    /// Its frozen reader must see the exact policy that existed before migration.
-    #[test]
-    fn v025_rollback_reader_gets_the_same_effective_policy() {
-        for legacy_shell in [None, Some(false), Some(true)] {
-            for legacy_exec in [None, Some(false), Some(true)] {
-                for peer_grants_shell in [false, true] {
-                    for peer_grants_exec in [false, true] {
-                        let directory = tempfile::tempdir().unwrap();
-                        let home = FabricHome::new(directory.path());
-                        home.prepare().unwrap();
-                        let id = an_id(91);
-                        let mut keys = legacy_shell
-                            .map(|value| format!("allow_shell = {value}\n"))
-                            .unwrap_or_default();
-                        if let Some(value) = legacy_exec {
-                            keys.push_str(&format!("allow_exec = {value}\n"));
-                        }
-                        let mut grants = Vec::new();
-                        if peer_grants_shell {
-                            grants.push("\"shell\"");
-                        }
-                        if peer_grants_exec {
-                            grants.push("\"exec\"");
-                        }
-                        let allow = format!("[{}]", grants.join(", "));
-                        fs::write(
-                            home.peers_path(),
-                            format!("{keys}\n[[peers]]\nid = \"{id}\"\nallow = {allow}\n"),
-                        )
-                        .unwrap();
-                        let shell_before = legacy_shell.unwrap_or(false) && peer_grants_shell;
-                        let exec_before = legacy_exec.unwrap_or(false) && peer_grants_exec;
-
-                        PeerBook::load(&home).unwrap();
-                        let migrated = fs::read_to_string(home.peers_path()).unwrap();
-                        assert!(migrated.contains("format = 2"));
-                        let rollback: FrozenV025PeerBook = toml::from_str(&migrated).unwrap();
-                        let shell_after = rollback.allow_shell
-                            && rollback.peers[0].allow.iter().any(|grant| grant == "shell");
-                        let exec_after = rollback.allow_exec
-                            && rollback.peers[0].allow.iter().any(|grant| grant == "exec");
-
-                        assert_eq!(shell_after, shell_before);
-                        assert_eq!(exec_after, exec_before);
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn format_two_mirrors_are_ignored_and_overwritten_on_save() {
-        let directory = tempfile::tempdir().unwrap();
-        let home = FabricHome::new(directory.path());
-        home.prepare().unwrap();
-        let id = an_id(93);
-        fs::write(
-            home.peers_path(),
-            format!(
-                "format = 2\nallow_shell = false\nallow_exec = true\n\n\
-                 [[peers]]\nid = \"{id}\"\nallow = [\"shell\"]\n"
-            ),
-        )
-        .unwrap();
-
-        let book = PeerBook::load(&home).unwrap();
-        assert_eq!(book.may(&id, "shell"), Ok(()));
-        assert!(book.may(&id, "exec").is_err());
-        book.save(&home).unwrap();
-
-        let raw = fs::read_to_string(home.peers_path()).unwrap();
-        assert!(raw.contains("allow_shell = true"));
-        assert!(raw.contains("allow_exec = false"));
-        assert!(raw.contains("GENERATED ROLLBACK MIRRORS"));
-        assert!(raw.contains("EDITING THEM DOES NOTHING in format 2"));
-    }
-
-    #[test]
-    fn every_format_two_legacy_key_combination_loads_and_uses_peer_grants() {
-        for shell in [None, Some(false), Some(true)] {
-            for exec in [None, Some(false), Some(true)] {
-                let directory = tempfile::tempdir().unwrap();
-                let home = FabricHome::new(directory.path());
-                home.prepare().unwrap();
-                let id = an_id(94);
-                let mut keys = String::new();
-                if let Some(value) = shell {
-                    keys.push_str(&format!("allow_shell = {value}\n"));
-                }
-                if let Some(value) = exec {
-                    keys.push_str(&format!("allow_exec = {value}\n"));
-                }
-                fs::write(
-                    home.peers_path(),
-                    format!(
-                        "format = 2\n{keys}\n[[peers]]\nid = \"{id}\"\nallow = [\"shell\", \"exec\"]\n"
-                    ),
-                )
-                .unwrap();
-
-                let book = PeerBook::load(&home).unwrap();
-
-                assert_eq!(book.may(&id, "shell"), Ok(()), "shell={shell:?}");
-                assert_eq!(book.may(&id, "exec"), Ok(()), "exec={exec:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn legacy_migration_names_each_removed_grant_and_reason() {
-        let id = an_id(95);
-        let stored: StoredPeerBook = toml::from_str(&format!(
-            "allow_shell = false\n\n[[peers]]\nid = \"{id}\"\nname = \"friend\"\nallow = [\"shell\", \"exec\"]\n"
-        ))
-        .unwrap();
-
-        let (_, migrated, removed) = PeerBook::from_stored(stored).unwrap();
-
-        assert!(migrated);
-        assert!(removed.iter().any(|line| {
-            line.contains("shell from peer \"friend\"") && line.contains("allow_shell was false")
-        }));
-        assert!(removed.iter().any(|line| {
-            line.contains("exec from peer \"friend\"")
-                && line.contains("allow_exec was omitted, which meant false")
-        }));
-    }
-
-    #[test]
-    fn unknown_peer_file_format_is_refused() {
-        let directory = tempfile::tempdir().unwrap();
-        let home = FabricHome::new(directory.path());
-        home.prepare().unwrap();
-        fs::write(home.peers_path(), "format = 99\npeers = []\n").unwrap();
-
-        let error = PeerBook::load(&home).unwrap_err();
-
-        assert!(format!("{error:#}").contains("unsupported peers.toml format 99"));
+        assert!(PeerBook::load(&home).is_err());
     }
 
     /// Fabric is an allow list. An omitted list grants nothing.
@@ -1985,21 +1278,41 @@ mod tests {
     #[test]
     fn omitted_and_explicit_empty_lists_have_the_same_policy() {
         let id = an_id(1);
-        let omitted: PeerBook = toml::from_str(&format!("[[peers]]\nid = \"{id}\"\n"))
+        let omitted: PeerBook = toml::from_str(&format!("[[trust]]\nwho = \"node:{id}\"\n"))
             .expect("an omitted allow field must parse");
-        let explicit: PeerBook = toml::from_str(&format!("[[peers]]\nid = \"{id}\"\nallow = []\n"))
-            .expect("an explicit empty allow field must parse");
+        let explicit: PeerBook =
+            toml::from_str(&format!("[[trust]]\nwho = \"node:{id}\"\nallow = []\n"))
+                .expect("an explicit empty allow field must parse");
 
         for service in ["sync", "shell", "anything-exposed-later"] {
             assert_eq!(omitted.may(&id, service), explicit.may(&id, service));
             assert!(omitted.may(&id, service).is_err());
         }
+        assert!(omitted.accepts_inbound(&id));
+    }
 
-        let written = toml::to_string_pretty(&omitted).expect("the peer book must serialize");
+    #[test]
+    fn a_save_keeps_the_comment_block_above_the_rules() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = FabricHome::new(directory.path());
+        home.prepare().unwrap();
+        fs::write(
+            home.peers_path(),
+            "# My trust rules. Keep this header.\n\n[[trust]]\nwho = \"node:".to_string()
+                + &an_id(1).to_string()
+                + "\"\nname = \"kept\"\n",
+        )
+        .unwrap();
+        let mut book = PeerBook::load(&home).unwrap();
+        book.add(an_id(2), Some("added".into()), None);
+        book.save(&home).unwrap();
+        let raw = fs::read_to_string(home.peers_path()).unwrap();
         assert!(
-            written.contains("allow = []"),
-            "saving did not make the empty allow list explicit: {written}"
+            raw.starts_with("# My trust rules. Keep this header.\n\n[[trust]]"),
+            "{raw}"
         );
+        let reloaded = PeerBook::load(&home).unwrap();
+        assert_eq!(reloaded.peers().len(), 2);
     }
 
     #[cfg(unix)]
@@ -2033,66 +1346,8 @@ mod tests {
         PeerBook::default().save(&home).unwrap();
 
         let raw = fs::read_to_string(home.peers_path()).unwrap();
-        assert!(raw.starts_with("# fabric peers."));
+        assert!(raw.starts_with("# fabric trust rules"));
         PeerBook::load(&home).unwrap();
-    }
-
-    #[test]
-    fn peer_add_and_remove_preserve_human_formatting() {
-        let directory = tempfile::tempdir().unwrap();
-        let home = FabricHome::new(directory.path());
-        home.prepare().unwrap();
-        let kept = an_id(20);
-        let removed = an_id(21);
-        let added = an_id(22);
-        let kept_block = format!(
-            "# This comment belongs to the peer.\n\
-             [[peers]]\n\
-             id   = '{kept}' # Keep this identity note.\n\
-             name = 'kept'\n\
-             allow = [ 'shell' ] # Keep this grant note.\n"
-        );
-        let original = format!(
-            "# My peer file. Keep this header.\n\
-             allow_shell   = true # Keep this setting note.\n\
-             allow_exec = false\n\
-             future_setting = 'keep me' # Keep unknown data too.\n\
-             \n\
-             {kept_block}\n\
-             # This peer will be removed.\n\
-             [[peers]]\n\
-             id = '{removed}'\n\
-             name = 'removed'\n\
-             allow = []\n"
-        );
-        fs::write(home.peers_path(), original).unwrap();
-
-        let mut book = PeerBook::load(&home).unwrap();
-        book.add(added, Some("added".into()), None);
-        book.save(&home).unwrap();
-
-        let after_add = fs::read_to_string(home.peers_path()).unwrap();
-        assert!(after_add.contains("# My peer file. Keep this header."));
-        assert!(after_add.contains(&kept_block));
-        assert!(after_add.contains("future_setting = 'keep me' # Keep unknown data too."));
-        assert!(!after_add.contains("# fabric peers."));
-
-        let mut book = PeerBook::load(&home).unwrap();
-        book.add_with_allow(kept, Some("kept".into()), None, Some(vec!["shell".into()]));
-        book.save(&home).unwrap();
-        let after_policy = fs::read_to_string(home.peers_path()).unwrap();
-        assert!(after_policy.contains("allow_shell   = true # Keep this setting note."));
-
-        let mut book = PeerBook::load(&home).unwrap();
-        assert!(book.remove("removed"));
-        book.save(&home).unwrap();
-
-        let after_remove = fs::read_to_string(home.peers_path()).unwrap();
-        assert!(after_remove.contains("# My peer file. Keep this header."));
-        assert!(after_remove.contains(&kept_block));
-        assert!(after_remove.contains("future_setting = 'keep me' # Keep unknown data too."));
-        assert!(!after_remove.contains("# fabric peers."));
-        assert!(!after_remove.contains(&removed.to_string()));
     }
 
     #[test]
@@ -2232,7 +1487,11 @@ mod tests {
             None,
             Some(vec!["web".into()]),
         );
-        book.peers[0].roaming = true;
+        let mut rules = book.trust().clone();
+        let mut rule = rules.rule_for(&Subject::Node(desktop)).unwrap().clone();
+        rule.roaming = true;
+        rules.upsert(rule).unwrap();
+        book.set_trust(rules);
         book.add(desktop, Some("desktop".into()), None);
         assert_eq!(
             book.may(&desktop, "shell"),
@@ -2296,16 +1555,14 @@ mod tests {
     #[test]
     fn peer_config_rejects_duplicate_node_ids() {
         let id = SecretKey::generate().public();
-        let book: PeerBook = toml::from_str(&format!(
-            "[[peers]]\nid = \"{id}\"\nname = \"first\"\n\n\
-             [[peers]]\nid = \"{id}\"\nname = \"second\"\n"
+        let error = toml::from_str::<PeerBook>(&format!(
+            "[[trust]]\nwho = \"node:{id}\"\nname = \"first\"\n\n\
+             [[trust]]\nwho = \"node:{id}\"\nname = \"second\"\n"
         ))
-        .unwrap();
-
-        let error = book.validate().unwrap_err();
+        .unwrap_err();
 
         assert!(
-            format!("{error:#}").contains("duplicate peer id"),
+            format!("{error:#}").contains("two trust rules name"),
             "unexpected error: {error:#}"
         );
     }
@@ -2314,47 +1571,24 @@ mod tests {
     fn peer_config_accepts_documented_address_hint_shape() {
         let id = SecretKey::generate().public();
         let book: PeerBook = toml::from_str(&format!(
-            "[[peers]]\nid = \"{id}\"\nname = \"workstation\"\n\n\
-             [peers.addr]\nid = \"{id}\"\n\n\
-             [[peers.addr.addrs]]\nRelay = \"https://relay.example.com/\"\n\n\
-             [[peers.addr.addrs]]\nIp = \"203.0.113.10:11204\"\n"
+            "[[trust]]\nwho = \"node:{id}\"\nname = \"workstation\"\n\n\
+             [trust.addr]\nid = \"{id}\"\n\n\
+             [[trust.addr.addrs]]\nRelay = \"https://relay.example.com/\"\n\n\
+             [[trust.addr.addrs]]\nIp = \"203.0.113.10:11204\"\n"
         ))
         .unwrap();
 
-        book.validate().unwrap();
         assert_eq!(book.peers().len(), 1);
+        let round_trip: PeerBook = toml::from_str(&toml::to_string_pretty(&book).unwrap()).unwrap();
+        assert_eq!(round_trip.peers(), book.peers());
         assert_eq!(book.peers()[0].addr.as_ref().unwrap().id, id);
-    }
-
-    #[test]
-    fn rollback_mirrors_are_derived_from_peer_grants() {
-        let mut book = PeerBook::default();
-        let id = an_id(92);
-        book.add_with_allow(
-            id,
-            Some("friend".into()),
-            None,
-            Some(vec!["shell".into(), "exec".into()]),
-        );
-        let raw = toml::to_string_pretty(&book).unwrap();
-        assert!(raw.contains("allow_shell = true"));
-        assert!(raw.contains("allow_exec = true"));
-
-        let rollback: FrozenV025PeerBook = toml::from_str(&raw).unwrap();
-        assert!(rollback.allow_shell);
-        assert!(rollback.allow_exec);
-
-        book.add_with_allow(id, Some("friend".into()), None, Some(Vec::new()));
-        let raw = toml::to_string_pretty(&book).unwrap();
-        assert!(raw.contains("allow_shell = false"));
-        assert!(raw.contains("allow_exec = false"));
     }
 
     #[test]
     fn roaming_peer_setting_survives_a_peer_file_round_trip() {
         let id = SecretKey::generate().public();
         let book: PeerBook = toml::from_str(&format!(
-            "[[peers]]\nid = \"{id}\"\nname = \"laptop\"\nroaming = true\n"
+            "[[trust]]\nwho = \"node:{id}\"\nname = \"laptop\"\nroaming = true\n"
         ))
         .unwrap();
 
@@ -2403,19 +1637,6 @@ mod tests {
             DEFAULT_SERVER_SESSION_DETACHED_TTL_SECS,
             "the default config must carry the decided value"
         );
-    }
-
-    #[test]
-    fn unrelated_config_save_keeps_legacy_policy_until_peer_migration() {
-        let mut config: FabricConfig =
-            toml::from_str("allow_shell = true\nallow_exec = false\n").unwrap();
-        config.set_memory_max_mb(Some(512));
-
-        let raw = toml::to_string_pretty(&config).unwrap();
-
-        assert!(raw.contains("allow_shell = true"));
-        assert!(raw.contains("allow_exec = false"));
-        assert!(raw.contains("memory_max_mb = 512"));
     }
 
     #[test]
@@ -2476,21 +1697,17 @@ mod tests {
 
     const DIAL_ONLY_SERVICES: [&str; 6] = ["shell", "exec", "sync", "echo", "send-file", "web"];
 
-    fn book_with(peer: Peer) -> PeerBook {
-        let mut book = PeerBook::default();
-        book.peers.push(peer);
-        book
+    fn book_with(rule: TrustRule) -> PeerBook {
+        PeerBook::from_rules(TrustRules::new(vec![rule]).unwrap())
     }
 
-    fn peer_with(id: EndpointId, dial_only: bool, allow: Vec<String>) -> Peer {
-        Peer {
-            id,
+    /// A node rule as a hand edit could write it, dial-only grants included.
+    fn peer_with(id: EndpointId, dial_only: bool, allow: Vec<String>) -> TrustRule {
+        TrustRule {
             name: Some("host".into()),
-            addr: None,
-            roaming: false,
             dial_only,
-            inbound_only: false,
             allow,
+            ..TrustRule::new(Subject::Node(id))
         }
     }
 
@@ -2577,10 +1794,9 @@ mod tests {
         fs::write(
             home.peers_path(),
             format!(
-                "format = 2\n\n\
-                 [[peers]]\nid = \"{id}\"\nname = \"ci\"\ndial_only = true\n\
+                "[[trust]]\nwho = \"node:{id}\"\nname = \"ci\"\ndial_only = true\n\
                  allow = [\"shell\", \"exec\", \"sync\"]\n\n\
-                 [[peers]]\nid = \"{other}\"\nname = \"dev\"\nallow = [\"exec\"]\n"
+                 [[trust]]\nwho = \"node:{other}\"\nname = \"dev\"\nallow = [\"exec\"]\n"
             ),
         )
         .unwrap();

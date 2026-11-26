@@ -99,9 +99,7 @@ pub enum ControlRequest {
         ttl_millis: u64,
     },
     RecycleEndpoint,
-    Restart {
-        allow_shell: Option<bool>,
-    },
+    Restart,
     /// Send one local file to a peer's inbox.
     ///
     /// Carries the PATH rather than the bytes. The daemon runs as the same user
@@ -147,10 +145,6 @@ pub enum ControlResponse {
         endpoint_addr: serde_json::Value,
         exposed_protocols: Vec<String>,
         dial_sockets: Vec<PathBuf>,
-        allow_shell: bool,
-        #[serde(default)]
-        allow_exec: bool,
-        #[serde(default)]
         audit: Option<crate::audit::AuditStatus>,
     },
     ReachabilityStatus {
@@ -159,36 +153,23 @@ pub enum ControlResponse {
         endpoint_addr: serde_json::Value,
         exposed_protocols: Vec<String>,
         dial_sockets: Vec<PathBuf>,
-        allow_shell: bool,
-        #[serde(default)]
-        allow_exec: bool,
-        #[serde(default)]
         audit: Option<crate::audit::AuditStatus>,
         peers: Vec<PeerReachability>,
-        /// Durable loss/resume counters, keyed by peer label. Defaulted so an
-        /// older client still decodes a newer daemon's reply.
-        #[serde(default)]
+        /// Durable loss/resume counters, keyed by peer label.
         connection_telemetry: BTreeMap<String, PeerTelemetry>,
         /// The time range and reset context for the cumulative counters.
-        /// Defaulted so a new client still decodes an older daemon's reply.
-        #[serde(default)]
         connection_telemetry_window: TelemetryWindow,
         /// Health for each current shared connection. Replacement resets it.
-        #[serde(default)]
         current_connection_health: BTreeMap<String, CurrentConnectionHealth>,
         /// Dial permits in use and the cap. Every shell, exec and dial holds
         /// one for the life of its session, and when all are held every new
-        /// one waits with no error. Defaulted for an older daemon's reply.
-        #[serde(default)]
+        /// one waits with no error.
         active_dial_handlers: usize,
-        #[serde(default)]
         max_dial_handlers: usize,
-        #[serde(default)]
         dial_restore_failures: Vec<DialRestoreFailure>,
     },
     Restarting {
         log: PathBuf,
-        allow_shell: bool,
     },
     Dial {
         socket: PathBuf,
@@ -229,7 +210,7 @@ pub enum ControlResponse {
     },
     Error {
         message: String,
-        /// The failure's code (docs/errors.md), absent from daemons before codes.
+        /// The failure's code (docs/errors.md).
         #[serde(flatten)]
         fields: ErrorFields,
     },
@@ -311,9 +292,7 @@ mod tests {
             endpoint_addr: serde_json::json!({"id": "node"}),
             exposed_protocols: vec!["audit/echo".to_string()],
             dial_sockets: vec![PathBuf::from("/tmp/dial.sock")],
-            allow_shell: true,
             audit: None,
-            allow_exec: false,
             peers: Vec::new(),
             connection_telemetry: BTreeMap::from([("desktop".to_string(), populated_peer())]),
             connection_telemetry_window: TelemetryWindow {

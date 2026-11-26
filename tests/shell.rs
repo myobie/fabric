@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail};
 use fabric::services::shell::{self, ServerFrame};
 use fabric::{
     config::{FabricHome, PeerBook},
-    daemon::{DaemonOptions, FabricNode},
+    daemon::FabricNode,
 };
 use iroh::{
     Endpoint,
@@ -28,7 +28,7 @@ fn fabric_bin() -> &'static str {
 }
 
 async fn start_shell_server(home: FabricHome) -> Result<FabricNode> {
-    FabricNode::start_with_options(home, true).await
+    FabricNode::start(home).await
 }
 
 fn run_shell(home: &FabricHome, peer: &str, input: &str) -> Result<Output> {
@@ -914,78 +914,6 @@ async fn remote_shell_exposes_fabric_marker_env() -> Result<()> {
         stdout.contains(&expected),
         "expected {expected}, stdout was: {stdout}"
     );
-
-    node_b.shutdown().await?;
-    node_a.shutdown().await?;
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn legacy_false_shell_gate_stays_refused_after_migration() -> Result<()> {
-    let node_a_dir = TempDir::new()?;
-    let node_b_dir = TempDir::new()?;
-    let node_a_home = FabricHome::new(node_a_dir.path());
-    let node_b_home = FabricHome::new(node_b_dir.path());
-
-    let node_b = FabricNode::start(node_b_home.clone()).await?;
-    node_a_home.prepare()?;
-    fs::write(
-        node_a_home.peers_path(),
-        format!(
-            "allow_shell = false\nallow_exec = false\n\n\
-             [[peers]]\nid = \"{}\"\nname = \"node-b\"\nallow = [\"shell\", \"exec\"]\n",
-            node_b.id()
-        ),
-    )?;
-    // The compatibility flags cannot override the migrated peer policy.
-    let node_a = FabricNode::start_with_daemon_options(
-        node_a_home.clone(),
-        DaemonOptions {
-            allow_shell: true,
-            allow_exec: true,
-            ..DaemonOptions::default()
-        },
-    )
-    .await?;
-    let mut node_a_peers = PeerBook::load(&node_a_home)?;
-    node_a_peers.add(node_b.id(), Some("node-b".to_string()), Some(node_b.addr()));
-    node_a_peers.save(&node_a_home)?;
-    node_a.state().reload_peers().await?;
-    trust_peer(
-        &node_b_home,
-        &node_b,
-        node_a.id(),
-        Some("node-a"),
-        Some(node_a.addr()),
-    )
-    .await?;
-    wait_for_cli_status(&node_b_home).await?;
-
-    let output = run_shell(&node_b_home, "node-a", "exit 0\n")?;
-    assert_eq!(output.status.code(), Some(126));
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains("shell"),
-        "stderr was: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    let marker = node_a_dir.path().join("exec-must-not-run");
-    let marker_arg = marker.to_string_lossy();
-    let output = fabric_output(
-        &node_b_home,
-        &["exec", "node-a", "--", "/usr/bin/touch", &marker_arg],
-    )?;
-    assert!(
-        !output.status.success(),
-        "a compatibility flag opened remote exec"
-    );
-    let exec_stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(126), "stderr: {exec_stderr}");
-    assert!(
-        exec_stderr.contains("node-a") && exec_stderr.contains("exec"),
-        "the refusal did not name the peer and service: {exec_stderr:?}"
-    );
-    assert!(!marker.exists(), "the refused remote command ran");
 
     node_b.shutdown().await?;
     node_a.shutdown().await?;

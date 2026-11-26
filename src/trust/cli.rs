@@ -28,7 +28,6 @@ pub struct RuleOptions {
 impl RuleOptions {
     fn into_rule(self, who: Subject) -> Result<TrustRule> {
         Ok(TrustRule {
-            who,
             name: self.name,
             allow: self.allow,
             deny: self.deny,
@@ -38,6 +37,7 @@ impl RuleOptions {
                 .map(|raw| parse_duration(&raw))
                 .transpose()?,
             max_members: self.max_members,
+            ..TrustRule::new(who)
         })
     }
 }
@@ -80,11 +80,26 @@ fn edit_rules(
 }
 
 /// `fabric trust add WHO …`: add a rule, or replace the one for WHO.
+///
+/// A node rule keeps what `fabric add` set on it (address hint, roaming, the
+/// dial direction): a rule edit changes grants, not how the node is reached.
 pub fn add_rule(home: &FabricHome, who: &str, options: RuleOptions) -> Result<TrustRule> {
-    let rule = options.into_rule(resolve_subject(home, who)?)?;
-    let saved = rule.clone();
-    edit_rules(home, |rules| rules.upsert(rule))?;
-    Ok(saved)
+    let mut rule = options.into_rule(resolve_subject(home, who)?)?;
+    let mut saved = None;
+    edit_rules(home, |rules| {
+        if let Some(existing) = rules.rule_for(&rule.who) {
+            rule.addr = existing.addr.clone();
+            rule.roaming = existing.roaming;
+            rule.dial_only = existing.dial_only;
+            rule.inbound_only = existing.inbound_only;
+            if rule.name.is_none() {
+                rule.name = existing.name.clone();
+            }
+        }
+        saved = Some(rule.clone());
+        rules.upsert(rule)
+    })?;
+    Ok(saved.expect("the edit ran"))
 }
 
 /// `fabric trust rm WHO`. Removing a key's rule cuts off every member it

@@ -81,7 +81,7 @@ fn service_help_lists_user_service_lifecycle_commands() -> Result<()> {
 }
 
 #[test]
-fn compatibility_policy_flags_are_hidden_from_help() -> Result<()> {
+fn there_are_no_machine_wide_shell_or_exec_flags() -> Result<()> {
     for args in [
         &["up", "--help"][..],
         &["restart", "--help"][..],
@@ -133,7 +133,7 @@ fn peers_lists_declarative_config_without_add() -> Result<()> {
     )?;
     fs::write(
         home.join("peers.toml"),
-        format!("[[peers]]\nid = \"{peer_id}\"\nname = \"box-a\"\n"),
+        format!("[[trust]]\nwho = \"node:{peer_id}\"\nname = \"box-a\"\n"),
     )?;
 
     let peers = stdout(
@@ -165,7 +165,7 @@ fn default_home_reads_peers_from_config_dir() -> Result<()> {
     )?;
     fs::write(
         config_dir.join("peers.toml"),
-        format!("[[peers]]\nid = \"{peer_id}\"\nname = \"config-peer\"\n"),
+        format!("[[trust]]\nwho = \"node:{peer_id}\"\nname = \"config-peer\"\n"),
     )?;
 
     let peers = stdout(
@@ -178,139 +178,6 @@ fn default_home_reads_peers_from_config_dir() -> Result<()> {
             .context("failed to run fabric peers")?,
     )?;
     assert_eq!(peers, format!("{peer_id}\tconfig-peer\tno services"));
-    Ok(())
-}
-
-#[test]
-fn default_home_moves_legacy_peer_file_to_config_dir() -> Result<()> {
-    let temp = TempDir::new()?;
-    let fake_home = temp.path().join("user-home");
-    let fabric_home = fake_home.join(".local/share/fabric");
-    fs::create_dir_all(&fabric_home)?;
-    fs::write(fabric_home.join("config.toml"), "allow_shell = true\n")?;
-
-    let peer_key = temp.path().join("peer-key.toml");
-    let peer_id = stdout(
-        Command::new(fabric_bin())
-            .args(["key", "gen", "--out"])
-            .arg(&peer_key)
-            .output()
-            .context("failed to run fabric key gen")?,
-    )?;
-    fs::write(
-        fabric_home.join("peers.toml"),
-        format!("[[peers]]\nid = \"{peer_id}\"\nname = \"legacy-peer\"\n"),
-    )?;
-
-    let peers = stdout(
-        Command::new(fabric_bin())
-            .env("HOME", &fake_home)
-            .env_remove("FABRIC_HOME")
-            .env_remove("XDG_CONFIG_HOME")
-            .arg("peers")
-            .output()
-            .context("failed to run fabric peers")?,
-    )?;
-    assert_eq!(peers, format!("{peer_id}\tlegacy-peer\tno services"));
-    let migrated_config = fs::read_to_string(fabric_home.join("config.toml"))?;
-    assert!(!migrated_config.contains("allow_shell"));
-    assert!(!migrated_config.contains("legacy-peer"));
-    assert!(!fabric_home.join("peers.toml").exists());
-    let migrated_peers = fs::read_to_string(fake_home.join(".config/fabric/peers.toml"))?;
-    assert!(migrated_peers.contains("legacy-peer"));
-    assert!(migrated_peers.contains("format = 2"));
-    assert!(migrated_peers.contains("allow_shell = false"));
-    Ok(())
-}
-
-#[test]
-fn default_home_moves_embedded_peers_to_authoritative_peer_file() -> Result<()> {
-    let temp = TempDir::new()?;
-    let fake_home = temp.path().join("user-home");
-    let fabric_home = fake_home.join(".local/share/fabric");
-    fs::create_dir_all(&fabric_home)?;
-
-    let peer_key = temp.path().join("peer-key.toml");
-    let peer_id = stdout(
-        Command::new(fabric_bin())
-            .args(["key", "gen", "--out"])
-            .arg(&peer_key)
-            .output()
-            .context("failed to run fabric key gen")?,
-    )?;
-    fs::write(
-        fabric_home.join("config.toml"),
-        format!("allow_shell = true\n\n[[peers]]\nid = \"{peer_id}\"\nname = \"embedded-peer\"\n"),
-    )?;
-
-    let peers = stdout(
-        Command::new(fabric_bin())
-            .env("HOME", &fake_home)
-            .env_remove("FABRIC_HOME")
-            .env_remove("XDG_CONFIG_HOME")
-            .arg("peers")
-            .output()
-            .context("failed to run fabric peers")?,
-    )?;
-    assert_eq!(peers, format!("{peer_id}\tembedded-peer\tno services"));
-
-    let migrated_config = fs::read_to_string(fabric_home.join("config.toml"))?;
-    assert!(!migrated_config.contains("allow_shell"));
-    assert!(!migrated_config.contains("embedded-peer"));
-    let migrated_peers = fs::read_to_string(fake_home.join(".config/fabric/peers.toml"))?;
-    assert!(migrated_peers.contains("embedded-peer"));
-    assert!(migrated_peers.contains("format = 2"));
-    assert!(migrated_peers.contains("allow_shell = false"));
-    Ok(())
-}
-
-#[test]
-fn default_home_peer_file_overrides_embedded_config_peers() -> Result<()> {
-    let temp = TempDir::new()?;
-    let fake_home = temp.path().join("user-home");
-    let fabric_home = fake_home.join(".local/share/fabric");
-    let config_dir = fake_home.join(".config/fabric");
-    fs::create_dir_all(&fabric_home)?;
-    fs::create_dir_all(&config_dir)?;
-
-    let old_key = temp.path().join("old-key.toml");
-    let old_id = stdout(
-        Command::new(fabric_bin())
-            .args(["key", "gen", "--out"])
-            .arg(&old_key)
-            .output()
-            .context("failed to generate old peer key")?,
-    )?;
-    let new_key = temp.path().join("new-key.toml");
-    let new_id = stdout(
-        Command::new(fabric_bin())
-            .args(["key", "gen", "--out"])
-            .arg(&new_key)
-            .output()
-            .context("failed to generate new peer key")?,
-    )?;
-    fs::write(
-        fabric_home.join("config.toml"),
-        format!("[[peers]]\nid = \"{old_id}\"\nname = \"old-peer\"\n"),
-    )?;
-    fs::write(
-        config_dir.join("peers.toml"),
-        format!("[[peers]]\nid = \"{new_id}\"\nname = \"new-peer\"\n"),
-    )?;
-
-    let peers = stdout(
-        Command::new(fabric_bin())
-            .env("HOME", &fake_home)
-            .env_remove("FABRIC_HOME")
-            .env_remove("XDG_CONFIG_HOME")
-            .arg("peers")
-            .output()
-            .context("failed to run fabric peers")?,
-    )?;
-    assert_eq!(peers, format!("{new_id}\tnew-peer\tno services"));
-    let migrated_config = fs::read_to_string(fabric_home.join("config.toml"))?;
-    assert!(!migrated_config.contains("old-peer"));
-    assert!(fs::read_to_string(config_dir.join("peers.toml"))?.contains("new-peer"));
     Ok(())
 }
 

@@ -13,7 +13,6 @@ use anyhow::{Context, Result};
 pub struct FabricHome {
     root: PathBuf,
     peer_config_path: PathBuf,
-    legacy_peer_config_path: Option<PathBuf>,
 }
 
 impl FabricHome {
@@ -33,7 +32,7 @@ impl FabricHome {
     /// service always launches the daemon as `--home <default-root>`: without
     /// this, the daemon would read `peers.toml` from under its `--home` while
     /// the interactive CLI reads `~/.config/fabric/peers.toml`, so a `fabric add`
-    /// (or a restart-triggered migration) could silently leave the daemon with
+    /// could silently leave the daemon with
     /// zero peers — a lockout. A genuinely different `--home`/`FABRIC_HOME`
     /// keeps the isolated config-under-root layout.
     fn resolve_from(
@@ -60,7 +59,6 @@ impl FabricHome {
         let config_root = config_root.unwrap_or_else(|| home.join(".config"));
         Self {
             peer_config_path: config_root.join("fabric/peers.toml"),
-            legacy_peer_config_path: Some(root.join("peers.toml")),
             root,
         }
     }
@@ -69,7 +67,6 @@ impl FabricHome {
         let root = root.into();
         Self {
             peer_config_path: root.join("peers.toml"),
-            legacy_peer_config_path: None,
             root,
         }
     }
@@ -139,30 +136,6 @@ impl FabricHome {
         self.root.join("endpoint-generation")
     }
 
-    /// The peers file that exists, current layout first, so the peer book can
-    /// read a home it has not migrated yet.
-    pub fn existing_peers_path(&self) -> Option<PathBuf> {
-        if self.peer_config_path.exists() {
-            return Some(self.peer_config_path.clone());
-        }
-        self.legacy_peer_config_path
-            .as_ref()
-            .filter(|path| path.exists())
-            .cloned()
-    }
-
-    /// Remove the peers file of the old layout once the peer book has moved it.
-    pub fn remove_legacy_peer_config(&self) -> Result<()> {
-        if let Some(path) = &self.legacy_peer_config_path
-            && path != &self.peer_config_path
-            && path.exists()
-        {
-            fs::remove_file(path)
-                .with_context(|| format!("failed to remove {}", path.display()))?;
-        }
-        Ok(())
-    }
-
     pub fn control_socket_path(&self) -> PathBuf {
         self.root.join("run/control.sock")
     }
@@ -211,10 +184,6 @@ mod tests {
             fh.peers_path(),
             PathBuf::from("/home/alice/.config/fabric/peers.toml")
         );
-        assert_eq!(
-            fh.legacy_peer_config_path,
-            Some(PathBuf::from("/home/alice/.local/share/fabric/peers.toml"))
-        );
     }
 
     #[test]
@@ -231,10 +200,6 @@ mod tests {
             PathBuf::from("/home/alice/.config/fabric/peers.toml"),
             "explicit --home at the default root must read XDG-config peers"
         );
-        assert_eq!(
-            fh.legacy_peer_config_path,
-            Some(PathBuf::from("/home/alice/.local/share/fabric/peers.toml"))
-        );
     }
 
     #[test]
@@ -244,7 +209,6 @@ mod tests {
         let fh = FabricHome::resolve_from(Some(explicit.clone()), Some(&home), None).unwrap();
         assert_eq!(fh.root, explicit);
         assert_eq!(fh.peers_path(), explicit.join("peers.toml"));
-        assert_eq!(fh.legacy_peer_config_path, None);
     }
 
     #[test]

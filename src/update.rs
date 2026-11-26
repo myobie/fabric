@@ -1774,8 +1774,6 @@ fn finish(
     // test is a `target/debug` build.
     let managed = managed_binary_path()?;
     let install_options = crate::service::ServiceInstallOptions {
-        allow_shell: None,
-        allow_exec: None,
         memory_max_mb: None,
         macos_signing_identity: None,
     };
@@ -2824,7 +2822,7 @@ mod supervisor_tests {
                 expected,
                 "the service was restored before the binary"
             );
-            let spec = crate::service::ServiceSpec::new(restored, home.root(), false, false, None)?;
+            let spec = crate::service::ServiceSpec::new(restored, home.root(), None)?;
             std::fs::write(
                 &main_definition,
                 crate::service::render_systemd_user_unit(&spec),
@@ -3201,9 +3199,7 @@ mod supervisor_failure_tests {
                     endpoint_addr: serde_json::Value::Null,
                     exposed_protocols: Vec::new(),
                     dial_sockets: Vec::new(),
-                    allow_shell: false,
                     audit: None,
-                    allow_exec: false,
                     peers: Vec::new(),
                     connection_telemetry: Default::default(),
                     connection_telemetry_window: Default::default(),

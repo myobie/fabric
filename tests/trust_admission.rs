@@ -22,7 +22,7 @@ impl Machine {
         let dir = TempDir::new()?;
         let home = FabricHome::new(dir.path());
         home.prepare()?;
-        fs::write(home.peers_path(), format!("format = 2\n\n{peers_toml}"))?;
+        fs::write(home.peers_path(), peers_toml)?;
         let store = KeyStore::new(home.keys_dir());
         for key in keys {
             store.save(key)?;
@@ -127,7 +127,7 @@ async fn admission_keys_admit_members_with_exactly_their_rules_grants() -> Resul
 
     // A node deny on the hub cuts the laptop off, without touching the key.
     let deny = format!(
-        "format = 2\n\n{}{}[[trust]]\nwho = \"node:{}\"\ndeny = [\"*\"]\n",
+        "{}{}[[trust]]\nwho = \"node:{}\"\ndeny = [\"*\"]\n",
         accepting(&fleet, &["echo"]),
         accepting(&cloud, &["smalltalk"]),
         laptop_node.id()
@@ -140,10 +140,7 @@ async fn admission_keys_admit_members_with_exactly_their_rules_grants() -> Resul
     );
 
     // Removing the key's rule removes every member admitted by it.
-    fs::write(
-        hub.home.peers_path(),
-        format!("format = 2\n\n{}", accepting(&cloud, &["smalltalk"])),
-    )?;
+    fs::write(hub.home.peers_path(), accepting(&cloud, &["smalltalk"]))?;
     hub_node.state().reload_peers().await?;
     let book = PeerBook::load(&hub.home)?;
     assert!(!book.accepts_inbound(&laptop_node.id()));
@@ -184,10 +181,7 @@ async fn accepting_a_held_key_admits_the_other_side_without_a_restart() -> Resul
     assert!(hub_node.ping(&laptop_id).await.is_err());
 
     // Accept the key on the running laptop, as `fabric trust add` would.
-    fs::write(
-        laptop.home.peers_path(),
-        format!("format = 2\n\n{}", accepting(&fleet, &["echo"])),
-    )?;
+    fs::write(laptop.home.peers_path(), accepting(&fleet, &["echo"]))?;
     laptop_node.state().reload_peers().await?;
     assert!(
         eventually(|| async { hub_node.ping(&laptop_id).await.is_ok() }).await,

@@ -473,20 +473,9 @@ pub(crate) struct CurrentEndpoint {
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DaemonOptions {
-    pub allow_shell: bool,
-    pub allow_exec: bool,
     pub server_session_max_total: Option<usize>,
     pub server_session_max_per_peer: Option<usize>,
     pub server_session_detached_ttl_secs: Option<u64>,
-}
-
-impl DaemonOptions {
-    pub fn new(allow_shell: bool) -> Self {
-        Self {
-            allow_shell,
-            ..Self::default()
-        }
-    }
 }
 
 #[derive(Debug)]
@@ -757,7 +746,6 @@ fn load_persisted_exposures(
 #[derive(Debug)]
 struct RestartPlan {
     log: PathBuf,
-    allow_shell: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1342,17 +1330,10 @@ impl DaemonState {
         // A file that cannot be read, parsed or validated changes nothing: the
         // book in force stays in force, and the error goes back to the caller.
         let home = self.home.clone();
-        if let Err(error) = tokio::task::spawn_blocking(move || PeerBook::check(&home)).await? {
-            warn!(error = %format!("{error:#}"), "peers.toml rejected; the previous peer book stays in force");
-            return Err(error);
-        }
-        let home = self.home.clone();
         let peer_book = match tokio::task::spawn_blocking(move || PeerBook::load(&home)).await? {
             Ok(peer_book) => peer_book,
             Err(error) => {
-                // The file was valid, so this is a failed security migration
-                // write. It must not leave the old, possibly wider policy live.
-                *self.peer_book.write().await = PeerBook::default();
+                warn!(error = %format!("{error:#}"), "peers.toml rejected; the previous peer book stays in force");
                 return Err(error);
             }
         };
@@ -2153,16 +2134,11 @@ impl DaemonState {
     async fn status_response(&self) -> Result<ControlResponse> {
         let (node_id, endpoint_addr, exposed_protocols, dial_sockets) =
             self.local_status_fields().await?;
-        let peer_book = self.peer_book.read().await;
         Ok(ControlResponse::Status {
             node_id,
             endpoint_addr,
             exposed_protocols,
             dial_sockets,
-            // Retained on the wire for 0.2.5 clients. These report whether any
-            // peer grant exists. They are not machine-wide policy gates.
-            allow_shell: peer_book.grants_service("shell"),
-            allow_exec: peer_book.grants_service("exec"),
             audit: Some(self.audit.status()),
         })
     }
@@ -2173,15 +2149,12 @@ impl DaemonState {
         let peers = self.peer_reachability().await;
         let current_connection_health = self.current_connection_health().await;
         let telemetry = self.telemetry.snapshot();
-        let peer_book = self.peer_book.read().await;
         Ok(ControlResponse::ReachabilityStatus {
             version: crate::version_string(),
             node_id,
             endpoint_addr,
             exposed_protocols,
             dial_sockets,
-            allow_shell: peer_book.grants_service("shell"),
-            allow_exec: peer_book.grants_service("exec"),
             audit: Some(self.audit.status()),
             peers,
             connection_telemetry: telemetry.peers,
@@ -2210,9 +2183,8 @@ impl DaemonState {
             .collect()
     }
 
-    async fn schedule_restart(&self, _requested_allow_shell: Option<bool>) -> Result<RestartPlan> {
+    async fn schedule_restart(&self) -> Result<RestartPlan> {
         let home = self.home.clone();
-        let allow_shell = self.peer_book.read().await.grants_service("shell");
         let write = self.config_write.clone();
         let cancel = self.cancel.clone();
         tokio::task::spawn_blocking(move || {
@@ -2234,7 +2206,7 @@ impl DaemonState {
                 .with_context(|| format!("failed to open {}", log_path.display()))?;
             writeln!(
                 log,
-                "fabric restart requested: version={} allow_shell={allow_shell}",
+                "fabric restart requested: version={}",
                 crate::version_string()
             )?;
             let err = log.try_clone()?;
@@ -2263,10 +2235,7 @@ impl DaemonState {
                 .spawn()
                 .with_context(|| "failed to spawn restart detacher")?;
 
-            Ok(RestartPlan {
-                log: log_path,
-                allow_shell,
-            })
+            Ok(RestartPlan { log: log_path })
         })
         .await?
     }
@@ -3063,11 +3032,7 @@ pub struct FabricNode {
 
 impl FabricNode {
     pub async fn start(home: FabricHome) -> Result<Self> {
-        Self::start_with_options(home, false).await
-    }
-
-    pub async fn start_with_options(home: FabricHome, allow_shell: bool) -> Result<Self> {
-        Self::start_with_daemon_options(home, DaemonOptions::new(allow_shell)).await
+        Self::start_with_daemon_options(home, DaemonOptions::default()).await
     }
 
     pub async fn start_with_daemon_options(
@@ -3245,8 +3210,8 @@ async fn spawn_outgoing_mux_accepts(state: &Arc<DaemonState>) -> Result<()> {
     Ok(())
 }
 
-pub async fn run_daemon(home: FabricHome, allow_shell: bool) -> Result<()> {
-    run_daemon_with_options(home, DaemonOptions::new(allow_shell)).await
+pub async fn run_daemon(home: FabricHome) -> Result<()> {
+    run_daemon_with_options(home, DaemonOptions::default()).await
 }
 
 pub async fn run_daemon_with_options(home: FabricHome, options: DaemonOptions) -> Result<()> {
@@ -4511,12 +4476,9 @@ async fn process_control_request(
             state.force_endpoint_recycle("debug request").await?;
             ControlResponse::Ok
         }
-        ControlRequest::Restart { allow_shell } => {
-            let restart = state.schedule_restart(allow_shell).await?;
-            ControlResponse::Restarting {
-                log: restart.log,
-                allow_shell: restart.allow_shell,
-            }
+        ControlRequest::Restart => {
+            let restart = state.schedule_restart().await?;
+            ControlResponse::Restarting { log: restart.log }
         }
         ControlRequest::SendFile { peer, path, name } => {
             // Read the size, not the bytes: the file streams from disk during
@@ -6458,13 +6420,12 @@ mod tests {
         let first = iroh::SecretKey::generate().public();
         let second = iroh::SecretKey::generate().public();
         let duplicate = format!(
-            "format = 2\n\
-             [[peers]]\nid = \"{first}\"\nname = \"dup\"\n\
-             [[peers]]\nid = \"{second}\"\nname = \"dup\"\n"
+            "[[trust]]\nwho = \"node:{first}\"\nname = \"dup\"\n\
+             [[trust]]\nwho = \"node:{second}\"\nname = \"dup\"\n"
         );
         for (bad, why) in [
             (duplicate.as_str(), "duplicate peer name"),
-            ("[[peers]\nnot toml", "failed to parse"),
+            ("[[peers]\nnot toml", "TOML parse error"),
         ] {
             fs::write(home.peers_path(), bad)?;
             let error = node.state().reload_peers().await.unwrap_err();
@@ -6475,42 +6436,6 @@ mod tests {
             );
             assert_eq!(node.state().peer_book.read().await.peers()[0].id, id);
         }
-        node.shutdown().await
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn failed_policy_migration_closes_the_last_valid_peer_book() -> Result<()> {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = tempfile::tempdir()?;
-        let home = FabricHome::new(dir.path());
-        let id = trust_named_peer(&home, "studio")?;
-        let node = FabricNode::start(home.clone()).await?;
-        fs::write(
-            home.peers_path(),
-            format!(
-                "allow_shell = true\nallow_exec = true\n\n\
-                 [[peers]]\nid = \"{id}\"\nname = \"studio\"\nallow = [\"exec\"]\n"
-            ),
-        )?;
-
-        let original_permissions = fs::metadata(dir.path())?.permissions();
-        let mut read_only = original_permissions.clone();
-        read_only.set_mode(0o500);
-        fs::set_permissions(dir.path(), read_only)?;
-        let reload = node.state().reload_peers().await;
-        fs::set_permissions(dir.path(), original_permissions)?;
-
-        let error = reload.expect_err("a migration write failure was accepted");
-        assert!(
-            format!("{error:#}").contains("failed to"),
-            "migration failure was not clear: {error:#}"
-        );
-        assert!(
-            node.state().may(&id, "exec").await.is_err(),
-            "the old grant stayed open after the migration write failed"
-        );
         node.shutdown().await
     }
 
@@ -6819,7 +6744,6 @@ mod tests {
                 server_session_max_total: Some(128),
                 server_session_max_per_peer: Some(32),
                 server_session_detached_ttl_secs: Some(45),
-                ..DaemonOptions::default()
             },
         )
         .unwrap();
@@ -7707,14 +7631,7 @@ mod tests {
         let client_dir = tempfile::tempdir()?;
         let server_home = FabricHome::new(server_dir.path());
         let client_home = FabricHome::new(client_dir.path());
-        let server = FabricNode::start_with_daemon_options(
-            server_home.clone(),
-            DaemonOptions {
-                allow_exec: true,
-                ..DaemonOptions::default()
-            },
-        )
-        .await?;
+        let server = FabricNode::start(server_home.clone()).await?;
         let client = FabricNode::start(client_home.clone()).await?;
 
         trust_test_peer(&server_home, &server, client.id(), "client", client.addr()).await?;
@@ -8651,15 +8568,7 @@ mod tests {
     async fn command_flags_cannot_open_machine_services() -> Result<()> {
         let server_dir = tempfile::tempdir()?;
         let server_home = FabricHome::new(server_dir.path());
-        let server = FabricNode::start_with_daemon_options(
-            server_home.clone(),
-            DaemonOptions {
-                allow_shell: true,
-                allow_exec: true,
-                ..DaemonOptions::default()
-            },
-        )
-        .await?;
+        let server = FabricNode::start(server_home.clone()).await?;
 
         let peer_book = server.state.peer_book.read().await;
         assert!(!peer_book.grants_service("shell"));
@@ -8747,7 +8656,7 @@ mod tests {
     }
 
     async fn start_shell_server(home: FabricHome) -> Result<FabricNode> {
-        FabricNode::start_with_options(home, true).await
+        FabricNode::start(home).await
     }
 
     async fn collect_exec(stream: &mut UnixStream) -> Result<(Vec<u8>, i32)> {
@@ -10539,11 +10448,7 @@ mod tests {
         let ci_dir = tempfile::tempdir()?;
         let dev_home = FabricHome::new(dev_dir.path());
         let ci_home = FabricHome::new(ci_dir.path());
-        let exec_on = || DaemonOptions {
-            allow_exec: true,
-            allow_shell: true,
-            ..DaemonOptions::default()
-        };
+        let exec_on = DaemonOptions::default;
         let dev = FabricNode::start_with_daemon_options(dev_home.clone(), exec_on()).await?;
         let ci = FabricNode::start_with_daemon_options(ci_home.clone(), exec_on()).await?;
         let outsider = Endpoint::bind(iroh::endpoint::presets::N0).await?;

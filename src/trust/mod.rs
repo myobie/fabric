@@ -54,7 +54,7 @@ mod book_tests {
     fn a_member_gets_exactly_its_keys_grants() {
         let (key, member, stranger) = (id(), id(), id());
         let (_dir, home) = home_with(&format!(
-            "format = 2\n\n[[trust]]\nwho = \"key:{key}\"\nallow = [\"smalltalk\", \"mcp\"]\n"
+            "[[trust]]\nwho = \"key:{key}\"\nallow = [\"smalltalk\", \"mcp\"]\n"
         ));
         admit(&home, member, key);
         let book = PeerBook::load(&home).unwrap();
@@ -70,27 +70,29 @@ mod book_tests {
     }
 
     #[test]
-    fn a_node_rule_grants_without_a_peers_entry_and_adds_to_peers_grants() {
-        let (alone, listed) = (id(), id());
+    fn a_node_rule_trusts_and_grants_on_its_own() {
+        let (alone, quiet) = (id(), id());
         let (_dir, home) = home_with(&format!(
-            "format = 2\n\n[[peers]]\nid = \"{listed}\"\nallow = [\"echo\"]\n\n\
-             [[trust]]\nwho = \"node:{alone}\"\nallow = [\"exec\"]\n\n\
-             [[trust]]\nwho = \"node:{listed}\"\nallow = [\"shell\"]\n"
+            "[[trust]]\nwho = \"node:{alone}\"\nname = \"box\"\nallow = [\"exec\"]\n\n\
+             [[trust]]\nwho = \"node:{quiet}\"\n"
         ));
         let book = PeerBook::load(&home).unwrap();
         assert!(book.accepts_inbound(&alone));
         assert_eq!(book.may(&alone, "exec"), Ok(()));
-        assert_eq!(book.may(&listed, "echo"), Ok(()));
-        assert_eq!(book.may(&listed, "shell"), Ok(()));
+        assert_eq!(book.resolve("box").unwrap().id, alone);
+        assert!(book.accepts_inbound(&quiet));
+        assert!(matches!(
+            book.may(&quiet, "exec"),
+            Err(Denied::NoGrants { .. })
+        ));
     }
 
     #[test]
-    fn a_node_deny_overrides_peers_entries_and_key_grants() {
+    fn a_node_deny_overrides_node_and_key_grants() {
         let (key, node) = (id(), id());
         let (_dir, home) = home_with(&format!(
-            "format = 2\n\n[[peers]]\nid = \"{node}\"\nallow = [\"echo\", \"shell\"]\n\n\
-             [[trust]]\nwho = \"key:{key}\"\nallow = [\"smalltalk\"]\n\n\
-             [[trust]]\nwho = \"node:{node}\"\ndeny = [\"shell\", \"smalltalk\"]\n"
+            "[[trust]]\nwho = \"key:{key}\"\nallow = [\"smalltalk\"]\n\n\
+             [[trust]]\nwho = \"node:{node}\"\nallow = [\"echo\", \"shell\"]\ndeny = [\"shell\", \"smalltalk\"]\n"
         ));
         admit(&home, node, key);
         let book = PeerBook::load(&home).unwrap();
@@ -100,10 +102,7 @@ mod book_tests {
 
         fs::write(
             home.peers_path(),
-            format!(
-                "format = 2\n\n[[peers]]\nid = \"{node}\"\nallow = [\"echo\"]\n\n\
-                 [[trust]]\nwho = \"node:{node}\"\ndeny = [\"*\"]\n"
-            ),
+            format!("[[trust]]\nwho = \"node:{node}\"\nallow = [\"echo\"]\ndeny = [\"*\"]\n"),
         )
         .unwrap();
         let book = PeerBook::load(&home).unwrap();
@@ -116,13 +115,12 @@ mod book_tests {
     fn removing_the_key_rule_cuts_every_member_and_restoring_it_brings_them_back() {
         let key = id();
         let members: Vec<_> = (0..3).map(|_| id()).collect();
-        let with_rule =
-            format!("format = 2\n\n[[trust]]\nwho = \"key:{key}\"\nallow = [\"mcp\"]\n");
+        let with_rule = format!("[[trust]]\nwho = \"key:{key}\"\nallow = [\"mcp\"]\n");
         let (_dir, home) = home_with(&with_rule);
         for node in &members {
             admit(&home, *node, key);
         }
-        fs::write(home.peers_path(), "format = 2\n").unwrap();
+        fs::write(home.peers_path(), "").unwrap();
         let book = PeerBook::load(&home).unwrap();
         assert!(members.iter().all(|node| !book.accepts_inbound(node)));
         fs::write(home.peers_path(), &with_rule).unwrap();
@@ -131,17 +129,16 @@ mod book_tests {
     }
 
     #[test]
-    fn saving_keeps_hand_written_trust_rules_and_writes_changed_ones() {
+    fn saving_keeps_the_header_and_writes_changed_rules() {
         let (key, peer, other) = (id(), id(), id());
         let original = format!(
-            "# my fleet\nformat = 2\n\n[[peers]]\nid = \"{peer}\"\nname = \"mac\"\nallow = [\"echo\"]\n\n\
+            "# my fleet\n\n[[trust]]\nwho = \"node:{peer}\"\nname = \"mac\"\nallow = [\"echo\"]\n\n\
              # cloud agents\n[[trust]]\nwho = \"key:{key}\"\nname = \"cloud\"\nallow = [\"smalltalk\"]\nephemeral_after = \"24h\"\n"
         );
         let (_dir, home) = home_with(&original);
         let book = PeerBook::load(&home).unwrap();
         book.save(&home).unwrap();
         let saved = fs::read_to_string(home.peers_path()).unwrap();
-        assert!(saved.contains("# cloud agents"), "{saved}");
         assert!(saved.contains("ephemeral_after = \"24h\""), "{saved}");
 
         let mut book = PeerBook::load(&home).unwrap();
@@ -152,7 +149,7 @@ mod book_tests {
         book.set_trust(rules);
         book.save(&home).unwrap();
         let reloaded = PeerBook::load(&home).unwrap();
-        assert_eq!(reloaded.trust().rules().len(), 2);
+        assert_eq!(reloaded.trust().rules().len(), 3);
         assert_eq!(reloaded.may(&other, "exec"), Ok(()));
         assert_eq!(reloaded.may(&peer, "echo"), Ok(()));
         let saved = fs::read_to_string(home.peers_path()).unwrap();
@@ -162,7 +159,7 @@ mod book_tests {
     #[test]
     fn an_invalid_trust_rule_fails_the_load_with_the_reason() {
         let (_dir, home) = home_with(&format!(
-            "format = 2\n\n[[trust]]\nwho = \"node:{}\"\nmax_members = 3\n",
+            "[[trust]]\nwho = \"node:{}\"\nmax_members = 3\n",
             id()
         ));
         let error = format!("{:#}", PeerBook::load(&home).unwrap_err());

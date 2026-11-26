@@ -34,8 +34,6 @@ const LAUNCHD_BOOTSTRAP_MAX_ATTEMPTS: usize = 5;
 
 #[derive(Debug, Clone)]
 pub struct ServiceInstallOptions {
-    pub allow_shell: Option<bool>,
-    pub allow_exec: Option<bool>,
     /// Operator-declared memory ceiling, tri-state because a ceiling is itself
     /// optional. `None` means the caller never mentioned it, so keep whatever is
     /// persisted. `Some(None)` clears it. `Some(Some(mb))` sets it.
@@ -59,8 +57,6 @@ impl ServiceSpec {
     pub fn new(
         exe: impl Into<PathBuf>,
         home: impl Into<PathBuf>,
-        _allow_shell: bool,
-        _allow_exec: bool,
         memory_max_mb: Option<u64>,
     ) -> Result<Self> {
         if memory_max_mb == Some(0) {
@@ -181,13 +177,10 @@ fn install_at_with_verification(
         );
     }
     home.prepare()?;
-    // Old callers and installed launch definitions can still provide these
-    // options. They are parse-only compatibility values and never set policy.
-    let _ = (options.allow_shell, options.allow_exec);
     let memory_max_mb = resolve_memory_max_mb(home, options.memory_max_mb)?;
     let macos_signing_identity =
         resolve_macos_signing_identity(home, options.macos_signing_identity)?;
-    let spec = ServiceSpec::new(exe, home.root(), false, false, memory_max_mb)?;
+    let spec = ServiceSpec::new(exe, home.root(), memory_max_mb)?;
     match ServiceManager::current()? {
         #[cfg(target_os = "linux")]
         ServiceManager::SystemdUser => {
@@ -252,7 +245,7 @@ fn install_at_with_verification(
 pub(crate) fn restore_after_update_rollback(home: &FabricHome, exe: &Path) -> Result<()> {
     home.prepare()?;
     let memory_max_mb = resolve_memory_max_mb(home, None)?;
-    let spec = ServiceSpec::new(exe, home.root(), false, false, memory_max_mb)?;
+    let spec = ServiceSpec::new(exe, home.root(), memory_max_mb)?;
     match ServiceManager::current()? {
         #[cfg(target_os = "linux")]
         ServiceManager::SystemdUser => restore_systemd_after_update_rollback(&spec),
@@ -1453,7 +1446,7 @@ mod tests {
     #[test]
     fn the_unit_names_the_binary_it_was_given_not_the_one_rendering_it() -> Result<()> {
         let home = FabricHome::new(Path::new("/home/alex/.local/share/fabric"));
-        let spec = ServiceSpec::new("/usr/local/bin/fabric", home.root(), true, true, None)?;
+        let spec = ServiceSpec::new("/usr/local/bin/fabric", home.root(), None)?;
 
         let unit = render_systemd_user_unit(&spec);
         assert!(
@@ -1520,14 +1513,8 @@ mod tests {
     fn a_service_that_runs_the_app_still_names_the_installed_binary() -> Result<()> {
         let home = FabricHome::new("/Users/alex/.local/share/fabric");
         let app = PathBuf::from("/Users/alex/Applications/Fabric.app/Contents/MacOS");
-        let spec = ServiceSpec::new(
-            "/Users/alex/.local/bin/fabric",
-            home.root(),
-            false,
-            false,
-            None,
-        )?
-        .running_app(Some(app));
+        let spec = ServiceSpec::new("/Users/alex/.local/bin/fabric", home.root(), None)?
+            .running_app(Some(app));
         let plists = [(
             render_launch_agent_plist(&home, &spec)?,
             "/Users/alex/Applications/Fabric.app/Contents/MacOS/fabric",
@@ -1569,13 +1556,7 @@ mod tests {
             }
         }
 
-        let plain = ServiceSpec::new(
-            "/Users/alex/.local/bin/fabric",
-            home.root(),
-            false,
-            false,
-            None,
-        )?;
+        let plain = ServiceSpec::new("/Users/alex/.local/bin/fabric", home.root(), None)?;
         let plist = render_launch_agent_plist(&home, &plain)?;
         assert!(!plist.contains("<key>Program</key>"));
         assert!(!plist.contains("AssociatedBundleIdentifiers"));
@@ -1770,7 +1751,7 @@ mod tests {
         // set is unmeasured. An install with no --memory-max-mb must emit neither
         // a systemd MemoryMax nor launchd resident-set limits.
         let home = FabricHome::new(std::path::Path::new("/home/alex/.local/share/fabric"));
-        let spec = ServiceSpec::new("/usr/local/bin/fabric", home.root(), true, true, None)?;
+        let spec = ServiceSpec::new("/usr/local/bin/fabric", home.root(), None)?;
 
         let unit = render_systemd_user_unit(&spec);
         assert!(!unit.contains("MemoryMax"));
@@ -1798,8 +1779,6 @@ mod tests {
         let spec = ServiceSpec::new(
             "/usr/local/bin/fabric",
             "/home/alex/.local/share/fabric",
-            true,
-            true,
             Some(512),
         )?;
 
@@ -1822,8 +1801,6 @@ mod tests {
         let spec = ServiceSpec::new(
             "/usr/local/bin/fabric",
             "/home/alex/.local/share/fabric",
-            true,
-            true,
             None,
         )?;
 
@@ -1841,8 +1818,6 @@ mod tests {
         let spec = ServiceSpec::new(
             "/Applications/Fabric Tools/fabric",
             "/Users/alex/Fabric 100%",
-            false,
-            false,
             Some(256),
         )?;
 
@@ -1856,13 +1831,7 @@ mod tests {
     #[test]
     fn default_launch_agent_uses_one_gib_resident_set_headroom() -> Result<()> {
         let home = FabricHome::new("/Users/alex/.local/share/fabric");
-        let spec = ServiceSpec::new(
-            "/Users/alex/.local/bin/fabric",
-            home.root(),
-            false,
-            false,
-            Some(1024),
-        )?;
+        let spec = ServiceSpec::new("/Users/alex/.local/bin/fabric", home.root(), Some(1024))?;
 
         let plist = render_launch_agent_plist(&home, &spec)?;
 
@@ -1873,13 +1842,7 @@ mod tests {
     #[test]
     fn launch_agent_runs_foreground_daemon_with_keepalive_and_memory_limit() -> Result<()> {
         let home = FabricHome::new("/Users/alex/.local/share/fabric");
-        let spec = ServiceSpec::new(
-            "/Users/alex/.local/bin/fabric",
-            home.root(),
-            true,
-            true,
-            Some(512),
-        )?;
+        let spec = ServiceSpec::new("/Users/alex/.local/bin/fabric", home.root(), Some(512))?;
 
         let plist = render_launch_agent_plist(&home, &spec)?;
 
@@ -1900,7 +1863,7 @@ mod tests {
     #[test]
     fn launch_agent_xml_escapes_paths() -> Result<()> {
         let home = FabricHome::new("/Users/alex/Fabric & Test");
-        let spec = ServiceSpec::new("/tmp/fabric<dev>", home.root(), false, false, Some(128))?;
+        let spec = ServiceSpec::new("/tmp/fabric<dev>", home.root(), Some(128))?;
 
         let plist = render_launch_agent_plist(&home, &spec)?;
 
@@ -1925,7 +1888,7 @@ mod plist_validity {
             "/Users/alex/Applications/Fabric.app/Contents/MacOS",
         ));
         for (memory, app) in [(None, None), (Some(512u64), None), (None, app)] {
-            let spec = ServiceSpec::new("/usr/local/bin/fabric", home.root(), true, true, memory)?
+            let spec = ServiceSpec::new("/usr/local/bin/fabric", home.root(), memory)?
                 .running_app(app.clone());
             let info = crate::macos_app::render_info_plist(
                 "0.2.24+abc1234",
