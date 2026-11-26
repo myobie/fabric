@@ -1200,9 +1200,9 @@ mod tests {
 
     #[test]
     fn dial_queue_timeout_is_additive_and_rejects_invalid_deadlines() -> anyhow::Result<()> {
-        let legacy: super::PersistedDial = toml::from_str("peer = 'example'\nprotocol = 'web'\n")?;
-        assert_eq!(legacy.options, super::DialOptions::default());
-        let mut configured = legacy;
+        let plain: super::PersistedDial = toml::from_str("peer = 'example'\nprotocol = 'web'\n")?;
+        assert_eq!(plain.options, super::DialOptions::default());
+        let mut configured = plain;
         configured.options = super::DialOptions::from_seconds(0.15)?;
         assert_eq!(configured.options.queue_timeout_ms, 150);
         let encoded = toml::to_string(&configured)?;
