@@ -2546,7 +2546,7 @@ mod tests {
             "adding it dial-only kept a grant"
         );
 
-        // `fabric add` with or without --allow, as `fabric join` does it.
+        // `fabric add` with or without --allow.
         book.add_with_allow(id, Some("ci".into()), None, Some(vec!["shell".into()]));
         book.add_with_allow(id, Some("ci".into()), None, None);
         assert!(book.is_dial_only(&id), "a re-add lifted dial-only");

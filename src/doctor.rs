@@ -757,7 +757,7 @@ mod tests {
 
     /// A peer with an empty allow list is a valid choice: this machine knows
     /// its identity and grants it nothing, which is what `fabric add` without
-    /// `--allow` and the default side of `fabric join` write. Doctor says so
+    /// `--allow` writes. Doctor says so
     /// and asks for nothing, and still reports whether the peer is reachable.
     #[test]
     fn a_peer_with_no_grants_is_information_not_a_problem() {
