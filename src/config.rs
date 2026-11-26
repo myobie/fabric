@@ -371,6 +371,11 @@ impl PeerBook {
         Ok(book)
     }
 
+    /// Read, parse and validate the peer file without writing anything.
+    pub(crate) fn check(home: &FabricHome) -> Result<()> {
+        Self::load_existing(home).map(|_| ())
+    }
+
     fn load_existing(home: &FabricHome) -> Result<Option<(PathBuf, Self, bool, Vec<String>)>> {
         let Some(path) = home.existing_peers_path() else {
             return Ok(None);

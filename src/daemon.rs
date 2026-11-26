@@ -1335,12 +1335,19 @@ impl DaemonState {
         if self.cancel.is_cancelled() {
             return Err(FabricError::new(ErrorCode::DaemonNotRunning, "daemon is stopping").into());
         }
+        // A file that cannot be read, parsed or validated changes nothing: the
+        // book in force stays in force, and the error goes back to the caller.
+        let home = self.home.clone();
+        if let Err(error) = tokio::task::spawn_blocking(move || PeerBook::check(&home)).await? {
+            warn!(error = %format!("{error:#}"), "peers.toml rejected; the previous peer book stays in force");
+            return Err(error);
+        }
         let home = self.home.clone();
         let peer_book = match tokio::task::spawn_blocking(move || PeerBook::load(&home)).await? {
             Ok(peer_book) => peer_book,
             Err(error) => {
-                // A bad format or a failed security migration must not leave
-                // the old, possibly wider policy live after a reload request.
+                // The file was valid, so this is a failed security migration
+                // write. It must not leave the old, possibly wider policy live.
                 *self.peer_book.write().await = PeerBook::default();
                 return Err(error);
             }
@@ -1348,8 +1355,7 @@ impl DaemonState {
         let installed = peer_book.clone();
         *self.peer_book.write().await = peer_book;
         // Only here, after a book was accepted and installed. A reload that
-        // failed above ended nothing: a load failure closes the book to new
-        // connections and does not touch live work.
+        // failed above ended nothing and touched no live work.
         self.revoke_withdrawn(&installed).await;
         self.peer_connections.presence.retry_now();
         self.announce_to_peers().await;
@@ -6432,6 +6438,38 @@ mod tests {
         Ok(id)
     }
 
+    /// A peers.toml that does not parse, or parses and fails validation,
+    /// leaves the book in force alone: its grants keep working.
+    #[tokio::test]
+    async fn rejected_peer_reload_keeps_the_book_in_force() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let home = FabricHome::new(dir.path());
+        let id = trust_named_peer(&home, "studio")?;
+        let node = FabricNode::start(home.clone()).await?;
+
+        let first = iroh::SecretKey::generate().public();
+        let second = iroh::SecretKey::generate().public();
+        let duplicate = format!(
+            "format = 2\n\
+             [[peers]]\nid = \"{first}\"\nname = \"dup\"\n\
+             [[peers]]\nid = \"{second}\"\nname = \"dup\"\n"
+        );
+        for (bad, why) in [
+            (duplicate.as_str(), "duplicate peer name"),
+            ("[[peers]\nnot toml", "failed to parse"),
+        ] {
+            fs::write(home.peers_path(), bad)?;
+            let error = node.state().reload_peers().await.unwrap_err();
+            assert!(format!("{error:#}").contains(why), "unexpected: {error:#}");
+            assert!(
+                node.state().may(&id, "exec").await.is_ok(),
+                "a rejected file ({why}) closed the book in force"
+            );
+            assert_eq!(node.state().peer_book.read().await.peers()[0].id, id);
+        }
+        node.shutdown().await
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn failed_policy_migration_closes_the_last_valid_peer_book() -> Result<()> {
@@ -10366,13 +10404,13 @@ mod tests {
         let server_state = server.state();
         let valid = fs::read(server_home.peers_path())?;
 
-        // The peer file does not parse. New connections are refused, and the
-        // live session carries on.
+        // The peer file does not parse. The book in force stays in force, and
+        // the live session carries on.
         fs::write(server_home.peers_path(), "[[peers]\nnot toml")?;
         assert!(server_state.reload_peers().await.is_err());
         assert!(
-            server_state.may(&client.id(), KEPT).await.is_err(),
-            "a failed load left a grant open to new connections"
+            server_state.may(&client.id(), KEPT).await.is_ok(),
+            "a rejected file closed the book in force"
         );
         round_trip(&mut kept, b"three").await?;
 

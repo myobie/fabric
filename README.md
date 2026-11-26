@@ -1081,8 +1081,10 @@ detached, and a peer that is no longer listed loses every session it had open
 here. Its other services, and the sessions this machine opened to other
 peers, carry on.
 
-A reload that fails ends nothing. If the file cannot be read, parsed or
-validated, the daemon refuses every new connection until a reload succeeds.
+A reload that fails ends nothing and changes nothing: if the file cannot be
+read, parsed or validated, the book already in force stays in force and the
+command reports the error. Only a failed write while migrating an old-format
+file closes the book to new connections until a reload succeeds.
 
 ```sh
 fabric status
