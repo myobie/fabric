@@ -15,8 +15,6 @@ use std::{
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
 #[cfg(unix)]
-use std::os::unix::fs::FileTypeExt;
-#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 
 use crate::error::{ErrorCode, FabricError};
@@ -31,7 +29,7 @@ use iroh::{
 };
 use n0_watcher::Watcher as _;
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, UnixListener, UnixStream},
     sync::{Mutex, OwnedSemaphorePermit, RwLock, Semaphore, mpsc, watch},
     task::JoinHandle,
@@ -49,7 +47,6 @@ use crate::{
     },
     control::{ControlRequest, ControlResponse, DialRestoreFailure, PeerReachability},
     mux, pathwatch,
-    services::{self, Access, Bridge, Notice, PeerStream, Service, Services},
     telemetry::TelemetryStore,
     tunnel,
 };
@@ -73,8 +70,6 @@ const INCOMING_FAILURE_MAX_BACKOFF: Duration = Duration::from_secs(5);
 const DIAL_FAILURE_INITIAL_BACKOFF: Duration = Duration::from_millis(100);
 const DIAL_FAILURE_MAX_BACKOFF: Duration = Duration::from_secs(15);
 const DIAL_LISTENER_STOP_TIMEOUT: Duration = Duration::from_secs(1);
-/// A CLI that disappears before connecting must not leave a listener behind.
-const ONE_SHOT_DIAL_WAIT: Duration = Duration::from_secs(30);
 const FAILURE_LOG_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_INCOMING_HANDLERS: usize = 32;
 const MAX_DIAL_HANDLERS: usize = 32;
@@ -360,8 +355,6 @@ struct ServiceProbe {
 #[derive(Debug)]
 struct AllowListHook {
     policy: Arc<RwLock<PeerBook>>,
-    services: Services,
-    audit: crate::audit::Audit,
 }
 
 impl EndpointHooks for AllowListHook {
@@ -379,24 +372,6 @@ impl EndpointHooks for AllowListHook {
         if policy.accepts_inbound(&conn.remote_id()) {
             AfterHandshakeOutcome::Accept
         } else {
-            // Do not let unrelated ALPNs or rotating-key floods fill the audit
-            // queue. Denied input is never read to discover a mux target.
-            if let Some(service) = self
-                .services
-                .find(conn.alpn())
-                .map(|(service, _)| service.name())
-                .filter(|name| matches!(*name, "exec" | "shell"))
-            {
-                self.audit.preauth_refused(
-                    conn.remote_id().to_string(),
-                    policy
-                        .peers()
-                        .iter()
-                        .find(|entry| entry.id == conn.remote_id())
-                        .and_then(|entry| entry.name.clone()),
-                    service,
-                );
-            }
             AfterHandshakeOutcome::Reject {
                 error_code: VarInt::from_u32(403),
                 reason: ErrorCode::PeerNotInAllowList
@@ -422,7 +397,6 @@ pub struct DaemonState {
     exposures: RwLock<HashMap<Vec<u8>, Exposure>>,
     exposure_update: Mutex<bool>,
     dial_sockets: Mutex<HashMap<(String, String), DialSocket>>,
-    one_shot_dials: Mutex<Vec<JoinHandle<()>>>,
     dial_restore_failures: Mutex<Vec<DialRestoreFailure>>,
     active_dial_listeners: Arc<AtomicUsize>,
     tcp_dials: Mutex<HashMap<(String, String, String), TcpDial>>,
@@ -445,8 +419,6 @@ pub struct DaemonState {
     mux_stream_slots: Arc<Semaphore>,
     peer_connections: Arc<mux::PeerConnections>,
     opened_mux_connections: Mutex<Option<mpsc::UnboundedReceiver<Connection>>>,
-    /// Everything served above the base network: exec, shell, Git, send-file.
-    services: Services,
     cancel: CancellationToken,
     /// Durable loss/resume counters. Survives a restart, unlike the log lines
     /// that were previously the only record.
@@ -526,73 +498,6 @@ impl Drop for DialSocket {
     }
 }
 
-/// Own only the local rendezvous path, never the accepted command session.
-struct OneShotDialSocket {
-    path: PathBuf,
-    deadline: tokio::time::Instant,
-}
-
-impl Drop for OneShotDialSocket {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
-}
-
-async fn one_shot_dial_expired(socket: &Option<OneShotDialSocket>) {
-    match socket {
-        Some(socket) => tokio::time::sleep_until(socket.deadline).await,
-        None => std::future::pending().await,
-    }
-}
-
-fn sweep_one_shot_dials(home: &FabricHome) {
-    let dir = home.root().join("dials");
-    let entries = match fs::read_dir(&dir) {
-        Ok(entries) => entries,
-        Err(error) => {
-            if error.kind() != std::io::ErrorKind::NotFound {
-                warn!(path = %dir.display(), %error, "failed to scan stale one-shot dial sockets");
-            }
-            return;
-        }
-    };
-    for entry in entries {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(error) => {
-                if error.kind() != std::io::ErrorKind::NotFound {
-                    warn!(path = %dir.display(), %error, "failed to read stale one-shot dial entry");
-                }
-                continue;
-            }
-        };
-        let path = entry.path();
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        // Only the private one-shot namespace. Persisted/shared sockets and
-        // unrelated files are left to their existing owners.
-        if let Some(nonce) = name
-            .strip_prefix("once-")
-            .and_then(|s| s.strip_suffix(".sock"))
-            && nonce.len() == 16
-            && nonce.bytes().all(|b| b.is_ascii_hexdigit())
-        {
-            let result = entry.file_type().and_then(|kind| {
-                if kind.is_socket() {
-                    fs::remove_file(&path)
-                } else {
-                    Ok(())
-                }
-            });
-            if let Err(error) = result
-                && error.kind() != std::io::ErrorKind::NotFound
-            {
-                warn!(path = %path.display(), %error, "failed to remove stale one-shot dial socket");
-            }
-        }
-    }
-}
-
 struct DialListenerLease {
     active: Arc<AtomicUsize>,
 }
@@ -624,18 +529,24 @@ struct PeerIdentity {
     name: Option<String>,
 }
 
-/// The line a `--peer-header` socket exposure writes before any client byte:
-/// `{"peer":"<NodeID>","name":"<local name or empty>"}` and a newline. The local
-/// name is the one in this machine's peers.toml, never anything the peer says.
-fn peer_header_line(peer: &PeerIdentity) -> Vec<u8> {
-    let mut line = serde_json::json!({
-        "peer": peer.id.to_string(),
-        "name": peer.name.clone().unwrap_or_default(),
-    })
-    .to_string()
-    .into_bytes();
-    line.push(b'\n');
-    line
+/// What a plugin, or a `--peer-header` socket, is told about the peer: its ID,
+/// this machine's name for it, the service, and for a plugin the parts it may
+/// use. See docs/plugins.md.
+fn plugin_peer(
+    peer: &PeerIdentity,
+    service: &str,
+    parts: Option<&crate::trust::PartGrants>,
+) -> fabric_plugin::Peer {
+    fabric_plugin::Peer {
+        id: peer.id.to_string(),
+        name: peer.name.clone().unwrap_or_default(),
+        service: service.to_string(),
+        parts: parts.map(|parts| fabric_plugin::PartGrants {
+            all: parts.all,
+            parts: parts.parts.clone(),
+            denied: parts.denied.clone(),
+        }),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -643,8 +554,10 @@ enum Exposure {
     Socket {
         path: PathBuf,
         /// Write the connecting peer's identity to the socket before its bytes.
+        /// Always on for a plugin.
         peer_header: bool,
         persist: bool,
+        plugin: Option<String>,
     },
     Tcp {
         addr: String,
@@ -654,6 +567,7 @@ enum Exposure {
         argv: Vec<String>,
         limit: Arc<tunnel::ExecLimit>,
         persist: bool,
+        plugin: Option<String>,
     },
 }
 
@@ -665,27 +579,118 @@ impl Exposure {
             | Self::Exec { persist, .. } => *persist,
         }
     }
-    fn to_server_target(&self, peer: &PeerIdentity) -> tunnel::ServerTarget {
+    /// The plugin this exposure runs, if it is a plugin instance.
+    fn plugin(&self) -> Option<&str> {
+        match self {
+            Self::Socket { plugin, .. } | Self::Exec { plugin, .. } => plugin.as_deref(),
+            Self::Tcp { .. } => None,
+        }
+    }
+
+    /// The word a `[[trust]]` grant uses for this exposure named `service`.
+    fn grant_name(&self, service: &str) -> String {
+        match self.plugin() {
+            Some(_) => format!("plugin:{service}"),
+            None => format!("dial:{service}"),
+        }
+    }
+
+    fn to_server_target(
+        &self,
+        peer: &PeerIdentity,
+        service: &str,
+        parts: Option<&crate::trust::PartGrants>,
+        home: &FabricHome,
+    ) -> tunnel::ServerTarget {
+        let described = plugin_peer(peer, service, parts);
         match self {
             Self::Socket {
-                path, peer_header, ..
+                path,
+                peer_header,
+                plugin,
+                ..
             } => tunnel::ServerTarget::UnixSocket {
                 path: path.clone(),
-                header: peer_header.then(|| peer_header_line(peer)),
+                header: (*peer_header || plugin.is_some()).then(|| described.header_line()),
             },
             Self::Tcp { addr, .. } => tunnel::ServerTarget::Tcp { addr: addr.clone() },
-            Self::Exec { argv, limit, .. } => tunnel::ServerTarget::Exec {
-                argv: argv.clone(),
-                limit: limit.clone(),
-            },
+            Self::Exec {
+                argv,
+                limit,
+                plugin,
+                ..
+            } => {
+                let mut env = vec![
+                    (fabric_plugin::ENV_PEER_ID.to_string(), described.id.clone()),
+                    (
+                        fabric_plugin::ENV_PEER_NAME.to_string(),
+                        described.name.clone(),
+                    ),
+                    (fabric_plugin::ENV_SERVICE.to_string(), service.to_string()),
+                    (
+                        fabric_plugin::ENV_HOME.to_string(),
+                        home.root().display().to_string(),
+                    ),
+                    (
+                        fabric_plugin::ENV_CONTROL_SOCKET.to_string(),
+                        home.control_socket_path().display().to_string(),
+                    ),
+                    ("PATH".to_string(), crate::plugin::path_env()),
+                ];
+                if let (Some(plugin), Some(parts)) = (plugin, &described.parts) {
+                    env.push((fabric_plugin::ENV_PLUGIN.to_string(), plugin.clone()));
+                    env.push((
+                        fabric_plugin::ENV_GRANTED_PARTS.to_string(),
+                        parts.granted_env(),
+                    ));
+                    env.push((
+                        fabric_plugin::ENV_DENIED_PARTS.to_string(),
+                        parts.denied_env(),
+                    ));
+                }
+                tunnel::ServerTarget::Exec {
+                    argv: argv.clone(),
+                    limit: limit.clone(),
+                    env,
+                }
+            }
         }
     }
 }
 
-fn load_persisted_exposures(
-    home: &FabricHome,
-    services: &Services,
-) -> Result<HashMap<Vec<u8>, Exposure>> {
+/// A plugin instance's service name is the `NAME` in `plugin:NAME/PART`.
+fn validate_plugin_instance(protocol: &str, plugin: Option<&str>) -> Result<()> {
+    validate_plugin_name(plugin)?;
+    if plugin.is_some() && !crate::trust::rules::valid_plugin_instance(protocol) {
+        return Err(FabricError::new(
+            ErrorCode::InvalidArgument,
+            format!(
+                "{protocol:?} cannot name a plugin instance: use letters, digits, -, _ and ., since grants name it as plugin:NAME/PART"
+            ),
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// A plugin is named by the program after `fabric-`, so its name is a plain word.
+fn validate_plugin_name(plugin: Option<&str>) -> Result<()> {
+    if let Some(plugin) = plugin
+        && (plugin.is_empty()
+            || !plugin
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte)))
+    {
+        return Err(FabricError::new(
+            ErrorCode::InvalidArgument,
+            format!("{plugin:?} is not a plugin name: use letters, digits, - and _"),
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn load_persisted_exposures(home: &FabricHome) -> Result<HashMap<Vec<u8>, Exposure>> {
     let mut exposures = HashMap::new();
     let config = FabricConfig::load(home)?;
     let inherited = crate::identity::inherited_exposures(home)?;
@@ -696,13 +701,14 @@ fn load_persisted_exposures(
         .chain(inherited.iter().map(|entry| (entry, false)))
     {
         let alpn = validate_protocol(&expose.protocol)?;
-        if matches_reserved_alpn(services, &alpn) {
+        if matches_reserved_alpn(&alpn) {
             bail!(
                 "{:?} in {} is reserved for fabric's built-in protocols",
                 expose.protocol,
                 home.config_path().display()
             );
         }
+        validate_plugin_instance(&expose.protocol, expose.plugin.as_deref())?;
         let exposure = match &expose.target {
             PersistedExposeTarget::Socket {
                 socket,
@@ -715,9 +721,16 @@ fn load_persisted_exposures(
                     path: socket.clone(),
                     peer_header: *peer_header,
                     persist,
+                    plugin: expose.plugin.clone(),
                 }
             }
             PersistedExposeTarget::Tcp { addr } => {
+                if expose.plugin.is_some() {
+                    bail!(
+                        "{:?}: a plugin is served on a socket or by exec, not on a tcp address",
+                        expose.protocol
+                    );
+                }
                 validate_tcp_addr(addr)?;
                 Exposure::Tcp {
                     addr: addr.clone(),
@@ -735,6 +748,7 @@ fn load_persisted_exposures(
                     argv: argv.clone(),
                     limit: tunnel::ExecLimit::new(*max_children),
                     persist,
+                    plugin: expose.plugin.clone(),
                 }
             }
         };
@@ -854,21 +868,15 @@ fn resolve_server_session_settings(
 async fn build_daemon_endpoint(
     home: &FabricHome,
     policy: Arc<RwLock<PeerBook>>,
-    services: &Services,
     exposures: &HashMap<Vec<u8>, Exposure>,
-    audit: crate::audit::Audit,
 ) -> Result<Endpoint> {
     let secret_key = load_or_create_identity(home)?;
     let network = FabricConfig::load(home)?.network().clone();
     let endpoint = network
         .apply(Endpoint::builder(presets::N0))?
         .secret_key(secret_key)
-        .alpns(accepted_alpns(services, exposures))
-        .hooks(AllowListHook {
-            policy,
-            services: services.clone(),
-            audit,
-        })
+        .alpns(accepted_alpns(exposures))
+        .hooks(AllowListHook { policy })
         .bind()
         .await?;
     let _ = tokio::time::timeout(ENDPOINT_ONLINE_TIMEOUT, endpoint.online()).await;
@@ -1151,21 +1159,18 @@ impl DaemonState {
         home: FabricHome,
         cancel: CancellationToken,
         options: DaemonOptions,
-        services: Services,
     ) -> Result<Arc<Self>> {
-        Self::new_with_audit(home, cancel, options, services, None).await
+        Self::new_with_audit(home, cancel, options, None).await
     }
 
     async fn new_with_audit(
         home: FabricHome,
         cancel: CancellationToken,
         options: DaemonOptions,
-        services: Services,
         audit: Option<crate::audit::Audit>,
     ) -> Result<Arc<Self>> {
         home.prepare()?;
         crate::identity::reconcile_startup(&home)?;
-        sweep_one_shot_dials(&home);
         let child_root = home.root().to_owned();
         let child_owner = Arc::new(
             tokio::task::spawn_blocking(move || crate::child_ledger::Ledger::start(&child_root))
@@ -1175,17 +1180,10 @@ impl DaemonState {
         let (tunnel_session_limits, tunnel_session_detached_ttl) =
             resolve_server_session_settings(&config, options)?;
         let peer_book = PeerBook::load(&home)?;
-        let exposures = load_persisted_exposures(&home, &services)?;
+        let exposures = load_persisted_exposures(&home)?;
         let audit = audit.unwrap_or_else(|| crate::audit::Audit::start(home.root()));
         let peer_book = Arc::new(RwLock::new(peer_book));
-        let endpoint = build_daemon_endpoint(
-            &home,
-            peer_book.clone(),
-            &services,
-            &exposures,
-            audit.clone(),
-        )
-        .await?;
+        let endpoint = build_daemon_endpoint(&home, peer_book.clone(), &exposures).await?;
         let generation = next_endpoint_generation(&home, 0)?;
         let (endpoint_tx, _) = watch::channel(CurrentEndpoint {
             generation,
@@ -1215,7 +1213,6 @@ impl DaemonState {
             exposures: RwLock::new(exposures),
             exposure_update: Mutex::new(false),
             dial_sockets: Mutex::new(HashMap::new()),
-            one_shot_dials: Mutex::new(Vec::new()),
             dial_restore_failures: Mutex::new(Vec::new()),
             active_dial_listeners: Arc::new(AtomicUsize::new(0)),
             tcp_dials: Mutex::new(HashMap::new()),
@@ -1244,7 +1241,6 @@ impl DaemonState {
             mux_stream_slots: Arc::new(Semaphore::new(MAX_INCOMING_HANDLERS)),
             peer_connections,
             opened_mux_connections: Mutex::new(Some(opened_mux_rx)),
-            services,
             cancel,
             telemetry,
             audit,
@@ -1275,11 +1271,6 @@ impl DaemonState {
         self.peer_connections.peer_count().await
     }
 
-    #[cfg(test)]
-    pub(crate) fn telemetry(&self) -> Arc<TelemetryStore> {
-        self.telemetry.clone()
-    }
-
     fn connection_recorder(&self) -> ConnectionRecorder {
         ConnectionRecorder::new(self.telemetry.clone(), self.last_probe_transport.clone())
     }
@@ -1294,24 +1285,6 @@ impl DaemonState {
 
     fn endpoint_rx(&self) -> watch::Receiver<CurrentEndpoint> {
         self.endpoint_tx.subscribe()
-    }
-
-    async fn open_peer_stream(
-        &self,
-        peer_addr: &EndpointAddr,
-        protocol: &str,
-        activity: mux::StreamActivity,
-    ) -> Result<mux::MuxStream> {
-        let endpoint = self.endpoint_handle();
-        self.peer_connections
-            .open_stream(
-                &endpoint.endpoint,
-                endpoint.generation,
-                peer_addr,
-                protocol,
-                activity,
-            )
-            .await
     }
 
     pub fn id(&self) -> EndpointId {
@@ -1397,24 +1370,34 @@ impl DaemonState {
         alpn: &[u8],
         exposed_exec: bool,
     ) -> Option<crate::audit::Call> {
-        let (service, kind) = if exposed_exec {
-            (
-                String::from_utf8_lossy(alpn).into_owned(),
-                crate::audit::Kind::Exec,
-            )
-        } else {
-            let (service, _) = self.services.find(alpn)?;
-            match service.name() {
-                "exec" => ("exec".to_string(), crate::audit::Kind::Exec),
-                "shell" => ("shell".to_string(), crate::audit::Kind::Shell),
-                _ => return None,
-            }
-        };
+        if !exposed_exec {
+            return None;
+        }
+        let (service, kind) = (
+            String::from_utf8_lossy(alpn).into_owned(),
+            crate::audit::Kind::Exec,
+        );
         let identity = self.peer_identity(peer).await;
         Some(
             self.audit
                 .call(peer.to_string(), identity.name, Some(service), kind),
         )
+    }
+
+    /// Where an admitted stream for `exposure` goes, told who the peer is and,
+    /// for a plugin, the parts its admission was granted.
+    async fn server_target(
+        &self,
+        exposure: &Exposure,
+        alpn: &[u8],
+        admission: &Admission,
+    ) -> tunnel::ServerTarget {
+        let identity = self.peer_identity(admission.peer()).await;
+        let parts = match admission.grant() {
+            Grant::Plugin { parts, .. } => Some(parts),
+            _ => None,
+        };
+        exposure.to_server_target(&identity, &String::from_utf8_lossy(alpn), parts, &self.home)
     }
 
     async fn peer_identity(&self, id: EndpointId) -> PeerIdentity {
@@ -1438,11 +1421,24 @@ impl DaemonState {
     }
 
     pub async fn expose(&self, protocol: &str, socket: PathBuf) -> Result<()> {
-        self.expose_socket(protocol, socket, true, false).await
+        self.expose_socket(protocol, socket, true, false, None)
+            .await
     }
 
     pub async fn expose_with_peer_header(&self, protocol: &str, socket: PathBuf) -> Result<()> {
-        self.expose_socket(protocol, socket, true, true).await
+        self.expose_socket(protocol, socket, true, true, None).await
+    }
+
+    /// Expose a plugin's long-running server on `socket` as `protocol`.
+    pub async fn expose_plugin_socket(
+        &self,
+        protocol: &str,
+        plugin: &str,
+        socket: PathBuf,
+        persist: bool,
+    ) -> Result<()> {
+        self.expose_socket(protocol, socket, persist, true, Some(plugin.to_string()))
+            .await
     }
 
     async fn expose_socket(
@@ -1451,22 +1447,23 @@ impl DaemonState {
         socket: PathBuf,
         persist: bool,
         peer_header: bool,
+        plugin: Option<String>,
     ) -> Result<()> {
         let _identity_guard = self.mutable_exposures().await?;
         let alpn = validate_protocol(protocol)?;
-        if matches_reserved_alpn(&self.services, &alpn) {
+        if matches_reserved_alpn(&alpn) {
             bail!("{protocol:?} is reserved for fabric's built-in protocols");
         }
         if !socket.is_absolute() {
             bail!("expose socket must be an absolute path");
         }
+        validate_plugin_instance(protocol, plugin.as_deref())?;
 
         if persist {
-            self.update_config(ConfigUpdate::UpsertExpose(PersistedExpose::socket(
-                protocol.to_string(),
-                socket.clone(),
-                peer_header,
-            )))
+            self.update_config(ConfigUpdate::UpsertExpose(
+                PersistedExpose::socket(protocol.to_string(), socket.clone(), peer_header)
+                    .with_plugin(plugin.clone()),
+            ))
             .await?;
         }
 
@@ -1477,10 +1474,11 @@ impl DaemonState {
                 path: socket,
                 peer_header,
                 persist,
+                plugin,
             },
         );
         self.current_endpoint()
-            .set_alpns(accepted_alpns(&self.services, &exposures));
+            .set_alpns(accepted_alpns(&exposures));
         Ok(())
     }
 
@@ -1496,7 +1494,7 @@ impl DaemonState {
     ) -> Result<()> {
         let _identity_guard = self.mutable_exposures().await?;
         let alpn = validate_protocol(protocol)?;
-        if matches_reserved_alpn(&self.services, &alpn) {
+        if matches_reserved_alpn(&alpn) {
             bail!("{protocol:?} is reserved for fabric's built-in protocols");
         }
         validate_tcp_addr(&addr)?;
@@ -1512,7 +1510,7 @@ impl DaemonState {
         let mut exposures = self.exposures.write().await;
         exposures.insert(alpn, Exposure::Tcp { addr, persist });
         self.current_endpoint()
-            .set_alpns(accepted_alpns(&self.services, &exposures));
+            .set_alpns(accepted_alpns(&exposures));
         Ok(())
     }
 
@@ -1522,8 +1520,27 @@ impl DaemonState {
         argv: Vec<String>,
         max_children: usize,
     ) -> Result<()> {
-        self.expose_exec_with_persistence(protocol, argv, max_children, true)
+        self.expose_exec_with_persistence(protocol, argv, max_children, true, None)
             .await
+    }
+
+    /// Expose a plugin started once per stream: `argv` is its server command.
+    pub async fn expose_plugin_exec(
+        &self,
+        protocol: &str,
+        plugin: &str,
+        argv: Vec<String>,
+        max_children: usize,
+        persist: bool,
+    ) -> Result<()> {
+        self.expose_exec_with_persistence(
+            protocol,
+            argv,
+            max_children,
+            persist,
+            Some(plugin.to_string()),
+        )
+        .await
     }
 
     async fn expose_exec_with_persistence(
@@ -1532,10 +1549,11 @@ impl DaemonState {
         argv: Vec<String>,
         max_children: usize,
         persist: bool,
+        plugin: Option<String>,
     ) -> Result<()> {
         let _identity_guard = self.mutable_exposures().await?;
         let alpn = validate_protocol(protocol)?;
-        if matches_reserved_alpn(&self.services, &alpn) {
+        if matches_reserved_alpn(&alpn) {
             bail!("{protocol:?} is reserved for fabric's built-in protocols");
         }
         if argv.is_empty() {
@@ -1544,13 +1562,13 @@ impl DaemonState {
         if max_children == 0 {
             bail!("exec exposure max children must be greater than zero");
         }
+        validate_plugin_instance(protocol, plugin.as_deref())?;
 
         if persist {
-            self.update_config(ConfigUpdate::UpsertExpose(PersistedExpose::exec(
-                protocol.to_string(),
-                argv.clone(),
-                max_children,
-            )))
+            self.update_config(ConfigUpdate::UpsertExpose(
+                PersistedExpose::exec(protocol.to_string(), argv.clone(), max_children)
+                    .with_plugin(plugin.clone()),
+            ))
             .await?;
         }
 
@@ -1561,15 +1579,17 @@ impl DaemonState {
                 argv,
                 limit: tunnel::ExecLimit::new(max_children),
                 persist,
+                plugin,
             },
         );
         self.current_endpoint()
-            .set_alpns(accepted_alpns(&self.services, &exposures));
+            .set_alpns(accepted_alpns(&exposures));
         Ok(())
     }
 
     pub async fn expose_ephemeral(&self, protocol: &str, socket: PathBuf) -> Result<()> {
-        self.expose_socket(protocol, socket, false, false).await
+        self.expose_socket(protocol, socket, false, false, None)
+            .await
     }
 
     pub async fn expose_tcp_ephemeral(&self, protocol: &str, addr: String) -> Result<()> {
@@ -1583,14 +1603,14 @@ impl DaemonState {
         argv: Vec<String>,
         max_children: usize,
     ) -> Result<()> {
-        self.expose_exec_with_persistence(protocol, argv, max_children, false)
+        self.expose_exec_with_persistence(protocol, argv, max_children, false, None)
             .await
     }
 
     pub async fn unexpose(&self, protocol: &str) -> Result<()> {
         let _identity_guard = self.mutable_exposures().await?;
         let alpn = validate_protocol(protocol)?;
-        if matches_reserved_alpn(&self.services, &alpn) {
+        if matches_reserved_alpn(&alpn) {
             bail!("{protocol:?} is reserved for fabric's built-in protocols");
         }
 
@@ -1600,7 +1620,7 @@ impl DaemonState {
         let mut exposures = self.exposures.write().await;
         exposures.remove(&alpn);
         self.current_endpoint()
-            .set_alpns(accepted_alpns(&self.services, &exposures));
+            .set_alpns(accepted_alpns(&exposures));
         Ok(())
     }
 
@@ -1732,86 +1752,6 @@ impl DaemonState {
         });
     }
 
-    /// A local socket that reaches `peer`'s `name` service with the newest
-    /// protocol the service speaks: a fresh socket per command unless the
-    /// service shares one. Exec and shell rendezvous sockets accept once and
-    /// expire if the command never connects.
-    async fn dial_service(&self, peer: &str, name: &str) -> Result<PathBuf> {
-        let service = self
-            .services
-            .named(name)
-            .with_context(|| format!("this daemon serves no {name:?} service"))?
-            .clone();
-        let (Some(newest), Some(oldest)) =
-            (service.protocols().first(), service.protocols().last())
-        else {
-            bail!("the {name:?} service speaks no protocol");
-        };
-        self.dial_alpn(peer, oldest.name(), newest.alpn.to_vec(), false)
-            .await
-    }
-
-    /// Open an authenticated stream to `peer`, named by id or by its name in
-    /// `peers.toml`, for the protocol `alpn`.
-    pub(crate) async fn open_stream(
-        &self,
-        peer: &str,
-        alpn: &[u8],
-    ) -> Result<tokio::io::Join<RecvStream, SendStream>> {
-        let addr = {
-            let book = self.peer_book.read().await;
-            let found = book
-                .peers()
-                .iter()
-                .find(|candidate| {
-                    candidate.id.to_string() == peer || candidate.name.as_deref() == Some(peer)
-                })
-                .cloned();
-            let found = found.with_context(|| format!("peer {peer:?} is not trusted"))?;
-            if found.inbound_only {
-                bail!(
-                    "{peer} is inbound-only: it only connects to this machine, which never dials it"
-                );
-            }
-            found
-                .addr
-                .clone()
-                .unwrap_or_else(|| EndpointAddr::new(found.id))
-        };
-        let protocol = std::str::from_utf8(alpn).context("protocol is not UTF-8")?;
-        let stream = self
-            .open_peer_stream(&addr, protocol, mux::StreamActivity::Application)
-            .await
-            .with_context(|| format!("dialling {peer}"))?;
-        Ok(tokio::io::join(stream.recv, stream.send))
-    }
-
-    /// Hand an arriving stream to `service`, with the peer's grants when the
-    /// service checks its own.
-    async fn service_stream(
-        &self,
-        service: &Arc<dyn Service>,
-        peer: EndpointId,
-        send: SendStream,
-        recv: RecvStream,
-    ) -> PeerStream {
-        let grants = match service.access() {
-            Access::AllowList => None,
-            Access::Grants => {
-                let book = self.peer_book.read().await.clone();
-                let grants = services::BookGrants::new(book, peer);
-                Some(Arc::new(grants) as Arc<dyn fabric_service_api::Grants>)
-            }
-        };
-        PeerStream {
-            peer: peer.to_string(),
-            read: Box::new(recv),
-            write: Box::new(send),
-            closed: CancellationToken::new(),
-            grants,
-        }
-    }
-
     pub async fn dial_tcp(&self, peer: &str, protocol: &str, bind: String) -> Result<String> {
         self.dial_tcp_with_options(peer, protocol, bind, DialOptions::default())
             .await
@@ -1926,6 +1866,7 @@ impl DaemonState {
         Ok(())
     }
 
+    #[cfg(test)]
     async fn dial_alpn(
         &self,
         peer: &str,
@@ -1944,6 +1885,25 @@ impl DaemonState {
         .await
     }
 
+    #[cfg(test)]
+    async fn open_peer_stream(
+        &self,
+        peer_addr: &EndpointAddr,
+        protocol: &str,
+        activity: mux::StreamActivity,
+    ) -> Result<mux::MuxStream> {
+        let endpoint = self.endpoint_handle();
+        self.peer_connections
+            .open_stream(
+                &endpoint.endpoint,
+                endpoint.generation,
+                peer_addr,
+                protocol,
+                activity,
+            )
+            .await
+    }
+
     async fn dial_alpn_with_persistence(
         &self,
         peer: &str,
@@ -1954,21 +1914,8 @@ impl DaemonState {
         options: DialOptions,
     ) -> Result<PathBuf> {
         options.validate()?;
-        if !options.is_default() && self.services.find(&alpn).is_some() {
-            return Err(FabricError::new(
-                ErrorCode::InvalidArgument,
-                "queue timeout applies to generic Unix dials, not registered service sockets",
-            )
-            .into());
-        }
         let peer_addr = self.peer_book.read().await.resolve(peer)?;
         let key = (peer_addr.id.to_string(), protocol.to_string());
-        let one_shot = !reuse_existing
-            && !persist
-            && self
-                .services
-                .find(&alpn)
-                .is_some_and(|(service, _)| matches!(service.name(), "exec" | "shell"));
 
         let mut sockets = self.dial_sockets.lock().await;
         if let Some(existing) = sockets.get(&key)
@@ -1990,19 +1937,12 @@ impl DaemonState {
             return Ok(existing.path.clone());
         }
 
-        let socket_path = if one_shot {
-            self.home
-                .root()
-                .join("dials")
-                .join(format!("once-{:016x}.sock", rand::random::<u64>()))
-        } else {
-            self.home.dial_socket_path(peer_addr.id, protocol)
-        };
+        let socket_path = self.home.dial_socket_path(peer_addr.id, protocol);
         validate_dial_socket_path(&self.home, &socket_path)?;
-        if !one_shot && let Some(existing) = sockets.remove(&key) {
+        if let Some(existing) = sockets.remove(&key) {
             existing.stop().await;
         }
-        if !one_shot && socket_path.exists() {
+        if socket_path.exists() {
             fs::remove_file(&socket_path)
                 .with_context(|| format!("failed to remove stale {}", socket_path.display()))?;
         }
@@ -2019,77 +1959,24 @@ impl DaemonState {
         }
         let listener_cancel = CancellationToken::new();
         let lease = DialListenerLease::new(self.active_dial_listeners.clone());
-        let one_shot_socket = one_shot.then(|| OneShotDialSocket {
-            path: socket_path.clone(),
-            deadline: tokio::time::Instant::now() + ONE_SHOT_DIAL_WAIT,
-        });
-
         let queue_timeout_ms = Arc::new(AtomicU64::new(options.queue_timeout_ms));
-        // A service's one-shot protocol is one raw stream per local connection.
-        // A resumable protocol negotiates its own tunnel session.
-        let listener_task = match self.services.find(&alpn) {
-            Some((service, protocol)) if protocol.resumable => {
-                tokio::spawn(run_resumable_dial_socket(
-                    listener,
-                    self.endpoint_rx(),
-                    self.home.clone(),
-                    peer.to_string(),
-                    peer_addr.clone(),
-                    service.clone(),
-                    protocol,
-                    listener_cancel.clone(),
-                    self.cancel.clone(),
-                    self.tunnel_drop_rx(),
-                    self.dial_failures.clone(),
-                    self.dial_slots.clone(),
-                    self.peer_connections.clone(),
-                    lease,
-                    self.client_attaches.clone(),
-                    self.connection_recorder(),
-                    one_shot_socket,
-                ))
-            }
-            Some((service, _)) => tokio::spawn(run_raw_dial_socket(
-                listener,
-                self.endpoint_rx(),
-                peer.to_string(),
-                peer_addr.clone(),
-                alpn,
-                service.clone(),
-                listener_cancel.clone(),
-                self.cancel.clone(),
-                self.dial_failures.clone(),
-                self.dial_slots.clone(),
-                self.peer_connections.clone(),
-                lease,
-                one_shot_socket,
-            )),
-            None => tokio::spawn(run_dial_socket(
-                listener,
-                self.endpoint_rx(),
-                self.home.clone(),
-                peer.to_string(),
-                alpn,
-                listener_cancel.clone(),
-                self.cancel.clone(),
-                self.tunnel_drop_rx(),
-                self.dial_failures.clone(),
-                self.dial_slots.clone(),
-                self.peer_connections.clone(),
-                lease,
-                self.client_attaches.clone(),
-                self.connection_recorder(),
-                queue_timeout_ms.clone(),
-            )),
-        };
-        if one_shot {
-            // Reap completed handles on the next call; shutdown joins every
-            // outstanding accept loop after signalling daemon cancellation.
-            let mut tasks = self.one_shot_dials.lock().await;
-            tasks.retain(|task| !task.is_finished());
-            tasks.push(listener_task);
-            return Ok(socket_path);
-        }
+        let listener_task = tokio::spawn(run_dial_socket(
+            listener,
+            self.endpoint_rx(),
+            self.home.clone(),
+            peer.to_string(),
+            alpn,
+            listener_cancel.clone(),
+            self.cancel.clone(),
+            self.tunnel_drop_rx(),
+            self.dial_failures.clone(),
+            self.dial_slots.clone(),
+            self.peer_connections.clone(),
+            lease,
+            self.client_attaches.clone(),
+            self.connection_recorder(),
+            queue_timeout_ms.clone(),
+        ));
         sockets.insert(
             key,
             DialSocket {
@@ -2928,14 +2815,8 @@ impl DaemonState {
         let started = Instant::now();
         let rss_before_bytes = current_rss_bytes();
         let exposures = self.exposures.read().await;
-        let new_endpoint = build_daemon_endpoint(
-            &self.home,
-            self.peer_book.clone(),
-            &self.services,
-            &exposures,
-            self.audit.clone(),
-        )
-        .await?;
+        let new_endpoint =
+            build_daemon_endpoint(&self.home, self.peer_book.clone(), &exposures).await?;
         drop(exposures);
 
         if new_endpoint.id() != old.endpoint.id() {
@@ -3038,28 +2919,16 @@ impl FabricNode {
         home: FabricHome,
         options: DaemonOptions,
     ) -> Result<Self> {
-        let services = services::builtin(&home);
-        Self::start_with_services(home, options, services).await
-    }
-
-    /// Start a daemon that serves `services` above its base network, in place of
-    /// the built-in set.
-    pub async fn start_with_services(
-        home: FabricHome,
-        options: DaemonOptions,
-        services: Services,
-    ) -> Result<Self> {
-        Self::start_with_audit(home, options, services, None).await
+        Self::start_with_audit(home, options, None).await
     }
 
     async fn start_with_audit(
         home: FabricHome,
         options: DaemonOptions,
-        services: Services,
         audit: Option<crate::audit::Audit>,
     ) -> Result<Self> {
         let cancel = CancellationToken::new();
-        let state = DaemonState::new_with_audit(home, cancel, options, services, audit).await?;
+        let state = DaemonState::new_with_audit(home, cancel, options, audit).await?;
 
         spawn_outgoing_mux_accepts(&state).await?;
         for dial in FabricConfig::load(&state.home)?.dials() {
@@ -3328,7 +3197,7 @@ impl DaemonLease {
         let file = Arc::new(file);
         // A child awaiting its durable ownership commit has not reached exec
         // yet. Close the lease before that wait, as well as at ordinary exec.
-        fabric_service_api::child_spawn::protect_from_children(file.clone());
+        fabric_plugin::child_spawn::protect_from_children(file.clone());
         Ok(Self { _file: file })
     }
 }
@@ -3415,16 +3284,6 @@ async fn serve(state: Arc<DaemonState>) -> Result<()> {
         .collect();
     for socket in dial_sockets {
         socket.stop().await;
-    }
-    let tasks = std::mem::take(&mut *state.one_shot_dials.lock().await);
-    for mut task in tasks {
-        if tokio::time::timeout(DIAL_LISTENER_STOP_TIMEOUT, &mut task)
-            .await
-            .is_err()
-        {
-            task.abort();
-            let _ = task.await;
-        }
     }
     // Preserve the latest counters when possible, without making a stalled
     // filesystem hold the lease or the async runtime indefinitely.
@@ -4248,16 +4107,38 @@ async fn run_control_socket(listener: UnixListener, state: Arc<DaemonState>) -> 
     Ok(())
 }
 
-async fn handle_control_stream(stream: UnixStream, state: Arc<DaemonState>) {
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    let response = match async {
-        reader.read_line(&mut line).await?;
-        let request: ControlRequest = serde_json::from_str(&line)?;
-        process_control_request(request, state).await
+async fn handle_control_stream(mut stream: UnixStream, state: Arc<DaemonState>) {
+    // Read the request a byte at a time: after a `connect` request the rest of
+    // the connection is the client's stream, and none of it may be buffered here.
+    let mut line = Vec::new();
+    let request: Result<ControlRequest> = async {
+        let mut byte = [0u8; 1];
+        loop {
+            if stream.read(&mut byte).await? == 0 {
+                bail!("the control request ended before its newline");
+            }
+            if byte[0] == b'\n' {
+                break;
+            }
+            line.push(byte[0]);
+            if line.len() > 1024 * 1024 {
+                bail!("the control request is too long");
+            }
+        }
+        Ok(serde_json::from_slice(&line)?)
     }
-    .await
+    .await;
+    if let Ok(ControlRequest::Connect {
+        peer,
+        service,
+        wait_ms,
+    }) = request
     {
+        serve_connect(stream, state, peer, service, Duration::from_millis(wait_ms)).await;
+        return;
+    }
+    let reader = BufReader::new(stream);
+    let response = match async { process_control_request(request?, state).await }.await {
         Ok(response) => response,
         Err(error) => ControlResponse::error(&error),
     };
@@ -4268,6 +4149,152 @@ async fn handle_control_stream(stream: UnixStream, state: Arc<DaemonState>) {
         let _ = stream.write_all(&raw).await;
         let _ = stream.shutdown().await;
     }
+}
+
+/// Answer a `connect` request: open a stream to `service` on `peer`, waiting
+/// up to `wait` for a peer that is away, then join it to `local` through a
+/// resumable tunnel session, exactly like a connection to a dial socket.
+async fn serve_connect(
+    mut local: UnixStream,
+    state: Arc<DaemonState>,
+    peer: String,
+    service: String,
+    wait: Duration,
+) {
+    async fn reply(local: &mut UnixStream, response: &ControlResponse) -> Result<()> {
+        let mut raw = serde_json::to_vec(response)?;
+        raw.push(b'\n');
+        local.write_all(&raw).await?;
+        Ok(())
+    }
+    let started = Instant::now();
+    let mut attempt = 0usize;
+    let opened = loop {
+        let result = async {
+            let alpn = validate_protocol(&service)?;
+            let peer_addr = state.peer_book.read().await.resolve(&peer)?;
+            let endpoint = state.endpoint_handle();
+            let opened = tokio::time::timeout(
+                SERVICE_OPEN_ATTEMPT_BOUND,
+                state.peer_connections.open_stream(
+                    &endpoint.endpoint,
+                    endpoint.generation,
+                    &peer_addr,
+                    &service,
+                    if attempt == 0 {
+                        mux::StreamActivity::Application
+                    } else {
+                        mux::StreamActivity::Probe
+                    },
+                ),
+            )
+            .await
+            .map_err(|_| {
+                anyhow::Error::from(FabricError::new(
+                    ErrorCode::Unreachable,
+                    format!("opening a stream to {peer:?} did not finish within {SERVICE_OPEN_ATTEMPT_BOUND:?}"),
+                ))
+            })??;
+            Ok::<_, anyhow::Error>((alpn, peer_addr, opened))
+        }
+        .await;
+        match result {
+            Ok(opened) => break opened,
+            Err(error) => {
+                let away = mux::is_peer_offline(&error)
+                    || matches!(
+                        crate::error::code_of(&error),
+                        ErrorCode::Unreachable | ErrorCode::Timeout
+                    );
+                let delay = protocol_probe_delay(attempt.saturating_add(1));
+                if away && started.elapsed() + delay <= wait {
+                    attempt = attempt.saturating_add(1);
+                    let waiting = ControlResponse::Waiting {
+                        waited_ms: started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
+                        delay_ms: delay.as_millis().try_into().unwrap_or(u64::MAX),
+                    };
+                    if reply(&mut local, &waiting).await.is_err() {
+                        return;
+                    }
+                    tokio::select! {
+                        _ = tokio::time::sleep(delay) => continue,
+                        _ = state.cancel.cancelled() => return,
+                    }
+                }
+                let error = connect_error(error, &peer, &service);
+                let _ = reply(&mut local, &ControlResponse::error(&error)).await;
+                return;
+            }
+        }
+    };
+    let (alpn, peer_addr, stream) = opened;
+    if reply(&mut local, &ControlResponse::Connected)
+        .await
+        .is_err()
+    {
+        return;
+    }
+    let _permit = match state.dial_slots.clone().acquire_owned().await {
+        Ok(permit) => permit,
+        Err(_) => return,
+    };
+    let notices = generic_dial_notices(
+        peer.clone(),
+        service.clone(),
+        state.client_attaches.clone(),
+        state.connection_recorder(),
+    );
+    if let Err(error) = tunnel::run_client_connection_with_initial(
+        local,
+        state.endpoint_rx(),
+        state.peer_connections.clone(),
+        state.home.clone(),
+        peer_addr.id.to_string(),
+        alpn,
+        state.cancel.clone(),
+        state.tunnel_drop_rx(),
+        Some(notices),
+        stream,
+    )
+    .await
+        && !mux::is_peer_offline(&error)
+    {
+        debug!(%peer, %service, %error, "connect session ended with an error");
+    }
+}
+
+/// The failure a `connect` reports, with the code that says why: refused by
+/// trust, a service the peer does not expose, or a peer that cannot be reached.
+fn connect_error(error: anyhow::Error, peer: &str, service: &str) -> anyhow::Error {
+    let code = crate::error::code_of(&error);
+    let text = crate::error::without_tokens(&format!("{error:#}"));
+    let (code, message) = match code {
+        ErrorCode::PeerNotInAllowList => (
+            code,
+            format!("{peer:?} does not trust this machine: {text}"),
+        ),
+        ErrorCode::PeerNotPermittedForService => (
+            code,
+            format!("{peer:?} has not granted this machine {service:?}: {text}"),
+        ),
+        ErrorCode::ServiceNotExposed => (code, format!("{peer:?} exposes no service {service:?}")),
+        ErrorCode::PeerOffline | ErrorCode::Unreachable | ErrorCode::Timeout => {
+            (code, format!("{peer:?} is unreachable: {text}"))
+        }
+        ErrorCode::Internal if mux::is_permanent_stream_denial(&error) => (
+            ErrorCode::PeerNotPermittedForService,
+            format!("{peer:?} refused {service:?}: {text}"),
+        ),
+        ErrorCode::Internal => (
+            ErrorCode::Unreachable,
+            format!("could not reach {service:?} on {peer:?}: {text}"),
+        ),
+        other => (other, text),
+    };
+    FabricError::new(code, message)
+        .peer(peer)
+        .service(service)
+        .into()
 }
 
 async fn process_control_request(
@@ -4355,7 +4382,20 @@ async fn process_control_request(
             protocol,
             socket,
             persist,
+            peer_header: _,
+            plugin: Some(plugin),
+        } => {
+            state
+                .expose_plugin_socket(&protocol, &plugin, socket, persist)
+                .await?;
+            ControlResponse::Ok
+        }
+        ControlRequest::Expose {
+            protocol,
+            socket,
+            persist,
             peer_header,
+            plugin: None,
         } => {
             if peer_header {
                 if !persist {
@@ -4374,6 +4414,19 @@ async fn process_control_request(
             argv,
             max_children,
             persist,
+            plugin: Some(plugin),
+        } => {
+            state
+                .expose_plugin_exec(&protocol, &plugin, argv, max_children, persist)
+                .await?;
+            ControlResponse::Ok
+        }
+        ControlRequest::ExposeExec {
+            protocol,
+            argv,
+            max_children,
+            persist,
+            plugin: None,
         } => {
             if persist {
                 state.expose_exec(&protocol, argv, max_children).await?;
@@ -4449,13 +4502,8 @@ async fn process_control_request(
                 code: outcome.code.map(|code| code.as_str().to_string()),
             }
         }
-        ControlRequest::Shell { peer } => {
-            let socket = state.dial_service(&peer, "shell").await?;
-            ControlResponse::Shell { socket }
-        }
-        ControlRequest::Exec { peer } => {
-            let socket = state.dial_service(&peer, "exec").await?;
-            ControlResponse::Exec { socket }
+        ControlRequest::Connect { .. } => {
+            bail!("connect is answered on its own connection")
         }
         ControlRequest::DropTunnelConnections => {
             state.drop_tunnel_connections();
@@ -4478,25 +4526,6 @@ async fn process_control_request(
         ControlRequest::Restart => {
             let restart = state.schedule_restart().await?;
             ControlResponse::Restarting { log: restart.log }
-        }
-        ControlRequest::SendFile { peer, path, name } => {
-            // Read the size, not the bytes: the file streams from disk during
-            // the transfer, so the sending daemon never holds it whole.
-            let bytes = match std::fs::metadata(&path) {
-                Ok(meta) => meta.len(),
-                Err(error) => {
-                    return Ok(ControlResponse::error(&anyhow::Error::new(
-                        FabricError::new(
-                            ErrorCode::InvalidArgument,
-                            format!("could not read {}: {error}", path.display()),
-                        ),
-                    )));
-                }
-            };
-            match services::send_file(&state, &peer, &name, &path).await {
-                Ok(()) => ControlResponse::SentFile { peer, name, bytes },
-                Err(error) => ControlResponse::error(&error),
-            }
         }
         ControlRequest::Shutdown => {
             state.cancel.cancel();
@@ -4617,31 +4646,34 @@ impl DaemonState {
     }
 }
 
-/// The name a person would write in `allow` for this ALPN.
-///
-/// The ALPN is the protocol string verbatim, so an exposed service is simply
-/// its own name. The base network's own protocols and every registered service
-/// get the short word someone would actually type, and every protocol of one
-/// service answers to that service's word: a permission should be about the
-/// service, not about which wire version negotiated it.
-fn service_name_for_alpn(services: &Services, alpn: &[u8]) -> String {
+/// The name a `[[trust]]` grant uses for this ALPN: `echo` for the built-in
+/// echo, `plugin:NAME` for a plugin instance, `dial:NAME` for any other
+/// exposure (and for a name nothing exposes).
+fn grant_name_for_alpn(alpn: &[u8], exposure: Option<&Exposure>) -> String {
     if alpn == BUILTIN_ECHO_ALPN {
         return ECHO_SERVICE.to_string();
     }
-    if let Some((service, _)) = services.find(alpn) {
-        return service.name().to_string();
+    let service = String::from_utf8_lossy(alpn);
+    match exposure {
+        Some(exposure) => exposure.grant_name(&service),
+        None => format!("dial:{service}"),
     }
-    String::from_utf8_lossy(alpn).to_string()
 }
 
-/// The grant an admission on this ALPN depends on. A service that checks a
-/// narrower grant itself depends here on trust alone; its own check runs on
-/// every request.
-fn grant_for_alpn(services: &Services, alpn: &[u8]) -> Grant {
-    match services.find(alpn) {
-        Some((service, _)) if service.access() == Access::Grants => Grant::Trust,
-        _ => Grant::Service(service_name_for_alpn(services, alpn)),
+/// The grant an admission on this ALPN depends on, with the parts a plugin
+/// is told the peer may use.
+fn grant_for_alpn(
+    book: &PeerBook,
+    peer: &EndpointId,
+    alpn: &[u8],
+    exposure: Option<&Exposure>,
+) -> Grant {
+    if exposure.and_then(Exposure::plugin).is_some() {
+        let name = String::from_utf8_lossy(alpn).into_owned();
+        let parts = book.part_grants(peer, &name);
+        return Grant::Plugin { name, parts };
     }
+    Grant::Service(grant_name_for_alpn(alpn, exposure))
 }
 
 /// Close a direct connection once its admission is revoked. A direct
@@ -4650,10 +4682,14 @@ fn grant_for_alpn(services: &Services, alpn: &[u8]) -> Grant {
 /// so a client reads it as a refusal rather than a network fault.
 fn close_when_revoked(connection: &Connection, admission: &Admission) {
     let reason = match admission.grant() {
+        #[cfg(test)]
         Grant::Trust => ErrorCode::PeerNotInAllowList
             .reason("node is not in fabric allow-list (access revoked)"),
         Grant::Service(service) => ErrorCode::PeerNotPermittedForService.reason(&format!(
             "peer not permitted for service {service:?} (access revoked)"
+        )),
+        Grant::Plugin { name, .. } => ErrorCode::PeerNotPermittedForService.reason(&format!(
+            "peer not permitted for service \"plugin:{name}\" (access revoked or its parts changed)"
         )),
     };
     let revoked = admission.revoked();
@@ -4729,7 +4765,7 @@ async fn process_incoming_iroh(
 
     // A generic exposure that does not exist is refused before the handshake,
     // exactly as before.
-    let exposure = if matches_reserved_alpn(&state.services, &alpn) {
+    let exposure = if matches_reserved_alpn(&alpn) {
         None
     } else {
         let found = {
@@ -4754,16 +4790,12 @@ async fn process_incoming_iroh(
     }
 
     // Recorded before the grant is checked; see `Admissions::admit`.
-    let admission = state.admissions.admit(
-        connection.remote_id(),
-        grant_for_alpn(&state.services, &alpn),
-    );
+    let grant = {
+        let book = state.peer_book.read().await;
+        grant_for_alpn(&book, &connection.remote_id(), &alpn, exposure.as_ref())
+    };
+    let admission = state.admissions.admit(connection.remote_id(), grant);
     close_when_revoked(&connection, &admission);
-
-    let service = state
-        .services
-        .find(&alpn)
-        .map(|(service, protocol)| (service.clone(), protocol));
 
     let audit = state
         .audit_context(
@@ -4773,32 +4805,21 @@ async fn process_incoming_iroh(
         )
         .await;
 
-    // ONE GATE for ordinary services: echo, every service that leaves
-    // the decision to its grant, and every generic exposure. A service that
-    // checks a narrower grant itself (Git) reads its request first; the
-    // handshake already proved that the peer is trusted.
-    //
-    // Trusted and permitted are two different questions. `AllowListHook`
-    // answered the first at handshake; this gate applies the service grant.
-    if !matches!(&service, Some((service, _)) if service.access() == Access::Grants) {
-        let name = service_name_for_alpn(&state.services, &alpn);
-        if let Err(denied) = state.may(&connection.remote_id(), &name).await {
-            if let Some(audit) = &audit {
-                audit.refused(denied.code());
-            }
-            deny_connection(&connection, &name, &denied).await;
-            return Ok(());
+    // ONE GATE: echo and every exposure, plugin or not. Trusted and permitted
+    // are two different questions. `AllowListHook` answered the first at
+    // handshake; this gate applies the grant. A plugin enforces its own parts.
+    let name = grant_name_for_alpn(&alpn, exposure.as_ref());
+    if let Err(denied) = state.may(&connection.remote_id(), &name).await {
+        if let Some(audit) = &audit {
+            audit.refused(denied.code());
         }
+        deny_connection(&connection, &name, &denied).await;
+        return Ok(());
     }
 
     if alpn == BUILTIN_ECHO_ALPN {
         log_connection_paths("builtin_echo_accept", &connection);
         handle_builtin_echo(connection, state).await?;
-        return Ok(());
-    }
-    if let Some((service, protocol)) = service {
-        log_connection_paths(protocol.accept_event, &connection);
-        handle_service_connection(connection, service, protocol, state, admission, audit).await?;
         return Ok(());
     }
 
@@ -4813,7 +4834,7 @@ async fn process_incoming_iroh(
         connection.close(0u32.into(), b"fabric tunnel blocked");
         return Ok(());
     }
-    let identity = state.peer_identity(admission.peer()).await;
+    let target = state.server_target(&exposure, &alpn, &admission).await;
     let (send, recv) = connection.accept_bi().await?;
     crate::audit::scope(
         audit,
@@ -4822,46 +4843,13 @@ async fn process_incoming_iroh(
             send,
             recv,
             admission,
-            exposure.to_server_target(&identity),
+            target,
             None,
             state.tunnel_sessions.clone(),
             state.tunnel_drop_rx(),
         ),
     )
     .await?;
-    Ok(())
-}
-
-/// Serve a service on a connection opened for one of its protocols.
-async fn handle_service_connection(
-    connection: Connection,
-    service: Arc<dyn Service>,
-    protocol: &'static services::Protocol,
-    state: Arc<DaemonState>,
-    admission: Admission,
-    audit: Option<crate::audit::Call>,
-) -> Result<()> {
-    let peer = connection.remote_id();
-    let (send, recv) = connection.accept_bi().await?;
-    if protocol.resumable {
-        return crate::audit::scope(
-            audit,
-            tunnel::serve_connection(
-                connection,
-                send,
-                recv,
-                admission,
-                tunnel::ServerTarget::Service(tunnel::ServiceTarget(service)),
-                None,
-                state.tunnel_sessions.clone(),
-                state.tunnel_drop_rx(),
-            ),
-        )
-        .await;
-    }
-    let stream = state.service_stream(&service, peer, send, recv).await;
-    crate::audit::scope(audit, until_revoked(&admission, service.serve(stream))).await?;
-    connection.closed().await;
     Ok(())
 }
 
@@ -4968,7 +4956,8 @@ async fn refuse_streams_while_dial_only(connection: &Connection, state: &Arc<Dae
                 matches!(exposure, Some(Exposure::Exec { .. })),
             )
             .await;
-        let reason = match state.may(&peer, &header.protocol).await {
+        let grant = grant_name_for_alpn(header.protocol.as_bytes(), exposure.as_ref());
+        let reason = match state.may(&peer, &grant).await {
             Err(denied) => {
                 if let Some(audit) = &audit {
                     audit.refused(denied.code());
@@ -5012,7 +5001,7 @@ async fn handle_mux_stream(
         return Ok(());
     }
 
-    let reserved = matches_reserved_alpn(&state.services, alpn);
+    let reserved = matches_reserved_alpn(alpn);
     let exposure = if reserved {
         None
     } else {
@@ -5028,10 +5017,6 @@ async fn handle_mux_stream(
         return Ok(());
     }
 
-    let service = state
-        .services
-        .find(alpn)
-        .map(|(service, protocol)| (service.clone(), protocol));
     let audit = state
         .audit_context(
             connection.remote_id(),
@@ -5042,19 +5027,18 @@ async fn handle_mux_stream(
     // Recorded before the grant is checked; see `Admissions::admit`. One
     // stream is one admission: revoking it ends this stream, not the shared
     // connection the peer's other streams ride on.
-    let admission = state.admissions.admit(
-        connection.remote_id(),
-        grant_for_alpn(&state.services, alpn),
-    );
-    if !matches!(&service, Some((service, _)) if service.access() == Access::Grants) {
-        let name = service_name_for_alpn(&state.services, alpn);
-        if let Err(denied) = state.may(&connection.remote_id(), &name).await {
-            if let Some(audit) = &audit {
-                audit.refused(denied.code());
-            }
-            mux::write_denied(&mut send, &denied.reason()).await?;
-            return Ok(());
+    let grant = {
+        let book = state.peer_book.read().await;
+        grant_for_alpn(&book, &connection.remote_id(), alpn, exposure.as_ref())
+    };
+    let admission = state.admissions.admit(connection.remote_id(), grant);
+    let name = grant_name_for_alpn(alpn, exposure.as_ref());
+    if let Err(denied) = state.may(&connection.remote_id(), &name).await {
+        if let Some(audit) = &audit {
+            audit.refused(denied.code());
         }
+        mux::write_denied(&mut send, &denied.reason()).await?;
+        return Ok(());
     }
     if state.tunnel_blocked.load(Ordering::SeqCst) && exposure.is_some() {
         if let Some(audit) = &audit {
@@ -5074,29 +5058,8 @@ async fn handle_mux_stream(
             Ok(())
         })
         .await?;
-    } else if let Some((service, protocol)) = service {
-        let peer = connection.remote_id();
-        if protocol.resumable {
-            crate::audit::scope(
-                audit,
-                tunnel::serve_connection(
-                    connection,
-                    send,
-                    recv,
-                    admission,
-                    tunnel::ServerTarget::Service(tunnel::ServiceTarget(service)),
-                    Some(state.peer_connections.clone()),
-                    state.tunnel_sessions.clone(),
-                    state.tunnel_drop_rx(),
-                ),
-            )
-            .await?;
-        } else {
-            let stream = state.service_stream(&service, peer, send, recv).await;
-            crate::audit::scope(audit, until_revoked(&admission, service.serve(stream))).await?;
-        }
     } else if let Some(exposure) = exposure {
-        let identity = state.peer_identity(admission.peer()).await;
+        let target = state.server_target(&exposure, alpn, &admission).await;
         crate::audit::scope(
             audit,
             tunnel::serve_connection(
@@ -5104,7 +5067,7 @@ async fn handle_mux_stream(
                 send,
                 recv,
                 admission,
-                exposure.to_server_target(&identity),
+                target,
                 Some(state.peer_connections.clone()),
                 state.tunnel_sessions.clone(),
                 state.tunnel_drop_rx(),
@@ -5156,21 +5119,18 @@ impl DaemonState {
     }
 }
 
-fn accepted_alpns(services: &Services, exposures: &HashMap<Vec<u8>, Exposure>) -> Vec<Vec<u8>> {
+fn accepted_alpns(exposures: &HashMap<Vec<u8>, Exposure>) -> Vec<Vec<u8>> {
     let mut alpns = Vec::with_capacity(exposures.len() + 8);
     alpns.push(crate::trust::admit::ADMIT_ALPN.to_vec());
     alpns.push(mux::MUX_ALPN.to_vec());
     alpns.push(BUILTIN_ECHO_ALPN.to_vec());
-    alpns.extend(services.alpns().map(<[u8]>::to_vec));
     alpns.extend(exposures.keys().cloned());
     alpns
 }
 
-/// A protocol nobody may expose: the base network's own, or a service's.
-fn matches_reserved_alpn(services: &Services, alpn: &[u8]) -> bool {
-    alpn == crate::trust::admit::ADMIT_ALPN
-        || is_base_network_alpn(alpn)
-        || services.find(alpn).is_some()
+/// A protocol nobody may expose: the base network's own.
+fn matches_reserved_alpn(alpn: &[u8]) -> bool {
+    alpn == crate::trust::admit::ADMIT_ALPN || is_base_network_alpn(alpn)
 }
 
 fn current_rss_bytes() -> Option<u64> {
@@ -5432,310 +5392,6 @@ async fn run_dial_socket(
     }
 }
 
-/// A service rendezvous reserves its bounded queue entry before a task is
-/// spawned. Shared service listeners retain their immediate-admission behavior.
-enum ServiceDialReservation {
-    Immediate(OwnedSemaphorePermit),
-    Queued(crate::dial_queue::DialReservation),
-}
-
-enum ServiceDialPermit {
-    Immediate {
-        _permit: OwnedSemaphorePermit,
-    },
-    Queued {
-        _permit: crate::dial_queue::DialPermit,
-    },
-}
-
-impl ServiceDialReservation {
-    fn reserve(
-        slots: &Arc<Semaphore>,
-        queue: Option<&Arc<crate::dial_queue::DialQueue>>,
-    ) -> Result<Self> {
-        if let Some(queue) = queue {
-            return queue
-                .reserve(Duration::from_millis(
-                    crate::config::DEFAULT_DIAL_QUEUE_TIMEOUT_MS,
-                ))
-                .map(Self::Queued);
-        }
-        slots
-            .clone()
-            .try_acquire_owned()
-            .map(Self::Immediate)
-            .map_err(|_| crate::dial_queue::limit_error("dial daemon capacity is full"))
-    }
-
-    async fn acquire(
-        self,
-        slots: Arc<Semaphore>,
-        cancel: &CancellationToken,
-    ) -> Result<Option<ServiceDialPermit>> {
-        match self {
-            Self::Immediate(permit) => Ok(Some(ServiceDialPermit::Immediate { _permit: permit })),
-            Self::Queued(reservation) => Ok(reservation
-                .acquire(slots, cancel)
-                .await?
-                .map(|permit| ServiceDialPermit::Queued { _permit: permit })),
-        }
-    }
-}
-
-async fn refuse_queued_service_dial(
-    local: &mut UnixStream,
-    service: &dyn Service,
-    failures: &FailureBackoff,
-    key: &BackoffKey,
-    error: &anyhow::Error,
-) {
-    let message = crate::dial_queue::diagnostic(error);
-    failures
-        .record_failure_for_diagnostics(key, "dial queue refused connection", &message)
-        .await;
-    // The CLI still expects service frames, never a generic text preface.
-    let _ = tokio::time::timeout(
-        Duration::from_secs(1),
-        write_service_notice(local, service, Notice::Unavailable { error: &message }),
-    )
-    .await;
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn run_resumable_dial_socket(
-    listener: UnixListener,
-    endpoint_rx: watch::Receiver<CurrentEndpoint>,
-    home: FabricHome,
-    peer: String,
-    peer_addr: EndpointAddr,
-    service: Arc<dyn Service>,
-    protocol: &'static services::Protocol,
-    listener_cancel: CancellationToken,
-    daemon_cancel: CancellationToken,
-    drop_rx: watch::Receiver<u64>,
-    dial_failures: Arc<FailureBackoff>,
-    dial_slots: Arc<Semaphore>,
-    peer_connections: Arc<mux::PeerConnections>,
-    _lease: DialListenerLease,
-    gauge: Arc<tunnel::ClientAttachGauge>,
-    recorder: ConnectionRecorder,
-    one_shot: Option<OneShotDialSocket>,
-) {
-    let backoff_key = BackoffKey::dial(&peer, protocol.alpn);
-    let queue = one_shot
-        .as_ref()
-        .map(|_| peer_connections.dial_queue(peer_addr.id));
-    loop {
-        tokio::select! {
-            biased;
-            _ = listener_cancel.cancelled() => break,
-            _ = daemon_cancel.cancelled() => break,
-            _ = one_shot_dial_expired(&one_shot) => break,
-            accepted = listener.accept() => {
-                let Ok((mut local, _)) = accepted else {
-                    break;
-                };
-                let reservation = match ServiceDialReservation::reserve(&dial_slots, queue.as_ref()) {
-                    Ok(reservation) => reservation,
-                    Err(error) => {
-                        if one_shot.is_some() {
-                            refuse_queued_service_dial(&mut local, service.as_ref(), &dial_failures, &backoff_key, &error).await;
-                            break;
-                        }
-                        continue;
-                    }
-                };
-                let dial_slots = dial_slots.clone();
-                let endpoint_rx = endpoint_rx.clone();
-                let home = home.clone();
-                let peer = peer.clone();
-                let service = service.clone();
-                let cancel = daemon_cancel.clone();
-                let drop_rx = drop_rx.clone();
-                let dial_failures = dial_failures.clone();
-                let backoff_key = backoff_key.clone();
-                let peer_connections = peer_connections.clone();
-                let gauge = gauge.clone();
-                let recorder = recorder.clone();
-                tokio::spawn(async move {
-                    let _permit = match reservation.acquire(dial_slots, &cancel).await {
-                        Ok(Some(permit)) => permit,
-                        Ok(None) => return,
-                        Err(error) => {
-                            refuse_queued_service_dial(&mut local, service.as_ref(), &dial_failures, &backoff_key, &error).await;
-                            return;
-                        }
-                    };
-                    let failure = format!("{} dial socket connection failed", service.name());
-                    match handle_resumable_dial_socket_connection(
-                        local,
-                        endpoint_rx,
-                        peer_connections,
-                        home,
-                        peer,
-                        service,
-                        protocol,
-                        cancel,
-                        drop_rx,
-                        gauge,
-                        recorder,
-                    )
-                    .await
-                    {
-                        Ok(()) => dial_failures.record_success(&backoff_key).await,
-                        Err(error) if mux::is_peer_offline(&error) => {}
-                        Err(error) => {
-                            dial_failures
-                                .record_failure_for_diagnostics(&backoff_key, &failure, &error)
-                                .await;
-                        }
-                    }
-                });
-                if one_shot.is_some() { break; }
-            }
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn handle_resumable_dial_socket_connection(
-    mut local: UnixStream,
-    mut endpoint_rx: watch::Receiver<CurrentEndpoint>,
-    peer_connections: Arc<mux::PeerConnections>,
-    home: FabricHome,
-    peer: String,
-    service: Arc<dyn Service>,
-    protocol: &'static services::Protocol,
-    cancel: CancellationToken,
-    drop_rx: watch::Receiver<u64>,
-    gauge: Arc<tunnel::ClientAttachGauge>,
-    recorder: ConnectionRecorder,
-) -> Result<()> {
-    let name = service.name();
-    let mut attempt = 0usize;
-    let mut waiting_since: Option<Instant> = None;
-    loop {
-        let current_peer_addr = peer_connections.resolve_peer(&home, &peer).await?;
-        let endpoint = {
-            let current = endpoint_rx.borrow();
-            current.clone()
-        };
-        let generation = endpoint.generation;
-        let connected = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Ok(()),
-            changed = endpoint_rx.changed() => {
-                if changed.is_err() {
-                    return Ok(());
-                }
-                continue;
-            }
-            // Bounded: an open made while the peer's connection is being
-            // re-established has been seen to never return, which held the
-            // shell silent until the person gave up. Dropping it lets the next
-            // attempt find the connection that formed meanwhile.
-            connected = tokio::time::timeout(SERVICE_OPEN_ATTEMPT_BOUND, peer_connections.open_stream(
-                &endpoint.endpoint,
-                endpoint.generation,
-                &current_peer_addr,
-                protocol.name(),
-                if attempt == 0 { mux::StreamActivity::Application } else { mux::StreamActivity::Probe },
-            )) => connected.unwrap_or_else(|_| Err(anyhow::anyhow!(
-                "opening a stream to the peer did not finish within {SERVICE_OPEN_ATTEMPT_BOUND:?}"
-            ))),
-        };
-        match connected {
-            Ok(connection) => {
-                // Protocol selection ends here. Once the resumable protocol has
-                // attached, its reconnect loop must remain on it so it resumes
-                // this exact remote session rather than starting a one-shot
-                // replacement.
-                let notices = service_client_notices(
-                    service.clone(),
-                    peer.clone(),
-                    generation,
-                    gauge.clone(),
-                    recorder.clone(),
-                );
-                return tunnel::run_client_connection_with_initial(
-                    local,
-                    endpoint_rx,
-                    peer_connections,
-                    home,
-                    peer,
-                    protocol.alpn.to_vec(),
-                    cancel,
-                    drop_rx,
-                    Some(notices),
-                    connection,
-                )
-                .await;
-            }
-            Err(error) => {
-                if mux::is_permanent_stream_denial(&error) {
-                    let refusal = error.to_string();
-                    write_service_notice(
-                        &mut local,
-                        service.as_ref(),
-                        Notice::Refused { error: &refusal },
-                    )
-                    .await
-                    .ok();
-                    return Err(error).context(format!("peer refused resumable {name}"));
-                }
-                if tunnel::is_permanent_failure(&error) {
-                    return Err(error.context(format!("peer refused resumable {name}")));
-                }
-                attempt = attempt.saturating_add(1);
-                let delay = protocol_probe_delay(attempt);
-                if mux::is_peer_offline(&error)
-                    || peer_connections.presence.offline(current_peer_addr.id)
-                {
-                    let since = *waiting_since.get_or_insert_with(Instant::now);
-                    write_service_notice(
-                        &mut local,
-                        service.as_ref(),
-                        Notice::Connecting {
-                            waited: since.elapsed(),
-                            delay,
-                        },
-                    )
-                    .await?;
-                    if !wait_for_protocol_retry(delay, &cancel, &mut endpoint_rx).await {
-                        return Ok(());
-                    }
-                    continue;
-                }
-                let error = format!("{error:#}");
-                write_service_notice(
-                    &mut local,
-                    service.as_ref(),
-                    Notice::Probing {
-                        error: &error,
-                        delay,
-                    },
-                )
-                .await?;
-                if !wait_for_protocol_retry(delay, &cancel, &mut endpoint_rx).await {
-                    return Ok(());
-                }
-            }
-        }
-    }
-}
-
-/// Tell a service's local command something in the service's own framing.
-async fn write_service_notice(
-    local: &mut UnixStream,
-    service: &dyn Service,
-    notice: Notice<'_>,
-) -> Result<()> {
-    if let Some(bytes) = service.notice(&notice) {
-        local.write_all(&bytes).await?;
-    }
-    Ok(())
-}
-
 /// How long one attempt to open a service stream may take before it is
 /// dropped and retried.
 const SERVICE_OPEN_ATTEMPT_BOUND: Duration = Duration::from_secs(10);
@@ -5743,19 +5399,6 @@ const SERVICE_OPEN_ATTEMPT_BOUND: Duration = Duration::from_secs(10);
 fn protocol_probe_delay(attempt: usize) -> Duration {
     const STEPS_MS: &[u64] = &[100, 250, 500, 1_000, 2_000, 5_000, 10_000, 15_000];
     Duration::from_millis(STEPS_MS[attempt.saturating_sub(1).min(STEPS_MS.len() - 1)])
-}
-
-async fn wait_for_protocol_retry(
-    delay: Duration,
-    cancel: &CancellationToken,
-    endpoint_rx: &mut watch::Receiver<CurrentEndpoint>,
-) -> bool {
-    tokio::select! {
-        biased;
-        _ = cancel.cancelled() => false,
-        changed = endpoint_rx.changed() => changed.is_ok(),
-        _ = tokio::time::sleep(delay) => true,
-    }
 }
 
 fn alpn_unsupported(error: &anyhow::Error) -> bool {
@@ -5880,87 +5523,6 @@ fn generic_dial_notices(
     .with_gauge(gauge)
 }
 
-/// A resumable service's connection notices, rendered twice on purpose.
-///
-/// The service's local command sees them in its own framing, and the daemon
-/// log gets the same event in a line an operator can read. Before this, a
-/// dropped shell session left one failure line in the service log and nothing
-/// about the attempt to get it back, so "did my shell recover" was unanswerable
-/// from the log. Each line names the peer and the endpoint generation, which is
-/// the route context that distinguishes a peer roaming from this endpoint being
-/// rebuilt underneath it.
-fn service_client_notices(
-    service: Arc<dyn Service>,
-    peer: String,
-    generation: u64,
-    gauge: Arc<tunnel::ClientAttachGauge>,
-    recorder: ConnectionRecorder,
-) -> tunnel::ClientConnectionNotices {
-    let name = service.name();
-    let reconnecting_event = format!("{name}_session_reconnecting");
-    let resumed_event = format!("{name}_session_resumed");
-    let resume_failed_event = format!("{name}_session_resume_failed");
-    tunnel::ClientConnectionNotices::new(move |event| {
-        recorder.record(&peer, event);
-        if matches!(event, tunnel::ClientConnectionEvent::Failed { error } | tunnel::ClientConnectionEvent::Reconnecting { error, .. } if error.contains("peer is offline")) { return None; }
-        match event {
-            tunnel::ClientConnectionEvent::Reconnecting {
-                attempt,
-                delay,
-                error,
-            } => {
-                warn!(
-                    target: VALIDATION_LOG_TARGET,
-                    event = reconnecting_event.as_str(),
-                    peer = %peer,
-                    generation,
-                    attempt,
-                    delay_ms = delay.as_millis() as u64,
-                    error = %error,
-                    "{name} session lost its transport; reconnecting"
-                );
-                eprintln!(
-                    "fabric: {name} session to {peer:?} lost connection ({error}); reconnect attempt {attempt} in {:.1}s (endpoint generation {generation})",
-                    delay.as_secs_f32()
-                );
-                service.notice(&Notice::Reconnecting {
-                    error,
-                    attempt: *attempt,
-                    delay: *delay,
-                })
-            }
-            tunnel::ClientConnectionEvent::Resumed => {
-                info!(
-                    target: VALIDATION_LOG_TARGET,
-                    event = resumed_event.as_str(),
-                    peer = %peer,
-                    generation,
-                    "{name} session resumed after reconnect"
-                );
-                eprintln!(
-                    "fabric: {name} session to {peer:?} resumed (endpoint generation {generation})"
-                );
-                service.notice(&Notice::Resumed)
-            }
-            tunnel::ClientConnectionEvent::Failed { error } => {
-                warn!(
-                    target: VALIDATION_LOG_TARGET,
-                    event = resume_failed_event.as_str(),
-                    peer = %peer,
-                    generation,
-                    error = %error,
-                    "{name} session could not resume"
-                );
-                eprintln!(
-                    "fabric: {name} session to {peer:?} could NOT resume: {error} (endpoint generation {generation})"
-                );
-                service.notice(&Notice::ResumeFailed { error })
-            }
-        }
-    })
-    .with_gauge(gauge)
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn run_dial_tcp_listener(
     listener: TcpListener,
@@ -6061,247 +5623,18 @@ async fn run_dial_tcp_listener(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_raw_dial_socket(
-    listener: UnixListener,
-    endpoint_rx: watch::Receiver<CurrentEndpoint>,
-    peer: String,
-    peer_addr: EndpointAddr,
-    alpn: Vec<u8>,
-    service: Arc<dyn Service>,
-    listener_cancel: CancellationToken,
-    daemon_cancel: CancellationToken,
-    dial_failures: Arc<FailureBackoff>,
-    dial_slots: Arc<Semaphore>,
-    peer_connections: Arc<mux::PeerConnections>,
-    _lease: DialListenerLease,
-    one_shot: Option<OneShotDialSocket>,
-) {
-    let backoff_key = BackoffKey::dial(&peer_addr.id.to_string(), &alpn);
-    let queue = one_shot
-        .as_ref()
-        .map(|_| peer_connections.dial_queue(peer_addr.id));
-    loop {
-        tokio::select! {
-            biased;
-            _ = listener_cancel.cancelled() => break,
-            _ = daemon_cancel.cancelled() => break,
-            _ = one_shot_dial_expired(&one_shot) => break,
-            accepted = listener.accept() => {
-                let Ok((mut local, _)) = accepted else {
-                    break;
-                };
-                let reservation = match ServiceDialReservation::reserve(&dial_slots, queue.as_ref()) {
-                    Ok(reservation) => reservation,
-                    Err(error) => {
-                        if one_shot.is_some() {
-                            refuse_queued_service_dial(&mut local, service.as_ref(), &dial_failures, &backoff_key, &error).await;
-                            break;
-                        }
-                        continue;
-                    }
-                };
-                let dial_slots = dial_slots.clone();
-                let endpoint_rx = endpoint_rx.clone();
-                let cancel = daemon_cancel.clone();
-                let peer = peer.clone();
-                let peer_addr = peer_addr.clone();
-                let alpn = alpn.clone();
-                let service = service.clone();
-                let dial_failures = dial_failures.clone();
-                let backoff_key = backoff_key.clone();
-                let peer_connections = peer_connections.clone();
-                tokio::spawn(async move {
-                    let _permit = match reservation.acquire(dial_slots, &cancel).await {
-                        Ok(Some(permit)) => permit,
-                        Ok(None) => return,
-                        Err(error) => {
-                            refuse_queued_service_dial(&mut local, service.as_ref(), &dial_failures, &backoff_key, &error).await;
-                            return;
-                        }
-                    };
-                    let endpoint = endpoint_rx.borrow().clone();
-                    match handle_raw_dial_socket_connection(
-                        local,
-                        endpoint,
-                        peer,
-                        peer_addr,
-                        alpn,
-                        service,
-                        peer_connections,
-                    )
-                    .await
-                    {
-                        Ok(()) => dial_failures.record_success(&backoff_key).await,
-                        Err(error) if mux::is_peer_offline(&error) => {}
-                        Err(error) => {
-                            dial_failures
-                                .record_failure_for_diagnostics(&backoff_key, "dial socket connection failed", &error)
-                                .await;
-                        }
-                    }
-                });
-                if one_shot.is_some() { break; }
-            }
-        }
-    }
-}
-
-async fn handle_raw_dial_socket_connection(
-    mut local: UnixStream,
-    endpoint: CurrentEndpoint,
-    peer: String,
-    peer_addr: EndpointAddr,
-    alpn: Vec<u8>,
-    service: Arc<dyn Service>,
-    peer_connections: Arc<mux::PeerConnections>,
-) -> Result<()> {
-    let protocol = std::str::from_utf8(&alpn).context("protocol is not UTF-8")?;
-    let stream = match peer_connections
-        .open_stream(
-            &endpoint.endpoint,
-            endpoint.generation,
-            &peer_addr,
-            protocol,
-            mux::StreamActivity::Application,
-        )
-        .await
-    {
-        Ok(stream) => stream,
-        Err(error) => {
-            // Preserve the dial error for diagnostics and backoff. The notice is
-            // for the local command, which otherwise sees only EOF.
-            let message = error.to_string();
-            let notice = if mux::is_permanent_stream_denial(&error) {
-                Notice::Refused { error: &message }
-            } else {
-                Notice::Unavailable { error: &message }
-            };
-            let _ = write_service_notice(&mut local, service.as_ref(), notice).await;
-            let context = format!("dial to peer {peer:?} failed: {error}");
-            return Err(error).context(context);
-        }
-    };
-    pipe_unix_iroh(local, stream.send, stream.recv, service.bridge()).await
-}
-
-/// Join a local command's socket to the peer's stream until both are done.
-///
-/// [`Bridge::WholeReply`] keeps receiving the reply after the peer stops its
-/// receive direction: a policy refusal sends Error and Exit, then closes
-/// without reading the request frames, and that stopped send direction must not
-/// cancel the useful reply.
-async fn pipe_unix_iroh(
-    local: UnixStream,
-    mut send: SendStream,
-    mut recv: RecvStream,
-    bridge: Bridge,
-) -> Result<()> {
-    let (mut local_read, mut local_write) = local.into_split();
-    let to_remote = async {
-        tokio::io::copy(&mut local_read, &mut send).await?;
-        send.finish()?;
-        Ok::<(), anyhow::Error>(())
-    };
-    let to_local = async {
-        let result = tokio::io::copy(&mut recv, &mut local_write).await;
-        // Also close the CLI's read half on a transport error. The CLI cannot
-        // close its request half until it receives an exit frame or EOF.
-        let _ = local_write.shutdown().await;
-        result?;
-        Ok::<(), anyhow::Error>(())
-    };
-    match bridge {
-        Bridge::FirstError => {
-            tokio::try_join!(to_remote, to_local)?;
-        }
-        Bridge::WholeReply => {
-            tokio::pin!(to_remote, to_local);
-            // A refusal can stop reading the request before sending Error and
-            // Exit, so a request-side error must not discard the reply. But a
-            // reply-side error must cancel the request copy: it may be waiting
-            // for the CLI, which is itself waiting for this reply to end.
-            tokio::select! {
-                reply = &mut to_local => {
-                    reply?;
-                    to_remote.await?;
-                }
-                request = &mut to_remote => {
-                    to_local.await?;
-                    request?;
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::services::{exec, shell};
     // The glob import above also brings the timestamped service-log macro,
     // which is ambiguous with the prelude's. Test diagnostics go to the test
     // harness, which captures only the standard macro.
     use std::eprintln;
 
-    /// A long quiet exec keeps its request half open while waiting for the exit
-    /// frame. If the connection is replaced after the remote command finishes,
-    /// the reply read fails; the bridge must release the local caller rather than
-    /// wait for that caller to close the request half first.
-    #[tokio::test]
-    async fn exec_bridge_releases_client_when_reply_connection_is_lost() -> Result<()> {
-        let client_endpoint = Endpoint::bind(iroh::endpoint::presets::N0).await?;
-        let server_endpoint = Endpoint::builder(iroh::endpoint::presets::N0)
-            .alpns(vec![b"fabric/test-bridge/0".to_vec()])
-            .bind()
-            .await?;
-        let server = tokio::spawn({
-            let server_endpoint = server_endpoint.clone();
-            async move {
-                let incoming = server_endpoint.accept().await.expect("incoming connection");
-                let connection = incoming.await.expect("accepted connection");
-                let (_send, mut recv) = connection.accept_bi().await.expect("exec stream");
-                let mut request = [0u8; 1];
-                recv.read_exact(&mut request).await.expect("request byte");
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                connection.close(0u32.into(), b"connection replaced after remote exit");
-            }
-        });
-        let connection = client_endpoint
-            .connect(server_endpoint.addr(), b"fabric/test-bridge/0")
-            .await?;
-        let (send, recv) = connection.open_bi().await?;
-        let (mut cli, local) = UnixStream::pair()?;
-        let bridge = tokio::spawn(pipe_unix_iroh(local, send, recv, Bridge::WholeReply));
-        cli.write_all(b"x").await?;
-        // Keep cli's write half open, as run_client does until it receives Exit.
-        let mut reply = [0u8; 1];
-        let read = tokio::time::timeout(Duration::from_secs(3), cli.read(&mut reply)).await;
-        let bridge_result = tokio::time::timeout(Duration::from_secs(3), bridge).await;
-        assert!(
-            read.is_ok(),
-            "the CLI waited forever after the connection was lost"
-        );
-        assert_eq!(read.unwrap()?, 0, "the bridge did not close its reply half");
-        assert!(
-            bridge_result.is_ok(),
-            "the bridge waited for the CLI to close first"
-        );
-        assert!(
-            bridge_result.unwrap()?.is_err(),
-            "lost reply must be reported"
-        );
-        server.await?;
-        client_endpoint.close().await;
-        server_endpoint.close().await;
-        Ok(())
-    }
-
     fn trust_named_peer(home: &FabricHome, name: &str) -> Result<EndpointId> {
         let id = iroh::SecretKey::generate().public();
         let mut peers = PeerBook::default();
-        peers.add_with_allow(id, Some(name.into()), None, Some(vec!["exec".into()]));
+        peers.add_with_allow(id, Some(name.into()), None, Some(vec!["dial:exec".into()]));
         peers.save(home)?;
         Ok(id)
     }
@@ -6329,7 +5662,7 @@ mod tests {
             let error = node.state().reload_peers().await.unwrap_err();
             assert!(format!("{error:#}").contains(why), "unexpected: {error:#}");
             assert!(
-                node.state().may(&id, "exec").await.is_ok(),
+                node.state().may(&id, "dial:exec").await.is_ok(),
                 "a rejected file ({why}) closed the book in force"
             );
             assert_eq!(node.state().peer_book.read().await.peers()[0].id, id);
@@ -6437,15 +5770,15 @@ mod tests {
 
     #[test]
     fn a_production_endpoint_advertises_generation_aware_mux() {
-        let dir = tempfile::tempdir().unwrap();
-        let alpns = accepted_alpns(
-            &services::builtin(&FabricHome::new(dir.path())),
-            &HashMap::new(),
-        );
+        let alpns = accepted_alpns(&HashMap::new());
 
         assert!(alpns.iter().any(|alpn| alpn == mux::MUX_ALPN));
         assert!(alpns.iter().any(|alpn| alpn == BUILTIN_ECHO_ALPN));
-        assert!(alpns.iter().any(|alpn| alpn == exec::EXEC_ALPN));
+        assert!(
+            alpns
+                .iter()
+                .any(|alpn| alpn == crate::trust::admit::ADMIT_ALPN)
+        );
     }
 
     #[test]
@@ -6755,8 +6088,8 @@ mod tests {
             FAILURE_LOG_INTERVAL,
         );
         let cancel = CancellationToken::new();
-        let absent = BackoffKey::dial("peer-a", shell::SHELL_ALPN);
-        let healthy = BackoffKey::dial("peer-b", shell::SHELL_ALPN);
+        let absent = BackoffKey::dial("peer-a", b"shell");
+        let healthy = BackoffKey::dial("peer-b", b"shell");
 
         for _ in 0..6 {
             backoff
@@ -6823,8 +6156,8 @@ mod tests {
             FAILURE_LOG_INTERVAL,
         );
         let cancel = CancellationToken::new();
-        let exec = BackoffKey::dial("peer-a", exec::EXEC_ALPN);
-        let shell = BackoffKey::dial("peer-a", shell::SHELL_ALPN);
+        let exec = BackoffKey::dial("peer-a", b"exec");
+        let shell = BackoffKey::dial("peer-a", b"shell");
 
         for _ in 0..4 {
             backoff
@@ -6855,7 +6188,7 @@ mod tests {
             FAILURE_LOG_INTERVAL,
         );
         let cancel = CancellationToken::new();
-        let key = BackoffKey::dial("peer-a", shell::SHELL_ALPN);
+        let key = BackoffKey::dial("peer-a", b"shell");
 
         backoff.record_failure(&key, "dial", &"boom").await;
         assert_eq!(backoff.states.lock().await.len(), 1);
@@ -7524,145 +6857,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn one_shot_exec_listener_cleanup_preserves_accepted_session() -> Result<()> {
-        let server_dir = tempfile::tempdir()?;
-        let client_dir = tempfile::tempdir()?;
-        let server_home = FabricHome::new(server_dir.path());
-        let client_home = FabricHome::new(client_dir.path());
-        let server = FabricNode::start(server_home.clone()).await?;
-        let client = FabricNode::start(client_home.clone()).await?;
-
-        trust_test_peer(&server_home, &server, client.id(), "client", client.addr()).await?;
-        trust_test_peer(&client_home, &client, server.id(), "server", server.addr()).await?;
-
-        let state = client.state();
-        let socket = state.dial_service("server", "exec").await?;
-        let mut first = UnixStream::connect(&socket).await?;
-        let release = server_dir.path().join("release-exec");
-        let argv = vec![
-            "/bin/sh".to_string(),
-            "-c".to_string(),
-            "printf ready; while [ ! -e \"$1\" ]; do sleep 0.01; done; printf done".to_string(),
-            "fabric-listener-test".to_string(),
-            release.display().to_string(),
-        ];
-        exec::write_client_argv(&mut first, &argv).await?;
-
-        let ready = tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                match exec::read_server_frame(&mut first).await? {
-                    Some(exec::ServerFrame::Stdout(bytes)) => break Ok(bytes),
-                    Some(exec::ServerFrame::Stderr(_)) => {}
-                    Some(exec::ServerFrame::Error(error)) => bail!("{error}"),
-                    Some(exec::ServerFrame::Exit(code)) => {
-                        bail!("exec exited before listener replacement: {code}")
-                    }
-                    None => bail!("exec closed before listener replacement"),
-                }
-            }
-        })
-        .await??;
-        assert_eq!(ready, b"ready");
-
-        let replacement = state.dial_service("server", "exec").await?;
-        assert_ne!(replacement, socket);
-        assert!(
-            !socket.exists(),
-            "first accept left its rendezvous path behind"
-        );
-        assert!(UnixStream::connect(&socket).await.is_err());
-        assert_eq!(state.active_dial_listeners.load(Ordering::SeqCst), 1);
-
-        fs::write(&release, b"go")?;
-        let (stdout, exit) =
-            tokio::time::timeout(Duration::from_secs(10), collect_exec(&mut first)).await??;
-        assert_eq!(stdout, b"done");
-        assert_eq!(exit, 0, "accepted exec did not survive listener cleanup");
-
-        let mut second = UnixStream::connect(&replacement).await?;
-        exec::write_client_argv(
-            &mut second,
-            &[
-                "/bin/sh".to_string(),
-                "-c".to_string(),
-                "printf replacement".to_string(),
-            ],
-        )
-        .await?;
-        let (stdout, exit) =
-            tokio::time::timeout(Duration::from_secs(10), collect_exec(&mut second)).await??;
-        assert_eq!(stdout, b"replacement");
-        assert_eq!(exit, 0);
-
-        server.shutdown().await?;
-        client.shutdown().await?;
-        assert_eq!(state.active_dial_listeners.load(Ordering::SeqCst), 0);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn audit_denial_precedes_invalid_argv_and_records_the_policy_code() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let server_home = FabricHome::new(temp.path().join("server"));
-        let client_home = FabricHome::new(temp.path().join("client"));
-        let server = FabricNode::start(server_home.clone()).await?;
-        let client = FabricNode::start(client_home.clone()).await?;
-        trust_test_peer_allowing(
-            &server_home,
-            &server,
-            client.id(),
-            "client",
-            client.addr(),
-            &["echo"],
-        )
-        .await?;
-        trust_test_peer(&client_home, &client, server.id(), "server", server.addr()).await?;
-        let path = client.state().dial_service("server", "exec").await?;
-        let mut stream = UnixStream::connect(path).await?;
-        // This is an invalid argv frame (far above the decoder's size bound).
-        // Decoding it before the policy gate would fail instead of refusing.
-        let _ = stream
-            .write_all(b"\x01\xff\xff\xff\xffdenied-input-sentinel-2194")
-            .await;
-        let (message, exit) = tokio::time::timeout(Duration::from_secs(5), async {
-            let mut message = String::new();
-            loop {
-                match exec::read_server_frame(&mut stream).await? {
-                    Some(exec::ServerFrame::Error(error)) => message = error,
-                    Some(exec::ServerFrame::Exit(code)) => {
-                        break Ok::<_, anyhow::Error>((message, code));
-                    }
-                    Some(_) => {}
-                    None => bail!("denied exec closed without a refusal"),
-                }
-            }
-        })
-        .await??;
-        assert_eq!(exit, exec::EXIT_EXEC_DISABLED);
-        assert!(message.contains("fabric:peer_not_permitted_for_service"));
-        assert!(server.state().audit.drain(Duration::from_secs(3)).await);
-        let records =
-            crate::audit::read(server_home.root(), None, Some(&client.id().to_string()))?.records;
-        let calls: Vec<_> = records
-            .iter()
-            .filter_map(|record| record.call())
-            .filter(|record| record.service.as_deref() == Some("exec"))
-            .collect();
-        assert_eq!(calls.len(), 1);
-        assert!(calls[0].argv.is_none());
-        assert_eq!(calls[0].name.as_deref(), Some("client"));
-        assert_eq!(calls[0].outcome, Some(crate::audit::Outcome::Refused));
-        assert_eq!(
-            calls[0].code.as_deref(),
-            Some("fabric:peer_not_permitted_for_service")
-        );
-        assert!(!serde_json::to_string(&records)?.contains("denied-input-sentinel-2194"));
-        client.shutdown().await?;
-        server.shutdown().await?;
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn audit_exposure_resume_counts_unique_payload_and_records_child_cap_refusal()
     -> Result<()> {
         let temp = tempfile::tempdir()?;
@@ -7796,195 +6990,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn audit_shell_resume_keeps_one_start_and_end_without_keystrokes() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let server_home = FabricHome::new(temp.path().join("server"));
-        let client_home = FabricHome::new(temp.path().join("client"));
-        let server = start_shell_server(server_home.clone()).await?;
-        let client = FabricNode::start(client_home.clone()).await?;
-        trust_test_peer(&server_home, &server, client.id(), "client", client.addr()).await?;
-        trust_test_peer(&client_home, &client, server.id(), "server", server.addr()).await?;
-        let state = client.state();
-        let path = state
-            .dial_alpn(
-                "server",
-                shell::SHELL_PROTOCOL,
-                shell::SHELL_ALPN.to_vec(),
-                false,
-            )
-            .await?;
-        let mut stream = UnixStream::connect(path).await?;
-        let first = b"AUDIT_MARK=private-6942; printf '%s-%s\n' before drop\n";
-        shell::write_client_stdin(&mut stream, first).await?;
-        read_shell_marker(&mut stream, b"before-drop").await?;
-        // Seeing the synced start before reconnect also proves that a live,
-        // unfinished shell has an audit trace; it does not await process exit.
-        let deadline = Instant::now() + Duration::from_secs(3);
-        loop {
-            let records =
-                crate::audit::read(server_home.root(), None, Some(&client.id().to_string()))?
-                    .records;
-            if records
-                .iter()
-                .any(|record| matches!(record, crate::audit::Record::ShellStart(_)))
-            {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "running shell never wrote its start"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        state.drop_tunnel_connections();
-        let second = b"printf '%s-%s\n' $AUDIT_MARK survived\n";
-        shell::write_client_stdin(&mut stream, second).await?;
-        read_shell_marker(&mut stream, b"private-6942-survived").await?;
-        shell::write_client_stdin(&mut stream, b"exit 9\n").await?;
-        let code = tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                match shell::read_server_frame(&mut stream).await? {
-                    Some(shell::ServerFrame::Exit(code)) => return Ok::<_, anyhow::Error>(code),
-                    Some(shell::ServerFrame::Error(error)) => bail!("{error}"),
-                    Some(_) => {}
-                    None => bail!("shell closed without exit"),
-                }
-            }
-        })
-        .await??;
-        assert_eq!(code, 9);
-        assert!(server.state().audit.drain(Duration::from_secs(3)).await);
-        let records =
-            crate::audit::read(server_home.root(), None, Some(&client.id().to_string()))?.records;
-        let starts: Vec<_> = records
-            .iter()
-            .filter_map(|record| match record {
-                crate::audit::Record::ShellStart(call) => Some(call),
-                _ => None,
-            })
-            .collect();
-        let ends: Vec<_> = records
-            .iter()
-            .filter_map(|record| match record {
-                crate::audit::Record::ShellEnd(call) => Some(call),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(starts.len(), 1);
-        assert_eq!(ends.len(), 1);
-        assert_eq!(starts[0].session_id, ends[0].session_id);
-        assert_eq!(ends[0].exit_status, Some(9));
-        assert_eq!(
-            ends[0].bytes_in,
-            (first.len() + second.len() + b"exit 9\n".len()) as u64
-        );
-        assert!(ends[0].bytes_out > 0);
-        assert!(starts[0].argv.is_none() && ends[0].argv.is_none());
-        let text = serde_json::to_string(&records)?;
-        assert!(!text.contains("private-6942") && !text.contains("AUDIT_MARK"));
-        client.shutdown().await?;
-        server.shutdown().await?;
-        Ok(())
-    }
-
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn audit_rejected_handshake_flood_preserves_legitimate_exec_start_and_end() -> Result<()>
-    {
-        let temp = tempfile::tempdir()?;
-        let server_home = FabricHome::new(temp.path().join("server"));
-        let client_home = FabricHome::new(temp.path().join("client"));
-        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
-        let output = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let records = output.clone();
-        let mut first = true;
-        let audit = crate::audit::Audit::with_sink(16, 65536, move |record| {
-            if first {
-                first = false;
-                release_rx.recv().unwrap();
-            }
-            records.lock().unwrap().push(record.clone());
-            Ok(())
-        });
-        let server = FabricNode::start_with_audit(
-            server_home.clone(),
-            DaemonOptions::default(),
-            services::builtin(&server_home),
-            Some(audit.clone()),
-        )
-        .await?;
-        let client = FabricNode::start(client_home.clone()).await?;
-        trust_test_peer(&server_home, &server, client.id(), "client", client.addr()).await?;
-        trust_test_peer(&client_home, &client, server.id(), "server", server.addr()).await?;
-        client.ping("server").await?;
-        // Each endpoint has a different authenticated key. Also reject echo:
-        // unrelated ALPNs must not consume audit capacity at all.
-        for _ in 0..32 {
-            let untrusted = Endpoint::builder(presets::N0)
-                .relay_mode(iroh::RelayMode::Disabled)
-                .bind()
-                .await?;
-            for alpn in [exec::EXEC_ALPN, BUILTIN_ECHO_ALPN] {
-                let result = tokio::time::timeout(
-                    Duration::from_secs(3),
-                    untrusted.connect(server.addr(), alpn),
-                )
-                .await?;
-                let text = match result {
-                    Ok(connection) => format!(
-                        "{}",
-                        tokio::time::timeout(Duration::from_secs(3), connection.closed()).await?
-                    ),
-                    Err(error) => format!("{error:#}"),
-                };
-                assert!(text.contains("fabric:peer_not_in_allow_list"), "{text}");
-            }
-            untrusted.close().await;
-        }
-        assert_eq!(audit.status().dropped_records, 0);
-        assert!(audit.status().queued_records <= 4);
-        let path = client.state().dial_service("server", "exec").await?;
-        let mut stream = UnixStream::connect(path).await?;
-        exec::write_client_argv(
-            &mut stream,
-            &["/bin/sh".into(), "-c".into(), "printf ready".into()],
-        )
-        .await?;
-        let (stdout, code) =
-            tokio::time::timeout(Duration::from_secs(3), collect_exec(&mut stream)).await??;
-        assert_eq!(stdout, b"ready");
-        assert_eq!(code, 0);
-        assert_eq!(audit.status().dropped_records, 0);
-        release_tx.send(())?;
-        assert!(audit.drain(Duration::from_secs(3)).await);
-        let records = output.lock().unwrap();
-        assert_eq!(
-            records
-                .iter()
-                .filter(|r| matches!(r, crate::audit::Record::ExecStart(_)))
-                .count(),
-            1
-        );
-        assert_eq!(
-            records
-                .iter()
-                .filter(|r| matches!(r, crate::audit::Record::ExecEnd(_)))
-                .count(),
-            1
-        );
-        assert!(
-            records
-                .iter()
-                .filter_map(|r| r.call())
-                .all(|r| r.service.as_deref() == Some("exec"))
-        );
-        drop(records);
-        client.shutdown().await?;
-        server.shutdown().await?;
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn audit_stalled_writer_leaves_same_daemon_exec_and_echo_responsive() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let server_home = FabricHome::new(temp.path().join("server"));
@@ -8003,10 +7008,13 @@ mod tests {
         let server = FabricNode::start_with_audit(
             server_home.clone(),
             DaemonOptions::default(),
-            services::builtin(&server_home),
             Some(audit.clone()),
         )
         .await?;
+        server
+            .state()
+            .expose_exec("shell", vec!["/bin/sh".into()], 16)
+            .await?;
         let client = FabricNode::start(client_home.clone()).await?;
         trust_test_peer(&server_home, &server, client.id(), "client", client.addr()).await?;
         trust_test_peer(&client_home, &client, server.id(), "server", server.addr()).await?;
@@ -8019,28 +7027,22 @@ mod tests {
         });
         armed.store(true, Ordering::Release);
         let began = Instant::now();
-        let path = client.state().dial_service("server", "exec").await?;
-        let mut stream = UnixStream::connect(path).await?;
-        exec::write_client_argv(
-            &mut stream,
-            &["/bin/sh".into(), "-c".into(), "printf ready".into()],
-        )
-        .await?;
+        let path = client
+            .state()
+            .dial_alpn("server", "shell", b"shell".to_vec(), false)
+            .await?;
+        let mut stream = UnixStream::connect(&path).await?;
         let (output, code) =
-            tokio::time::timeout(Duration::from_secs(1), collect_exec(&mut stream)).await??;
+            tokio::time::timeout(Duration::from_secs(1), run_sh(&mut stream, "printf ready"))
+                .await??;
         assert_eq!(output, b"ready");
         assert_eq!(code, 0);
         // The writer still holds the first start. One queued end fills the
         // queue; another real call must fail open and surface both losses.
-        let path = client.state().dial_service("server", "exec").await?;
-        let mut second = UnixStream::connect(path).await?;
-        exec::write_client_argv(
-            &mut second,
-            &["/bin/sh".into(), "-c".into(), "printf second".into()],
-        )
-        .await?;
+        let mut second = UnixStream::connect(&path).await?;
         let (output, code) =
-            tokio::time::timeout(Duration::from_secs(1), collect_exec(&mut second)).await??;
+            tokio::time::timeout(Duration::from_secs(1), run_sh(&mut second, "printf second"))
+                .await??;
         assert_eq!(output, b"second");
         assert_eq!(code, 0);
         match server.state().status_response().await? {
@@ -8137,331 +7139,6 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn one_shot_queue_uses_default_deadline_and_releases_cancelled_reservations() -> Result<()>
-    {
-        let queues = crate::dial_queue::DialQueues::default();
-        let queue = queues.peer(iroh::SecretKey::generate().public());
-        let slots = Arc::new(Semaphore::new(0));
-        let cancel = CancellationToken::new();
-        let reservation = ServiceDialReservation::reserve(&slots, Some(&queue))?;
-        let waiting = tokio::spawn({
-            let slots = slots.clone();
-            let cancel = cancel.clone();
-            async move { reservation.acquire(slots, &cancel).await }
-        });
-        tokio::task::yield_now().await;
-        tokio::time::advance(Duration::from_millis(
-            crate::config::DEFAULT_DIAL_QUEUE_TIMEOUT_MS - 1,
-        ))
-        .await;
-        assert!(!waiting.is_finished());
-        tokio::time::advance(Duration::from_millis(1)).await;
-        let error = match waiting.await? {
-            Err(error) => error,
-            Ok(_) => bail!("full daemon capacity did not expire"),
-        };
-        assert_eq!(
-            crate::error::code_of(&error),
-            ErrorCode::SessionLimitReached
-        );
-        let reservation = ServiceDialReservation::reserve(&slots, Some(&queue))?;
-        cancel.cancel();
-        assert!(reservation.acquire(slots.clone(), &cancel).await?.is_none());
-        slots.add_permits(1);
-        let reservation = ServiceDialReservation::reserve(&slots, Some(&queue))?;
-        let active = reservation
-            .acquire(slots.clone(), &CancellationToken::new())
-            .await?;
-        assert!(active.is_some());
-        drop(active);
-        assert_eq!(slots.available_permits(), 1);
-        Ok(())
-    }
-
-    /// Removing a one-shot rendezvous after accept must not discard a call
-    /// waiting for the same daemon budget used by generic dial listeners.
-    #[tokio::test]
-    async fn one_shot_exec_and_shell_wait_for_capacity_without_sharing_sockets() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let server_home = FabricHome::new(temp.path().join("server"));
-        let client_home = FabricHome::new(temp.path().join("client"));
-        let server = FabricNode::start(server_home.clone()).await?;
-        let client = FabricNode::start(client_home.clone()).await?;
-        trust_test_peer(&server_home, &server, client.id(), "client", client.addr()).await?;
-        trust_test_peer(&client_home, &client, server.id(), "server", server.addr()).await?;
-        let state = client.state();
-        let held = state
-            .dial_slots
-            .clone()
-            .acquire_many_owned(state.dial_slots.available_permits() as u32)
-            .await?;
-        let mut paths = HashSet::new();
-        let mut calls = tokio::task::JoinSet::new();
-        for index in 0..4 {
-            let service = if index % 2 == 0 { "exec" } else { "shell" };
-            let path = state.dial_service("server", service).await?;
-            assert!(paths.insert(path.clone()), "calls shared a rendezvous");
-            let mut stream = UnixStream::connect(&path).await?;
-            calls.spawn(async move {
-                let expected = format!("queued{index}");
-                let command = format!("printf '{expected}'; exit {index}");
-                let (output, code) = if service == "exec" {
-                    exec::write_client_argv(&mut stream, &["/bin/sh".into(), "-c".into(), command])
-                        .await?;
-                    collect_exec(&mut stream).await?
-                } else {
-                    shell::write_client_stdin(&mut stream, format!("{command}\n").as_bytes())
-                        .await?;
-                    let mut output = Vec::new();
-                    let code = loop {
-                        match shell::read_server_frame(&mut stream).await? {
-                            Some(shell::ServerFrame::Output(bytes)) => output.extend(bytes),
-                            Some(shell::ServerFrame::Exit(code)) => break code,
-                            Some(shell::ServerFrame::Error(error)) => bail!("{error}"),
-                            Some(shell::ServerFrame::Status(_)) => {}
-                            None => bail!("queued shell closed without exit status"),
-                        }
-                    };
-                    (output, code)
-                };
-                assert_eq!(code, index);
-                assert!(String::from_utf8_lossy(&output).contains(&expected));
-                Ok::<_, anyhow::Error>(())
-            });
-        }
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while state.active_dial_listeners.load(Ordering::SeqCst) != 0 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await?;
-        assert!(paths.iter().all(|path| !path.exists()));
-        assert!(state.dial_sockets.lock().await.is_empty());
-        assert!(
-            tokio::time::timeout(Duration::from_millis(100), calls.join_next())
-                .await
-                .is_err(),
-            "one-shot call ended while daemon capacity was still occupied"
-        );
-        drop(held);
-        tokio::time::timeout(Duration::from_secs(15), async {
-            while let Some(result) = calls.join_next().await {
-                result??;
-            }
-            Ok::<_, anyhow::Error>(())
-        })
-        .await??;
-        server.shutdown().await?;
-        client.shutdown().await?;
-        Ok(())
-    }
-
-    /// All calls obtain their rendezvous before any connects. Reusing the
-    /// deterministic peer/protocol path fails the uniqueness check, even when
-    /// scheduling happens to hide the original connect/unlink race.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn one_shot_concurrent_exec_and_shell_calls_keep_their_own_output() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let client_home = FabricHome::new(temp.path().join("client"));
-        let client = FabricNode::start(client_home.clone()).await?;
-        let state = client.state();
-        // Exercise rendezvous isolation above the unrelated 32-handler and
-        // 16-session defaults, without changing either production limit.
-        state.dial_slots.add_permits(64);
-        let mut servers = Vec::new();
-        for label in ["peer-a", "peer-b"] {
-            let home = FabricHome::new(temp.path().join(label));
-            let server = FabricNode::start_with_daemon_options(
-                home.clone(),
-                DaemonOptions {
-                    server_session_max_total: Some(128),
-                    server_session_max_per_peer: Some(128),
-                    ..DaemonOptions::default()
-                },
-            )
-            .await?;
-            trust_test_peer(&home, &server, client.id(), "client", client.addr()).await?;
-            trust_test_peer(&client_home, &client, server.id(), label, server.addr()).await?;
-            servers.push(server);
-        }
-        for _ in 0..2 {
-            for service in ["exec", "shell"] {
-                for mixed in [false, true] {
-                    let barrier = Arc::new(tokio::sync::Barrier::new(50));
-                    let mut calls = tokio::task::JoinSet::new();
-                    for index in 0..50 {
-                        let state = state.clone();
-                        let barrier = barrier.clone();
-                        calls.spawn(async move {
-                            let peer = if mixed && index % 2 == 1 {
-                                "peer-b"
-                            } else {
-                                "peer-a"
-                            };
-                            let path = state.dial_service(peer, service).await?;
-                            barrier.wait().await;
-                            let mut stream = UnixStream::connect(&path).await?;
-                            let command = format!("printf 'out%03d' {index}; exit {}", index % 7);
-                            let (output, code) = if service == "exec" {
-                                exec::write_client_argv(
-                                    &mut stream,
-                                    &["/bin/sh".into(), "-c".into(), command],
-                                )
-                                .await?;
-                                collect_exec(&mut stream).await?
-                            } else {
-                                shell::write_client_stdin(
-                                    &mut stream,
-                                    format!("{command}\n").as_bytes(),
-                                )
-                                .await?;
-                                let mut output = Vec::new();
-                                let code = loop {
-                                    match shell::read_server_frame(&mut stream).await? {
-                                        Some(shell::ServerFrame::Output(bytes)) => {
-                                            output.extend(bytes)
-                                        }
-                                        Some(shell::ServerFrame::Exit(code)) => break code,
-                                        Some(shell::ServerFrame::Error(error)) => bail!("{error}"),
-                                        Some(shell::ServerFrame::Status(_)) => {}
-                                        None => bail!("shell closed without exit status"),
-                                    }
-                                };
-                                (output, code)
-                            };
-                            assert_eq!(code, index % 7);
-                            let expected = format!("out{index:03}");
-                            if service == "exec" {
-                                assert_eq!(output, expected.as_bytes());
-                            } else {
-                                assert!(
-                                    String::from_utf8_lossy(&output).contains(&expected),
-                                    "shell output: {:?}",
-                                    String::from_utf8_lossy(&output)
-                                );
-                            }
-                            Ok::<_, anyhow::Error>(path)
-                        });
-                    }
-                    let paths = tokio::time::timeout(Duration::from_secs(30), async {
-                        let mut paths = HashSet::new();
-                        while let Some(result) = calls.join_next().await {
-                            paths.insert(result??);
-                        }
-                        Ok::<_, anyhow::Error>(paths)
-                    })
-                    .await??;
-                    assert_eq!(paths.len(), 50, "commands shared a rendezvous path");
-                    assert!(paths.iter().all(|path| !path.exists()));
-                    assert!(state.dial_sockets.lock().await.is_empty());
-                    assert_eq!(state.active_dial_listeners.load(Ordering::SeqCst), 0);
-                    assert_eq!(fs::read_dir(client_home.root().join("dials"))?.count(), 0);
-                }
-            }
-        }
-        for server in servers {
-            server.shutdown().await?;
-        }
-        client.shutdown().await?;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn one_shot_unused_sockets_expire_and_shutdown_removes_pending_ones() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let home = FabricHome::new(temp.path());
-        let mut peers = PeerBook::default();
-        peers.add(
-            iroh::SecretKey::generate().public(),
-            Some("peer".into()),
-            None,
-        );
-        peers.save(&home)?;
-        let node = FabricNode::start(home.clone()).await?;
-        let state = node.state();
-        for service in ["exec", "shell"] {
-            let socket = state.dial_service("peer", service).await?;
-            assert!(socket.exists());
-            tokio::time::pause();
-            tokio::time::advance(ONE_SHOT_DIAL_WAIT + Duration::from_millis(1)).await;
-            // Join the accept task rather than race its cleanup after advance.
-            let tasks = std::mem::take(&mut *state.one_shot_dials.lock().await);
-            for task in tasks {
-                task.await?;
-            }
-            tokio::time::resume();
-            assert!(!socket.exists());
-            assert!(UnixStream::connect(&socket).await.is_err());
-            assert_eq!(state.active_dial_listeners.load(Ordering::SeqCst), 0);
-        }
-        let exec = state.dial_service("peer", "exec").await?;
-        let shell = state.dial_service("peer", "shell").await?;
-        node.shutdown().await?;
-        assert!(!exec.exists() && !shell.exists());
-        assert_eq!(state.active_dial_listeners.load(Ordering::SeqCst), 0);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn one_shot_service_dials_preserve_persisted_exec_dials() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let home = FabricHome::new(temp.path());
-        let mut peers = PeerBook::default();
-        peers.add(
-            iroh::SecretKey::generate().public(),
-            Some("peer".into()),
-            None,
-        );
-        peers.save(&home)?;
-        let node = FabricNode::start(home).await?;
-        let state = node.state();
-        let persisted = state.dial("peer", exec::EXEC_PROTOCOL).await?;
-        assert_eq!(state.dial("peer", exec::EXEC_PROTOCOL).await?, persisted);
-        let command = state.dial_service("peer", "exec").await?;
-        assert_ne!(command, persisted);
-        assert!(persisted.exists() && command.exists());
-        assert_eq!(state.dial_sockets.lock().await.len(), 1);
-        node.shutdown().await?;
-        assert!(!persisted.exists() && !command.exists());
-        Ok(())
-    }
-
-    #[test]
-    fn one_shot_startup_sweep_preserves_shared_dials_and_other_files() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let home = FabricHome::new(temp.path());
-        home.prepare()?;
-        let dir = home.root().join("dials");
-        let stale = dir.join("once-0123456789abcdef.sock");
-        let shared = dir.join("12345678-0123456789abcdef.sock");
-        let other = dir.join("once-not-a-nonce.sock");
-        let regular = dir.join("once-fedcba9876543210.sock");
-        let directory = dir.join("once-aaaaaaaaaaaaaaaa.sock");
-        fs::create_dir(&directory)?;
-        // std sockets do not require a Tokio runtime for this startup test.
-        let _stale = std::os::unix::net::UnixListener::bind(&stale)?;
-        let _shared = std::os::unix::net::UnixListener::bind(&shared)?;
-        let _other = std::os::unix::net::UnixListener::bind(&other)?;
-        fs::write(&regular, b"keep")?;
-        sweep_one_shot_dials(&home);
-        assert!(!stale.exists());
-        assert!(shared.exists() && other.exists() && regular.exists() && directory.exists());
-        Ok(())
-    }
-
-    #[test]
-    fn one_shot_startup_sweep_tolerates_missing_or_unreadable_directory() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let home = FabricHome::new(temp.path());
-        sweep_one_shot_dials(&home); // No dials directory yet.
-        let dir = home.root().join("dials");
-        fs::write(&dir, b"not a directory")?;
-        sweep_one_shot_dials(&home); // Deterministic read_dir error on both OSes.
-        assert_eq!(fs::read(&dir)?, b"not a directory");
-        Ok(())
-    }
-
     #[tokio::test]
     async fn command_flags_cannot_open_machine_services() -> Result<()> {
         let server_dir = tempfile::tempdir()?;
@@ -8547,27 +7224,44 @@ mod tests {
             id,
             Some(name.to_string()),
             Some(addr),
-            Some(allow.iter().map(|service| (*service).to_string()).collect()),
+            Some(allow.iter().map(|service| test_grant(service)).collect()),
         );
         peers.save(home)?;
         node.state().reload_peers().await
     }
 
-    async fn start_shell_server(home: FabricHome) -> Result<FabricNode> {
-        FabricNode::start(home).await
+    /// The `[[trust]]` word for a test's service name: core capabilities and
+    /// already-kinded names as written, anything else an exposure.
+    fn test_grant(service: &str) -> String {
+        if service == "echo" || service.starts_with("dial:") || service.starts_with("plugin:") {
+            service.to_string()
+        } else {
+            format!("dial:{service}")
+        }
     }
 
-    async fn collect_exec(stream: &mut UnixStream) -> Result<(Vec<u8>, i32)> {
-        let mut stdout = Vec::new();
-        loop {
-            match exec::read_server_frame(stream).await? {
-                Some(exec::ServerFrame::Stdout(bytes)) => stdout.extend_from_slice(&bytes),
-                Some(exec::ServerFrame::Stderr(_)) => {}
-                Some(exec::ServerFrame::Error(error)) => bail!("{error}"),
-                Some(exec::ServerFrame::Exit(code)) => return Ok((stdout, code)),
-                None => bail!("exec closed without an exit frame"),
-            }
-        }
+    /// A node exposing `shell`: `/bin/sh` reading commands from the stream, one
+    /// per session, as an exec exposure. Raw bytes, no framing.
+    async fn start_shell_server(home: FabricHome) -> Result<FabricNode> {
+        let node = FabricNode::start(home).await?;
+        node.state()
+            .expose_exec("shell", vec!["/bin/sh".into()], 16)
+            .await?;
+        Ok(node)
+    }
+
+    /// Run `script` on a `shell` stream and return its output and exit status.
+    async fn run_sh(stream: &mut UnixStream, script: &str) -> Result<(Vec<u8>, i32)> {
+        stream
+            .write_all(format!("{script}\nprintf '\\nEXIT:%s\\n' $?\nexit\n").as_bytes())
+            .await?;
+        let mut output = Vec::new();
+        stream.read_to_end(&mut output).await?;
+        let text = String::from_utf8_lossy(&output).into_owned();
+        let (body, status) = text
+            .rsplit_once("\nEXIT:")
+            .with_context(|| format!("the shell ended without its status: {text:?}"))?;
+        Ok((body.as_bytes().to_vec(), status.trim().parse()?))
     }
 
     #[cfg(unix)]
@@ -8592,77 +7286,6 @@ mod tests {
         assert!(!restart_down_decision(false, false));
         assert!(restart_down_decision(false, true));
         assert!(!restart_down_decision(true, true));
-    }
-
-    /// A network-change notice on a healthy machine must not disturb a working
-    /// shell.
-    ///
-    /// The regression this pins was live and visible: the notice fires
-    /// constantly on an idle laptop, 449 times in one day with an identical
-    /// unchanged reason each time, and the handler used to drop every tunnel
-    /// connection on every one of them. A held remote shell was therefore
-    /// interrupted about every 76 seconds indefinitely, resuming each time and
-    /// so looking like a flaky network rather than self-inflicted churn.
-    #[tokio::test]
-    async fn repeated_network_changes_do_not_disturb_a_live_resumable_shell() -> Result<()> {
-        let server_dir = tempfile::tempdir()?;
-        let client_dir = tempfile::tempdir()?;
-        let server_home = FabricHome::new(server_dir.path());
-        let client_home = FabricHome::new(client_dir.path());
-        let server = start_shell_server(server_home.clone()).await?;
-        let client = FabricNode::start(client_home.clone()).await?;
-        trust_test_peer(&server_home, &server, client.id(), "client", client.addr()).await?;
-        trust_test_peer(&client_home, &client, server.id(), "server", server.addr()).await?;
-
-        let state = client.state();
-        let socket = state
-            .dial_alpn(
-                "server",
-                shell::SHELL_PROTOCOL,
-                shell::SHELL_ALPN.to_vec(),
-                false,
-            )
-            .await?;
-        let mut shell_stream = UnixStream::connect(&socket).await?;
-
-        // Mark this PTY, so a silently replaced session is detectable.
-        shell::write_client_stdin(
-            &mut shell_stream,
-            b"MARK=original; printf '%s-%s\n' before change\n",
-        )
-        .await?;
-        read_shell_marker(&mut shell_stream, b"before-change").await?;
-
-        let drops_before = *state.tunnel_drop_tx.borrow();
-        for _ in 0..5 {
-            state
-                .rehome_after_network_change("test: healthy no-op notice", true)
-                .await;
-        }
-        let drops_after = *state.tunnel_drop_tx.borrow();
-        assert_eq!(
-            drops_before, drops_after,
-            "a healthy network-change notice must not close working tunnels"
-        );
-
-        // The same PTY is still there, still holding the shell variable it set
-        // before the notices, so nothing was torn down and re-established.
-        shell::write_client_stdin(&mut shell_stream, b"printf '%s-%s\n' $MARK survived\n").await?;
-        read_shell_marker(&mut shell_stream, b"original-survived").await?;
-
-        // Positive control. The check above is an equality, which would also
-        // hold if the counter simply could not move here — a watch send with no
-        // receivers is silently a no-op. Prove the probe works before trusting
-        // what it did not observe.
-        state.drop_tunnel_connections();
-        assert!(
-            *state.tunnel_drop_tx.borrow() > drops_after,
-            "the tunnel-drop probe never moves, so the check above proved nothing"
-        );
-
-        client.shutdown().await?;
-        server.shutdown().await?;
-        Ok(())
     }
 
     /// The retention default is a decided value, so pin it.
@@ -8711,113 +7334,6 @@ mod tests {
         }
     }
 
-    /// The counters must move because the real notice path ran.
-    ///
-    /// The store has its own unit tests, and they prove only that the store
-    /// counts what it is told. They cannot catch the failure that matters here:
-    /// a daemon that never calls it. So this drives a real shell over two real
-    /// daemons, takes its transport away, and reads the counters back through
-    /// the same control response an operator would use.
-    #[tokio::test]
-    async fn a_real_shell_loss_and_resume_moves_the_durable_counters() -> Result<()> {
-        let server_dir = tempfile::tempdir()?;
-        let client_dir = tempfile::tempdir()?;
-        let server_home = FabricHome::new(server_dir.path());
-        let client_home = FabricHome::new(client_dir.path());
-        let server = start_shell_server(server_home.clone()).await?;
-        let client = FabricNode::start(client_home.clone()).await?;
-        trust_test_peer(&server_home, &server, client.id(), "client", client.addr()).await?;
-        trust_test_peer(&client_home, &client, server.id(), "server", server.addr()).await?;
-
-        let state = client.state();
-        let telemetry = state.telemetry();
-        let socket = state
-            .dial_alpn(
-                "server",
-                shell::SHELL_PROTOCOL,
-                shell::SHELL_ALPN.to_vec(),
-                false,
-            )
-            .await?;
-        let mut shell_stream = UnixStream::connect(&socket).await?;
-        shell::write_client_stdin(
-            &mut shell_stream,
-            b"MARK=original; printf '%s-%s\n' before drop\n",
-        )
-        .await?;
-        read_shell_marker(&mut shell_stream, b"before-drop").await?;
-
-        // The negative control, and it runs BEFORE the loss on purpose. A
-        // counter that was already at 1 would make the assertion below pass
-        // without the drop having done anything.
-        assert!(
-            telemetry
-                .peer("server")
-                .is_none_or(|stats| stats.losses == 0),
-            "a healthy shell must record no loss; the later count would prove nothing"
-        );
-
-        state.drop_tunnel_connections();
-
-        let deadline = Instant::now() + Duration::from_secs(30);
-        let recorded = loop {
-            if let Some(stats) = telemetry.peer("server")
-                && stats.resumes >= 1
-            {
-                break stats;
-            }
-            if Instant::now() >= deadline {
-                let seen = telemetry.peer("server");
-                panic!("the shell never recorded a resume within 30s; counters: {seen:?}");
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        };
-
-        assert_eq!(
-            recorded.losses, 1,
-            "one dropped transport is one loss, however many retries it took"
-        );
-        assert_eq!(recorded.resumes, 1);
-        assert!(
-            recorded.reconnect_attempts >= 1,
-            "a loss that resumed must have taken at least one attempt"
-        );
-        assert_eq!(
-            recorded.reconnect.samples, 1,
-            "the reconnect must be measured, not merely counted"
-        );
-        assert!(
-            recorded.reconnect.max_micros > 0,
-            "a measured reconnect cannot take zero time"
-        );
-
-        // The same PTY, so this counted a genuine resume of the original
-        // session rather than a silent replacement that would also look like
-        // a resume from the outside.
-        shell::write_client_stdin(&mut shell_stream, b"printf '%s-%s\n' $MARK survived\n").await?;
-        read_shell_marker(&mut shell_stream, b"original-survived").await?;
-
-        // And the operator-facing read carries it, not just the in-process store.
-        let response = state.reachability_status_response().await?;
-        match response {
-            ControlResponse::ReachabilityStatus {
-                connection_telemetry,
-                ..
-            } => {
-                let reported = connection_telemetry
-                    .get("server")
-                    .expect("the control response must carry the peer's counters");
-                assert_eq!(reported.losses, 1);
-                assert_eq!(reported.resumes, 1);
-            }
-            other => panic!("unexpected response: {other:?}"),
-        }
-
-        client.shutdown().await?;
-        server.shutdown().await?;
-        Ok(())
-    }
-
     /// Peer recovery must not close a tunnel that belongs to another peer.
     #[tokio::test]
     async fn peer_recovery_never_closes_other_tunnels() -> Result<()> {
@@ -8852,21 +7368,19 @@ mod tests {
         let mut seen = Vec::new();
         tokio::time::timeout(Duration::from_secs(20), async {
             loop {
-                match shell::read_server_frame(stream).await? {
-                    Some(shell::ServerFrame::Output(bytes)) => {
-                        seen.extend_from_slice(&bytes);
-                        if seen.windows(marker.len()).any(|window| window == marker) {
-                            return Ok(());
-                        }
-                    }
-                    Some(shell::ServerFrame::Status(_)) => {}
-                    Some(shell::ServerFrame::Error(error)) => bail!("shell error: {error}"),
-                    Some(shell::ServerFrame::Exit(code)) => bail!("shell exited: {code}"),
-                    None => bail!(
+                let mut buf = [0u8; 4096];
+                match stream.read(&mut buf).await? {
+                    0 => bail!(
                         "shell stream closed before {:?}; saw {:?}",
                         String::from_utf8_lossy(marker),
                         String::from_utf8_lossy(&seen)
                     ),
+                    n => {
+                        seen.extend_from_slice(&buf[..n]);
+                        if seen.windows(marker.len()).any(|window| window == marker) {
+                            return Ok(());
+                        }
+                    }
                 }
             }
         })
@@ -8954,16 +7468,11 @@ mod tests {
         trust_test_peer(&client_home, &client, server.id(), "server", server.addr()).await?;
 
         let state = client.state();
-        let socket = state
-            .dial_alpn(
-                "server",
-                shell::SHELL_PROTOCOL,
-                shell::SHELL_ALPN.to_vec(),
-                false,
-            )
-            .await?;
+        let socket = state.dial("server", "shell").await?;
         let mut shell_stream = UnixStream::connect(&socket).await?;
-        shell::write_client_stdin(&mut shell_stream, b"printf '%s-%s\n' recon up\n").await?;
+        shell_stream
+            .write_all(b"printf '%s-%s\n' recon up\n")
+            .await?;
         read_shell_marker(&mut shell_stream, b"recon-up").await?;
         assert_eq!(state.client_attaches.attached(), 1);
 
@@ -9025,18 +7534,11 @@ mod tests {
         trust_test_peer(&client_home, &client, server.id(), "server", server.addr()).await?;
 
         let state = client.state();
-        let socket = state
-            .dial_alpn(
-                "server",
-                shell::SHELL_PROTOCOL,
-                shell::SHELL_ALPN.to_vec(),
-                false,
-            )
-            .await?;
+        let socket = state.dial("server", "shell").await?;
         let shell_stream = UnixStream::connect(&socket).await?;
         let (mut read_half, mut write_half) = shell_stream.into_split();
 
-        shell::write_client_stdin(&mut write_half, b"printf '%s-%s\n' shell up\n").await?;
+        write_half.write_all(b"printf '%s-%s\n' shell up\n").await?;
         read_shell_marker(&mut read_half, b"shell-up").await?;
 
         // PROOF 1: a live bidirectional local client blocks the recycle.
@@ -9055,11 +7557,9 @@ mod tests {
 
         // Queue work whose output arrives AFTER the local input is finished, then
         // half-close: stop sending, keep reading.
-        shell::write_client_stdin(
-            &mut write_half,
-            b"sleep 1; printf '%s-%s\n' delayed output\n",
-        )
-        .await?;
+        write_half
+            .write_all(b"sleep 1; printf '%s-%s\n' delayed output\n")
+            .await?;
         write_half.shutdown().await?;
         drop(write_half);
 
@@ -9105,14 +7605,11 @@ mod tests {
         let mut seen = Vec::new();
         let read_result = tokio::time::timeout(Duration::from_secs(45), async {
             loop {
-                match shell::read_server_frame(&mut read_half).await {
-                    Ok(Some(shell::ServerFrame::Output(bytes))) => seen.extend_from_slice(&bytes),
-                    Ok(Some(shell::ServerFrame::Exit(_))) | Ok(None) => return Ok(()),
-                    Ok(Some(shell::ServerFrame::Status(_))) => {}
-                    Ok(Some(shell::ServerFrame::Error(error))) => {
-                        return Err(anyhow::anyhow!("shell error: {error}"));
-                    }
-                    Err(error) => return Err(error),
+                let mut buf = [0u8; 4096];
+                match read_half.read(&mut buf).await {
+                    Ok(0) => return Ok(()),
+                    Ok(n) => seen.extend_from_slice(&buf[..n]),
+                    Err(error) => return Err(anyhow::Error::from(error)),
                 }
                 if count_occurrences(&seen, b"delayed-output") > 0 {
                     // Keep draining briefly to catch a duplicate rather than
@@ -9416,20 +7913,11 @@ mod tests {
 
         // Session one: a resumable shell to the first peer.
         let state = client.state();
-        let shell_socket = state
-            .dial_alpn(
-                "shell-peer",
-                shell::SHELL_PROTOCOL,
-                shell::SHELL_ALPN.to_vec(),
-                false,
-            )
-            .await?;
+        let shell_socket = state.dial("shell-peer", "shell").await?;
         let mut shell_stream = UnixStream::connect(&shell_socket).await?;
-        shell::write_client_stdin(
-            &mut shell_stream,
-            b"MARK=session-one; printf '%s-%s\n' shell up\n",
-        )
-        .await?;
+        shell_stream
+            .write_all(b"MARK=session-one; printf '%s-%s\n' shell up\n")
+            .await?;
         read_shell_marker(&mut shell_stream, b"shell-up").await?;
 
         // Session two: a generic dial to a different peer, carrying raw bytes.
@@ -9509,7 +7997,9 @@ mod tests {
         );
 
         // Both sessions are the same sessions, not fresh replacements.
-        shell::write_client_stdin(&mut shell_stream, b"printf '%s-%s\n' $MARK alive\n").await?;
+        shell_stream
+            .write_all(b"printf '%s-%s\n' $MARK alive\n")
+            .await?;
         read_shell_marker(&mut shell_stream, b"session-one-alive").await?;
         dial.write_all(b"still-ok").await?;
         tokio::time::timeout(Duration::from_secs(20), dial.read_exact(&mut echoed)).await??;
@@ -9668,16 +8158,11 @@ mod tests {
         trust_test_peer(&client_home, &client, server.id(), "server", server.addr()).await?;
 
         let state = client.state();
-        let socket = state
-            .dial_alpn(
-                "server",
-                shell::SHELL_PROTOCOL,
-                shell::SHELL_ALPN.to_vec(),
-                false,
-            )
-            .await?;
+        let socket = state.dial("server", "shell").await?;
         let mut shell_stream = UnixStream::connect(&socket).await?;
-        shell::write_client_stdin(&mut shell_stream, b"printf '%s-%s\n' out bound\n").await?;
+        shell_stream
+            .write_all(b"printf '%s-%s\n' out bound\n")
+            .await?;
         read_shell_marker(&mut shell_stream, b"out-bound").await?;
 
         // POSITIVE CONTROL. Nothing is served here, so this is entirely the
@@ -9708,7 +8193,9 @@ mod tests {
         );
 
         // The shell is untouched by the refused recycle.
-        shell::write_client_stdin(&mut shell_stream, b"printf '%s-%s\n' still here\n").await?;
+        shell_stream
+            .write_all(b"printf '%s-%s\n' still here\n")
+            .await?;
         read_shell_marker(&mut shell_stream, b"still-here").await?;
 
         // NEGATIVE CONTROL. Drop the local end so the outbound session goes away,
@@ -10158,7 +8645,7 @@ mod tests {
             client.id(),
             Some("client".into()),
             Some(client.addr()),
-            Some(vec![KEPT.into()]),
+            Some(vec![format!("dial:{KEPT}")]),
         );
         assert!(peers.remove("outsider"));
         peers.save(&server_home)?;
@@ -10225,7 +8712,10 @@ mod tests {
         fs::write(server_home.peers_path(), "[[peers]\nnot toml")?;
         assert!(server_state.reload_peers().await.is_err());
         assert!(
-            server_state.may(&client.id(), KEPT).await.is_ok(),
+            server_state
+                .may(&client.id(), &format!("dial:{KEPT}"))
+                .await
+                .is_ok(),
             "a rejected file closed the book in force"
         );
         round_trip(&mut kept, b"three").await?;
@@ -10345,9 +8835,8 @@ mod tests {
         let ci_dir = tempfile::tempdir()?;
         let dev_home = FabricHome::new(dev_dir.path());
         let ci_home = FabricHome::new(ci_dir.path());
-        let exec_on = DaemonOptions::default;
-        let dev = FabricNode::start_with_daemon_options(dev_home.clone(), exec_on()).await?;
-        let ci = FabricNode::start_with_daemon_options(ci_home.clone(), exec_on()).await?;
+        let dev = start_shell_server(dev_home.clone()).await?;
+        let ci = start_shell_server(ci_home.clone()).await?;
         let outsider = Endpoint::bind(iroh::endpoint::presets::N0).await?;
 
         // The CI host grants the development host everything, as a CI host
@@ -10394,18 +8883,13 @@ mod tests {
         );
 
         // POSITIVE CONTROL: dev -> ci.
-        let socket = dev
-            .state()
-            .dial_alpn("ci", exec::EXEC_PROTOCOL, exec::EXEC_ALPN.to_vec(), false)
-            .await?;
+        let socket = dev.state().dial("ci", "shell").await?;
         let mut stream = UnixStream::connect(&socket).await?;
-        exec::write_client_argv(
-            &mut stream,
-            &["/bin/sh".into(), "-c".into(), "printf from-dev".into()],
+        let (stdout, exit) = tokio::time::timeout(
+            Duration::from_secs(30),
+            run_sh(&mut stream, "printf from-dev"),
         )
-        .await?;
-        let (stdout, exit) =
-            tokio::time::timeout(Duration::from_secs(30), collect_exec(&mut stream)).await??;
+        .await??;
         assert_eq!(stdout, b"from-dev");
         assert_eq!(
             exit, 0,
@@ -10416,22 +8900,13 @@ mod tests {
         // to it is now open and cached on both sides, which is the reverse
         // path a hostile host would use.
         let marker = dev_dir.path().join("ran-from-ci");
-        let socket = ci
-            .state()
-            .dial_alpn("dev", exec::EXEC_PROTOCOL, exec::EXEC_ALPN.to_vec(), false)
-            .await?;
+        let socket = ci.state().dial("dev", "shell").await?;
         let mut stream = UnixStream::connect(&socket).await?;
-        exec::write_client_argv(
-            &mut stream,
-            &[
-                "/bin/sh".into(),
-                "-c".into(),
-                format!("touch {}", marker.display()),
-            ],
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(60),
+            run_sh(&mut stream, &format!("touch {}", marker.display())),
         )
-        .await?;
-        let outcome =
-            tokio::time::timeout(Duration::from_secs(60), collect_exec(&mut stream)).await;
+        .await;
         assert!(
             !matches!(&outcome, Ok(Ok((_, 0)))),
             "a CI host's exec ran on a development host: {outcome:?}"
@@ -10440,7 +8915,7 @@ mod tests {
 
         // A CI host dialling in by itself, on each ALPN it could use. It is
         // not let in at all, so none of them gets as far as a stream.
-        for alpn in [exec::EXEC_ALPN, shell::SHELL_ALPN, mux::MUX_ALPN] {
+        for alpn in [b"shell".as_slice(), mux::MUX_ALPN] {
             match outsider.connect(dev.addr(), alpn).await {
                 Err(_) => {}
                 Ok(connection) => {
@@ -10616,10 +9091,6 @@ mod tests {
         for result in [
             state.ping("phone").await.map(|_| ()),
             state.dial("phone", "echo").await.map(|_| ()),
-            state
-                .open_stream("phone", BUILTIN_ECHO_ALPN)
-                .await
-                .map(|_| ()),
         ] {
             let error = result.err().context("an inbound-only peer was dialled")?;
             assert!(
@@ -10785,25 +9256,6 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn explicit_acl_names_match_every_builtin_gate_name() {
-        let dir = tempfile::tempdir().unwrap();
-        let services = services::builtin(&FabricHome::new(dir.path()));
-        let mapped = [
-            service_name_for_alpn(&services, shell::SHELL_ALPN),
-            service_name_for_alpn(&services, exec::EXEC_ALPN),
-            service_name_for_alpn(&services, BUILTIN_ECHO_ALPN),
-            service_name_for_alpn(&services, crate::services::send_file::SEND_FILE_ALPN),
-        ];
-        assert_eq!(mapped, ["shell", "exec", "echo", "send-file"]);
-        // Every protocol of every service answers to that service's word.
-        for name in services.names() {
-            for protocol in services.named(name).unwrap().protocols() {
-                assert_eq!(service_name_for_alpn(&services, protocol.alpn), name);
-            }
-        }
-    }
-
     /// Finding 9 of the 2026-08-29 review. When the OS network monitor stops,
     /// the rehome loop must PARK, not return. `serve()` runs every background
     /// loop in one `select!` and shuts the daemon down when the first one
@@ -10825,9 +9277,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let cancel = CancellationToken::new();
         let home = FabricHome::new(dir.path());
-        let services = services::builtin(&home);
-        let state =
-            DaemonState::new(home, cancel.clone(), DaemonOptions::default(), services).await?;
+        let state = DaemonState::new(home, cancel.clone(), DaemonOptions::default()).await?;
 
         let loop_task = tokio::spawn(run_rehome_updates(state.clone(), MonitorStopped));
 

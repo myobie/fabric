@@ -44,6 +44,10 @@ pub enum ControlRequest {
         /// Send the connecting peer's identity as a first line to the socket.
         #[serde(default)]
         peer_header: bool,
+        /// The plugin this socket serves, which makes the grants
+        /// `plugin:<protocol>[/<part>]` and the peer header mandatory.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plugin: Option<String>,
     },
     ExposeExec {
         protocol: String,
@@ -51,6 +55,9 @@ pub enum ControlRequest {
         max_children: usize,
         #[serde(default = "default_persist")]
         persist: bool,
+        /// The plugin this command serves.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plugin: Option<String>,
     },
     ExposeTcp {
         protocol: String,
@@ -85,11 +92,15 @@ pub enum ControlRequest {
         protocol: String,
         timeout_ms: u64,
     },
-    Shell {
+    /// Open a stream to `service` on `peer` and turn this control connection
+    /// into it. Answered with zero or more `waiting` lines while the peer is
+    /// away (for at most `wait_ms`), then `connected` and the raw stream, or an
+    /// `error` line. See docs/plugins.md.
+    Connect {
         peer: String,
-    },
-    Exec {
-        peer: String,
+        service: String,
+        #[serde(default)]
+        wait_ms: u64,
     },
     DropTunnelConnections,
     SetTunnelBlocked {
@@ -100,17 +111,6 @@ pub enum ControlRequest {
     },
     RecycleEndpoint,
     Restart,
-    /// Send one local file to a peer's inbox.
-    ///
-    /// Carries the PATH rather than the bytes. The daemon runs as the same user
-    /// and reads the file itself, so a large transfer never crosses the control
-    /// socket.
-    SendFile {
-        peer: String,
-        path: std::path::PathBuf,
-        /// The relative name it should land under in the peer's inbox.
-        name: String,
-    },
     Shutdown,
 }
 
@@ -177,12 +177,13 @@ pub enum ControlResponse {
     DialTcp {
         addr: String,
     },
-    Shell {
-        socket: PathBuf,
+    /// A `Connect` is still waiting for an away peer.
+    Waiting {
+        waited_ms: u64,
+        delay_ms: u64,
     },
-    Exec {
-        socket: PathBuf,
-    },
+    /// A `Connect` opened its stream; the connection now carries it.
+    Connected,
     Pong {
         peer: String,
         bytes: usize,
@@ -202,11 +203,6 @@ pub enum ControlResponse {
         /// answers the command classifies itself.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         code: Option<String>,
-    },
-    SentFile {
-        peer: String,
-        name: String,
-        bytes: u64,
     },
     Error {
         message: String,

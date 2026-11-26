@@ -139,7 +139,7 @@ async fn clean_one_request_sessions_are_not_counted_as_lost_transports() -> Resu
             "--addr-json",
             &client_addr,
             "--allow",
-            "short",
+            "dial:short",
         ],
     )?;
     fabric(
@@ -151,7 +151,7 @@ async fn clean_one_request_sessions_are_not_counted_as_lost_transports() -> Resu
             "--addr-json",
             &server_addr,
             "--allow",
-            "short",
+            "dial:short",
         ],
     )?;
 

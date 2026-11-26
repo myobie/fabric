@@ -243,11 +243,11 @@ mod tests {
     fn new_key_holds_accepts_and_writes_a_ticket_that_leads_here() {
         let (_dir, home) = home();
         let local = SecretKey::generate().public();
-        let key = new_key(&home, local, "fleet", allow(&["mcp"]), true).unwrap();
+        let key = new_key(&home, local, "fleet", allow(&["plugin:mcp"]), true).unwrap();
         assert_eq!(key.bootstrap, vec![local]);
         let book = PeerBook::load(&home).unwrap();
         let rule = book.trust().rule_for(&Subject::Key(key.id())).unwrap();
-        assert_eq!(rule.allow, vec!["mcp"]);
+        assert_eq!(rule.allow, vec!["plugin:mcp"]);
         assert_eq!(rule.name.as_deref(), Some("fleet"));
         let text = fs::read_to_string(home.peers_path()).unwrap();
         assert!(text.contains("[[trust]]"), "{text}");
@@ -263,7 +263,7 @@ mod tests {
         let (_a, first) = home();
         let (_b, second) = home();
         let local = SecretKey::generate().public();
-        let key = new_key(&first, local, "fleet", allow(&["mcp"]), true).unwrap();
+        let key = new_key(&first, local, "fleet", allow(&["plugin:mcp"]), true).unwrap();
         let ticket = ticket(&first, local, "fleet").unwrap();
 
         let imported = import_key(&second, &ticket, None).unwrap();
@@ -271,14 +271,19 @@ mod tests {
         assert_eq!(imported.bootstrap, vec![local]);
         assert!(PeerBook::load(&second).unwrap().trust().is_empty());
 
-        import_key(&second, &ticket, Some(allow(&["mcp", "smalltalk"]))).unwrap();
+        import_key(
+            &second,
+            &ticket,
+            Some(allow(&["plugin:mcp", "plugin:smalltalk"])),
+        )
+        .unwrap();
         let rule = PeerBook::load(&second)
             .unwrap()
             .trust()
             .rule_for(&Subject::Key(key.id()))
             .cloned()
             .unwrap();
-        assert_eq!(rule.allow, vec!["mcp", "smalltalk"]);
+        assert_eq!(rule.allow, vec!["plugin:mcp", "plugin:smalltalk"]);
     }
 
     #[test]
@@ -291,7 +296,7 @@ mod tests {
             &home,
             "cloud",
             RuleOptions {
-                allow: vec!["smalltalk".into()],
+                allow: vec!["plugin:smalltalk".into()],
                 ephemeral_after: Some("24h".into()),
                 expires: Some("30d".into()),
                 max_members: Some(5),
@@ -339,7 +344,7 @@ mod tests {
         new_key(&home, local, "cloud", allow(&[]), false).unwrap();
         let before = HeldKey::from_ticket(&ticket(&home, local, "cloud").unwrap()).unwrap();
         assert!(before.bootstrap.is_empty());
-        add_rule(&home, "cloud", allow(&["smalltalk"])).unwrap();
+        add_rule(&home, "cloud", allow(&["plugin:smalltalk"])).unwrap();
         let after = HeldKey::from_ticket(&ticket(&home, local, "cloud").unwrap()).unwrap();
         assert_eq!(after.bootstrap, vec![local]);
     }

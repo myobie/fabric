@@ -1,5 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ffi::OsString,
     fs::{self, OpenOptions},
     path::PathBuf,
     process::{Command as ProcessCommand, Stdio},
@@ -100,11 +101,12 @@ enum Commands {
         /// Optional EndpointAddr JSON hint for deterministic local/direct dialing.
         #[arg(long = "addr-json")]
         addr_json: Option<String>,
-        /// Restrict this peer to these services, by the name a person types:
-        /// shell, exec, echo, send-file, or any protocol you expose such as web.
+        /// What this peer may use: echo (the built-in ping), dial:NAME (a
+        /// service exposed with `fabric expose`), plugin:NAME (a whole plugin
+        /// instance) or plugin:NAME/PART (one part of it).
         ///
         /// Anything unlisted is refused, INCLUDING a service you expose later.
-        /// Omit the flag to grant no services.
+        /// Omit the flag to grant nothing.
         ///
         /// A service is a name, not a port. The port belongs to whoever runs
         /// `fabric expose` and never crosses the wire.
@@ -131,19 +133,6 @@ enum Commands {
     },
     /// Remove a trusted peer by NodeID or name.
     Remove { peer: String },
-    /// Send one file to a peer's inbox. One shot, one direction, no deletes.
-    SendFile {
-        /// The peer's name or NodeID.
-        peer: String,
-        /// The local file to send.
-        path: PathBuf,
-        /// What to call it in the peer's inbox. Defaults to the file's own name.
-        ///
-        /// A relative path only. Everything lands under the receiving machine's
-        /// inbox for this peer, so a sender cannot choose where files go.
-        #[arg(long)]
-        r#as: Option<String>,
-    },
     /// Start the local fabric daemon.
     Up {
         /// Hold the admission key in this ticket (as `fabric trust key import`
@@ -202,6 +191,12 @@ enum Commands {
         /// Do not write this exposure to config.toml.
         #[arg(long)]
         ephemeral: bool,
+        /// This exposure is an instance of a plugin (`shell` for
+        /// `fabric-shell`): its grants are `plugin:NAME[/PART]`, and the
+        /// plugin is told the peer and its granted parts. `fabric plugin add`
+        /// is the shorter way to say this.
+        #[arg(long, conflicts_with = "tcp")]
+        plugin: Option<String>,
         /// With --socket: write one line `{"peer":"<NodeID>","name":"<local name>"}`
         /// to the service before any of the peer's own bytes, so the service can
         /// attribute the stream. Authorization stays with the peer's grant.
@@ -232,10 +227,24 @@ enum Commands {
     Undial { peer: String, protocol: String },
     /// Connect this process's stdin and stdout to SERVICE on PEER.
     ///
-    /// For stdio programs such as MCP clients: list
-    /// `fabric connect <peer> <service>` as the server command, where the
-    /// peer runs `fabric expose <service> --exec -- <stdio MCP server>`.
-    Connect { peer: String, service: String },
+    /// For stdio programs: the peer runs
+    /// `fabric expose <service> --exec -- <stdio program>`. A refusal, a
+    /// service the peer does not expose, or a peer that stays unreachable is
+    /// reported on stderr with its code, and the exit status says which
+    /// (docs/errors.md).
+    Connect {
+        peer: String,
+        service: String,
+        /// Seconds to wait for a peer that is away before giving up.
+        #[arg(long, default_value = "10")]
+        wait: f64,
+    },
+    /// Plugins: separate programs, `fabric-<name>`, that serve a service and
+    /// are reached as `fabric <name> …`. See docs/plugins.md.
+    Plugin {
+        #[command(subcommand)]
+        command: PluginCommands,
+    },
     /// Stream cached peer transitions as newline JSON; performs no network probes.
     PeerEvents {
         #[arg(long)]
@@ -273,18 +282,6 @@ enum Commands {
         /// Caller deadline in seconds.
         #[arg(long, default_value = "3")]
         timeout: f64,
-    },
-    /// Open an interactive remote shell on a trusted peer.
-    Shell { peer: String },
-    /// Run a command on a trusted peer non-interactively: stream its stdout and
-    /// stderr back and exit with the remote command's exit code. The scriptable
-    /// counterpart to `shell`, e.g. `fabric exec vps -- ls -la`.
-    Exec {
-        /// The trusted peer to run the command on.
-        peer: String,
-        /// The command and its arguments (put `--` before it to end fabric's flags).
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
-        cmd: Vec<String>,
     },
     /// Install or remove fabric as a user-managed OS service.
     Service {
@@ -379,18 +376,53 @@ enum Commands {
     /// Internal restart worker.
     #[command(hide = true)]
     RestartHelper,
+    /// Anything else runs the plugin `fabric-<name>` from PATH, git style.
+    #[command(external_subcommand)]
+    External(Vec<OsString>),
+}
+
+#[derive(Debug, Subcommand)]
+enum PluginCommands {
+    /// Serve PLUGIN on this machine as service NAME (default: the plugin's
+    /// own name). Started once per stream as `fabric-<plugin> serve ARGS…`,
+    /// or with --socket, forwarded to the plugin's own server on a Unix
+    /// socket. Written to config.toml unless --ephemeral. Grant it with
+    /// `--allow plugin:NAME` or `plugin:NAME/PART`.
+    Add {
+        plugin: String,
+        #[arg(long)]
+        name: Option<String>,
+        /// The plugin runs its own server on this Unix socket.
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        /// At most this many streams served at once.
+        #[arg(long, conflicts_with = "socket")]
+        max_children: Option<usize>,
+        #[arg(long)]
+        ephemeral: bool,
+        /// Arguments for `fabric-<plugin> serve`, after `--`.
+        #[arg(last = true)]
+        args: Vec<String>,
+    },
+    /// Stop serving the plugin instance NAME.
+    Rm { name: String },
+    /// List plugin instances in config.toml.
+    List,
+    /// List the parts of plugin instance NAME (or of plugin NAME), the
+    /// things `plugin:NAME/PART` grants name.
+    Parts { name: String },
 }
 
 /// Grants and limits for a `[[trust]]` rule, shared by every command that
 /// writes one.
 #[derive(Debug, clap::Args, Default)]
 struct RuleArgs {
-    /// Services the subject may use, by name (shell, exec, echo, mcp,
-    /// smalltalk, or any exposed protocol). Anything unlisted is refused.
+    /// What the subject may use: echo, dial:NAME, plugin:NAME or
+    /// plugin:NAME/PART. Anything unlisted is refused.
     #[arg(long, value_delimiter = ',')]
     allow: Vec<String>,
-    /// Services the subject may never use; "*" means every service. Wins over
-    /// any grant.
+    /// The same forms, never usable; "*" means everything. Wins over any
+    /// grant.
     #[arg(long, value_delimiter = ',')]
     deny: Vec<String>,
     /// A label for people.
@@ -816,6 +848,10 @@ async fn run(cli: Cli) -> Result<()> {
                     let addr = parse_addr_json(addr_json.as_deref(), id)?;
                     let mut book = PeerBook::load(&home)?;
                     if let Some(allow) = &allow {
+                        for grant in allow {
+                            fabric::trust::GrantName::parse(grant)
+                                .map_err(|error| invalid_argument(format!("{error:#}")))?;
+                        }
                         book.refuse_grants_for_dial_only(&id.to_string(), allow)?;
                         if let Some(name) = &name {
                             book.refuse_grants_for_dial_only(name, allow)?;
@@ -836,32 +872,6 @@ async fn run(cli: Cli) -> Result<()> {
                     }
                     book.save(&home)?;
                     let _ = send_control(&home, ControlRequest::ReloadPeers).await;
-                }
-                Commands::SendFile { peer, path, r#as } => {
-                    let name = match r#as {
-                        Some(name) => name,
-                        None => path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .map(str::to_string)
-                            .context("that path has no file name; pass --as")?,
-                    };
-                    match send_control(&home, ControlRequest::SendFile { peer, path, name }).await?
-                    {
-                        ControlResponse::SentFile { peer, name, bytes } if json => {
-                            print_json(&ok_json([
-                                ("peer", peer.into()),
-                                ("name", name.into()),
-                                ("bytes", bytes.into()),
-                            ]))?;
-                        }
-                        ControlResponse::SentFile { peer, name, bytes } => {
-                            println!("sent\t{bytes} bytes");
-                            println!("to\t{peer}");
-                            println!("as\t{name}");
-                        }
-                        other => bail!("unexpected response: {other:?}"),
-                    }
                 }
                 Commands::Remove { peer } => {
                     let mut book = PeerBook::load(&home)?;
@@ -962,10 +972,12 @@ async fn run(cli: Cli) -> Result<()> {
                     exec,
                     max_children,
                     ephemeral,
+                    plugin,
                     peer_header,
                     command,
                 } => {
                     let exposed_protocol = protocol.clone();
+                    let grant = plugin_grant_name(&protocol, plugin.as_deref());
                     let request = expose_request(
                         protocol,
                         socket,
@@ -975,10 +987,10 @@ async fn run(cli: Cli) -> Result<()> {
                         ephemeral,
                         peer_header,
                         command,
+                        plugin,
                     )?;
                     send_control(&home, request).await?;
-                    if let Err(error) = warn_if_no_trusted_peer_can_reach(&home, &exposed_protocol)
-                    {
+                    if let Err(error) = warn_if_no_trusted_peer_can_reach(&home, &grant) {
                         eprintln!(
                             "fabric: exposure succeeded, but its peer permissions could not be checked: {error:#}"
                         );
@@ -1047,21 +1059,24 @@ async fn run(cli: Cli) -> Result<()> {
                         }
                     }
                 }
-                Commands::Connect { peer, service } => {
-                    let socket = match send_control(
-                        &home,
-                        ControlRequest::Dial {
-                            peer,
-                            protocol: service,
-                            options: DialOptions::default(),
-                        },
-                    )
-                    .await?
-                    {
-                        ControlResponse::Dial { socket } => socket,
-                        response => bail!("unexpected daemon response: {response:?}"),
+                Commands::Connect {
+                    peer,
+                    service,
+                    wait,
+                } => {
+                    let wait = Duration::try_from_secs_f64(wait).map_err(|_| {
+                        invalid_argument("--wait must be a number of seconds".into())
+                    })?;
+                    let stream = connect_stream(&home, &peer, &service, wait).await?;
+                    bridge_stdio(stream).await?;
+                }
+                Commands::Plugin { command } => run_plugin_command(&home, command, json).await?,
+                Commands::External(args) => {
+                    let Some((name, rest)) = args.split_first() else {
+                        bail!("no command given");
                     };
-                    run_debug_unix_cat(socket).await?;
+                    let name = name.to_string_lossy().into_owned();
+                    fabric::plugin::exec(&home, &name, rest, json)?;
                 }
                 Commands::Undial { peer, protocol } => {
                     send_control(&home, ControlRequest::Undial { peer, protocol }).await?;
@@ -1235,28 +1250,6 @@ async fn run(cli: Cli) -> Result<()> {
                         }
                     }
                 }
-                Commands::Shell { peer } => {
-                    let socket = request_shell_socket(&home, &peer).await?;
-                    let (home_ref, peer_ref) = (&home, peer.as_str());
-                    let code =
-                        fabric::services::shell::client::run_client(&peer, socket, move || {
-                            request_shell_socket(home_ref, peer_ref)
-                        })
-                        .await?;
-                    std::process::exit(code);
-                }
-                Commands::Exec { peer, cmd } => {
-                    let socket =
-                        match send_control(&home, ControlRequest::Exec { peer: peer.clone() })
-                            .await?
-                        {
-                            ControlResponse::Exec { socket } => socket,
-                            response => bail!("unexpected daemon response: {response:?}"),
-                        };
-                    let stream = tokio::net::UnixStream::connect(&socket).await?;
-                    let code = fabric::services::exec::run_client(stream, &peer, &cmd).await?;
-                    std::process::exit(code);
-                }
                 Commands::Service { command } => match command {
                     ServiceCommands::Install {
                         memory_max_mb,
@@ -1408,6 +1401,7 @@ fn expose_request(
     ephemeral: bool,
     peer_header: bool,
     command: Vec<String>,
+    plugin: Option<String>,
 ) -> Result<ControlRequest> {
     let persist = !ephemeral;
     if exec {
@@ -1427,6 +1421,7 @@ fn expose_request(
             argv: command,
             max_children,
             persist,
+            plugin,
         });
     }
 
@@ -1457,7 +1452,207 @@ fn expose_request(
         socket,
         persist,
         peer_header,
+        plugin,
     })
+}
+
+/// The `[[trust]]` grant word for exposure `protocol`.
+fn plugin_grant_name(protocol: &str, plugin: Option<&str>) -> String {
+    match plugin {
+        Some(_) => format!("plugin:{protocol}"),
+        None => format!("dial:{protocol}"),
+    }
+}
+
+/// Open a stream to `service` on `peer` through the daemon, as plugins do.
+async fn connect_stream(
+    home: &FabricHome,
+    peer: &str,
+    service: &str,
+    wait: Duration,
+) -> Result<tokio::net::UnixStream> {
+    let socket = home.control_socket_path();
+    let peer_name = peer.to_string();
+    let result = fabric_plugin::connect_at(&socket, peer, service, wait, |waiting| {
+        eprintln!(
+            "fabric: waiting for {peer_name:?} ({}s so far)",
+            waiting.waited.as_secs()
+        );
+    })
+    .await;
+    result.map_err(|error| {
+        let code = error.code.parse().unwrap_or(ErrorCode::Internal);
+        anyhow::Error::from(
+            FabricError::new(code, error.message)
+                .peer(peer)
+                .service(service),
+        )
+    })
+}
+
+/// Join this process's stdin and stdout to `stream` until both directions end.
+async fn bridge_stdio(stream: tokio::net::UnixStream) -> Result<()> {
+    let (mut read, mut write) = stream.into_split();
+    let to_socket = async {
+        let mut stdin = tokio::io::stdin();
+        tokio::io::copy(&mut stdin, &mut write).await?;
+        write.shutdown().await?;
+        Ok::<(), anyhow::Error>(())
+    };
+    let to_stdout = async {
+        let mut stdout = tokio::io::stdout();
+        tokio::io::copy(&mut read, &mut stdout).await?;
+        stdout.flush().await?;
+        Ok::<(), anyhow::Error>(())
+    };
+    tokio::try_join!(to_socket, to_stdout)?;
+    Ok(())
+}
+
+async fn run_plugin_command(home: &FabricHome, command: PluginCommands, json: bool) -> Result<()> {
+    match command {
+        PluginCommands::Add {
+            plugin,
+            name,
+            socket,
+            max_children,
+            ephemeral,
+            args,
+        } => {
+            let name = name.unwrap_or_else(|| plugin.clone());
+            let request = match socket {
+                Some(socket) => {
+                    if !args.is_empty() {
+                        return Err(invalid_argument(
+                            "serve arguments go to the plugin's own server when it runs on --socket"
+                                .into(),
+                        ));
+                    }
+                    ControlRequest::Expose {
+                        protocol: name.clone(),
+                        socket,
+                        persist: !ephemeral,
+                        peer_header: true,
+                        plugin: Some(plugin.clone()),
+                    }
+                }
+                None => {
+                    if fabric::plugin::find(&plugin).is_none() {
+                        eprintln!(
+                            "fabric: warning: {} is not on PATH here yet; streams will fail until it is",
+                            fabric::plugin::program(&plugin)
+                        );
+                    }
+                    let mut argv = vec![fabric::plugin::program(&plugin), "serve".to_string()];
+                    argv.extend(args);
+                    ControlRequest::ExposeExec {
+                        protocol: name.clone(),
+                        argv,
+                        max_children: max_children.unwrap_or(DEFAULT_EXEC_MAX_CHILDREN),
+                        persist: !ephemeral,
+                        plugin: Some(plugin.clone()),
+                    }
+                }
+            };
+            send_control(home, request).await?;
+            if let Err(error) = warn_if_no_trusted_peer_can_reach(home, &format!("plugin:{name}")) {
+                eprintln!("fabric: could not check peer permissions: {error:#}");
+            }
+            if json {
+                print_json(&ok_json([("name", name.into()), ("plugin", plugin.into())]))?;
+            } else {
+                println!(
+                    "serving plugin {plugin:?} as {name:?}; grant it with --allow plugin:{name}"
+                );
+            }
+        }
+        PluginCommands::Rm { name } => {
+            send_control(
+                home,
+                ControlRequest::Unexpose {
+                    protocol: name.clone(),
+                },
+            )
+            .await?;
+            if json {
+                print_json(&ok_json([("name", name.into())]))?;
+            } else {
+                println!("removed {name:?}");
+            }
+        }
+        PluginCommands::List => {
+            let config = fabric::config::FabricConfig::load(home)?;
+            let instances: Vec<_> = config
+                .exposes()
+                .iter()
+                .filter_map(|expose| {
+                    expose
+                        .plugin
+                        .as_ref()
+                        .map(|plugin| (expose.protocol.clone(), plugin.clone()))
+                })
+                .collect();
+            if json {
+                let list: Vec<_> = instances
+                    .iter()
+                    .map(|(name, plugin)| serde_json::json!({"name": name, "plugin": plugin}))
+                    .collect();
+                print_json(&serde_json::json!({ "plugins": list }))?;
+            } else if instances.is_empty() {
+                println!("no plugins served here");
+            } else {
+                for (name, plugin) in instances {
+                    println!("{name}\t{}", fabric::plugin::program(&plugin));
+                }
+            }
+        }
+        PluginCommands::Parts { name } => {
+            let config = fabric::config::FabricConfig::load(home)?;
+            let instance = config
+                .exposes()
+                .iter()
+                .find(|expose| expose.protocol == name);
+            let (plugin, serve_args) = match instance {
+                Some(expose) => {
+                    let plugin = expose.plugin.clone().ok_or_else(|| {
+                        invalid_argument(format!(
+                            "{name:?} is a plain exposure, granted whole as dial:{name}; it has no parts"
+                        ))
+                    })?;
+                    let args = match &expose.target {
+                        fabric::config::PersistedExposeTarget::Exec { argv, .. } => {
+                            argv.iter().skip(2).cloned().collect()
+                        }
+                        _ => Vec::new(),
+                    };
+                    (plugin, args)
+                }
+                None => (name.clone(), Vec::new()),
+            };
+            let program = fabric::plugin::find(&plugin)
+                .with_context(|| format!("{} is not on PATH", fabric::plugin::program(&plugin)))?;
+            let mut command = ProcessCommand::new(program);
+            command
+                .arg("parts")
+                .env("PATH", fabric::plugin::path_env())
+                .env(fabric_plugin::ENV_SERVICE, &name)
+                .env(fabric_plugin::ENV_HOME, home.root());
+            if json {
+                command.arg("--json");
+            }
+            if !serve_args.is_empty() {
+                command.arg("--").args(&serve_args);
+            }
+            let status = command.status()?;
+            if !status.success() {
+                bail!(
+                    "{} parts failed with {status}",
+                    fabric::plugin::program(&plugin)
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1476,7 +1671,6 @@ mod json_flag_tests {
             &["fabric", "peers", "--json"],
             &["fabric", "probe", "box", "web", "--json"],
             &["fabric", "dial", "box", "web", "--json"],
-            &["fabric", "exec", "--json", "box", "--", "ls"],
         ] {
             let cli = Cli::try_parse_from(args).unwrap_or_else(|error| panic!("{args:?}: {error}"));
             assert!(cli.json, "{args:?}");
@@ -1516,13 +1710,13 @@ mod json_flag_tests {
     }
 
     #[test]
-    fn json_after_an_exec_command_belongs_to_the_command() {
+    fn json_after_a_plugin_command_belongs_to_the_plugin() {
         let cli = Cli::try_parse_from(["fabric", "exec", "box", "--", "tool", "--json"]).unwrap();
         assert!(!cli.json);
-        let Some(Commands::Exec { cmd, .. }) = cli.command else {
-            panic!("not exec");
+        let Some(Commands::External(args)) = cli.command else {
+            panic!("not a plugin command");
         };
-        assert_eq!(cmd, ["tool", "--json"]);
+        assert_eq!(args, ["exec", "box", "--", "tool", "--json"]);
     }
 
     #[test]
@@ -1608,18 +1802,23 @@ mod permission_helpers_tests {
                     .collect(),
             ),
         );
-        book.add_with_allow(second, Some("vps".into()), None, Some(vec!["exec".into()]));
+        book.add_with_allow(
+            second,
+            Some("vps".into()),
+            None,
+            Some(vec!["plugin:exec".into()]),
+        );
         book
     }
 
     #[test]
     fn a_new_exposure_warns_only_when_every_peer_is_denied() {
         assert_eq!(
-            peers_needing_new_service(&peer_book(&[]), "web"),
+            peers_needing_new_service(&peer_book(&[]), "dial:web"),
             Some(vec!["desktop".into(), "vps".into()])
         );
         assert_eq!(
-            peers_needing_new_service(&peer_book(&["web"]), "web"),
+            peers_needing_new_service(&peer_book(&["dial:web"]), "dial:web"),
             None,
             "one peer can reach the exposure, so the warning would be false"
         );
@@ -3205,20 +3404,6 @@ struct SocketFileGuard(PathBuf);
 impl Drop for SocketFileGuard {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
-    }
-}
-
-async fn request_shell_socket(home: &FabricHome, peer: &str) -> Result<PathBuf> {
-    match send_control(
-        home,
-        ControlRequest::Shell {
-            peer: peer.to_string(),
-        },
-    )
-    .await?
-    {
-        ControlResponse::Shell { socket } => Ok(socket),
-        response => bail!("unexpected daemon response: {response:?}"),
     }
 }
 

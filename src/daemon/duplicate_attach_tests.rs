@@ -59,7 +59,7 @@ async fn forced_ready_replacement(reverse_traffic: bool, interrupted_resume: boo
         client.id(),
         Some("client".into()),
         Some(client.addr()),
-        Some(vec!["work/0".into()]),
+        Some(vec!["dial:work/0".into()]),
     );
     book.save(&server_home)?;
     server.state().reload_peers().await?;

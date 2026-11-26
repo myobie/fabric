@@ -1,3 +1,8 @@
+//! `fabric shell` and `fabric exec` through their plugins: the terminal, exit
+//! codes, signals, daemon restarts on either side, and refusals.
+
+mod support;
+
 use std::{
     fs,
     io::Write,
@@ -21,12 +26,61 @@ fn fabric_bin() -> &'static str {
     env!("CARGO_BIN_EXE_fabric")
 }
 
+/// `PATH` with the built plugins first, as every harness node gets.
+fn plugin_path() -> std::ffi::OsString {
+    let mut path = std::ffi::OsString::from(support::mesh::bin_dir());
+    if let Some(existing) = std::env::var_os("PATH") {
+        path.push(":");
+        path.push(existing);
+    }
+    path
+}
+
+/// The shell and exec plugins in `home`'s config.toml, by absolute path, so
+/// an in-process daemon and a daemon process both find them.
+fn serve_plugins(home: &FabricHome) -> Result<()> {
+    support::mesh::ensure_plugins_built()?;
+    fs::create_dir_all(home.root())?;
+    let bin = support::mesh::bin_dir();
+    let mut config = String::new();
+    for plugin in ["shell", "exec"] {
+        config.push_str(&format!(
+            "[[exposes]]\nprotocol = \"{plugin}\"\nplugin = \"{plugin}\"\ntype = \"exec\"\nargv = [{:?}, \"serve\"]\n\n",
+            bin.join(format!("fabric-{plugin}")).display().to_string()
+        ));
+    }
+    fs::write(home.root().join("config.toml"), config)?;
+    Ok(())
+}
+
+/// Two harness nodes: node 0 serves the shell plugin, node 1 is a client it
+/// trusts with `plugin:shell`.
+async fn shell_mesh() -> Result<support::mesh::Mesh> {
+    let mesh = support::mesh::Mesh::start(2).await?;
+    let (server, client) = (mesh.node(0), mesh.node(1));
+    server.ok(&["plugin", "add", "shell"]).await?;
+    mesh.trust(server, client, &["plugin:shell"]).await?;
+    mesh.trust(client, server, &[]).await?;
+    Ok(mesh)
+}
+
+/// A node serving the shell and exec plugins.
 async fn start_shell_server(home: FabricHome) -> Result<FabricNode> {
+    serve_plugins(&home)?;
     FabricNode::start(home).await
+}
+
+/// The `[[trust]]` word for the names these tests grant.
+fn grant(service: &str) -> String {
+    match service {
+        "shell" | "exec" => format!("plugin:{service}"),
+        other => other.to_string(),
+    }
 }
 
 fn run_shell(home: &FabricHome, peer: &str, input: &str) -> Result<Output> {
     let mut child = Command::new(fabric_bin())
+        .env("PATH", plugin_path())
         .arg("--home")
         .arg(home.root())
         .arg("shell")
@@ -72,6 +126,7 @@ async fn resumable_shell_one_survives_transport_drop() -> Result<()> {
     .await?;
 
     let mut shell_child = tokio::process::Command::new(fabric_bin())
+        .env("PATH", plugin_path())
         .arg("--home")
         .arg(client_home.root())
         .arg("shell")
@@ -117,72 +172,22 @@ async fn resumable_shell_one_survives_transport_drop() -> Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn shell_starts_a_new_session_after_the_remote_daemon_restarts() -> Result<()> {
-    // The daily-use question behind issue #21: a laptop sleeps longer than the
-    // 15 minute detached TTL, or the remote daemon restarts, and the client
-    // wakes up to a server that has no memory of its session. The PTY cannot
-    // survive either event: the session store is in memory and the shell is a
-    // child of the process that went away.
-    //
-    // What used to happen is pinned by history: the client reported that the
-    // session could not resume and exited 1, and a person retyped the command.
-    // This test asks for the command to stay up instead. The loss is still
-    // reported, the refused resume is still never turned into a silent
-    // replacement, and then a NEW shell is started and announced, in the same
-    // terminal, so the person is back at a prompt without retyping anything.
-    //
-    // Expiry has to be forced deterministically, or this proves nothing, and
-    // two obvious ways do not work. Dropping the tunnel and reaping shortly
-    // after does not: `debug block-tunnels` is only consulted on the generic
-    // exposure accept path, not on the builtin resumable-shell one, so the
-    // client reattaches inside the gap and the reap skips a session that still
-    // has an attach. SIGSTOP on the `fabric shell` process does not either: the
-    // tunnel client lives in the local daemon, not in the CLI, so freezing the
-    // CLI leaves the daemon reconnecting and resuming on its own.
-    //
-    // Restarting the server daemon is deterministic and needs no timing. The
-    // restarted daemon cannot know any session id, which is the same rejection
-    // an expired session produces and the same thing a laptop finds after
-    // sleeping past the TTL.
-    let server_dir = TempDir::new()?;
-    let client_dir = TempDir::new()?;
-    let server_home = FabricHome::new(server_dir.path());
-    let client_home = FabricHome::new(client_dir.path());
-    let server = start_shell_server(server_home.clone()).await?;
-    let client = FabricNode::start(client_home.clone()).await?;
-    trust_peer(
-        &server_home,
-        &server,
-        client.id(),
-        Some("client"),
-        Some(client.addr()),
-    )
-    .await?;
-    trust_peer(
-        &client_home,
-        &client,
-        server.id(),
-        Some("server"),
-        Some(server.addr()),
-    )
-    .await?;
-
-    let mut shell_child = tokio::process::Command::new(fabric_bin())
-        .arg("--home")
-        .arg(client_home.root())
-        .arg("shell")
-        .arg("server")
+    // A laptop sleeps past the detached TTL, or the remote daemon restarts,
+    // and the client wakes to a server with no memory of its session. The PTY
+    // cannot survive either: the shell belonged to the server's session. The
+    // client says the session ended and starts a new shell in the same
+    // terminal, rather than exiting and making a person retype the command.
+    let mesh = shell_mesh().await?;
+    let (server, client) = (mesh.node(0), mesh.node(1));
+    let mut shell_child = client
+        .command(&["shell", &server.name])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        // Reap the child on any abnormal exit. A panicking assertion unwinds
-        // past the explicit kill, and a leaked `fabric shell` would keep a
-        // tunnel session alive on the server for the rest of the run.
-        .kill_on_drop(true)
         .spawn()
-        .context("failed to spawn resumable fabric shell")?;
+        .context("failed to spawn fabric shell")?;
     let mut stdin = shell_child.stdin.take().context("shell stdin missing")?;
     let mut stdout = shell_child.stdout.take().context("shell stdout missing")?;
     let mut stderr = shell_child.stderr.take().context("shell stderr missing")?;
@@ -193,38 +198,10 @@ async fn shell_starts_a_new_session_after_the_remote_daemon_restarts() -> Result
         .await?;
     read_until_marker(&mut stdout, b"before-restart").await?;
 
-    // Lose the session for real: the restarted daemon keeps its identity and
-    // its allow-list, and has no memory of any session.
     let restarted_at = Instant::now();
-    server.shutdown().await?;
-    let server = start_shell_server(server_home.clone()).await?;
-    trust_peer(
-        &client_home,
-        &client,
-        server.id(),
-        Some("server"),
-        Some(server.addr()),
-    )
-    .await?;
+    server.restart().await?;
 
-    // The loss is reported and the resume is refused: a resume cannot
-    // legitimately succeed against a daemon that just lost its session store,
-    // so seeing one means the test measured the wrong thing.
     let mut seen = Vec::new();
-    read_more_until_marker(&mut stderr, &mut seen, b"remote shell could not resume").await?;
-    let reported = String::from_utf8_lossy(&seen).into_owned();
-    assert!(
-        !reported.contains("session resumed"),
-        "session was not actually lost; the client resumed it:\n{reported}"
-    );
-    assert!(
-        reported.contains("expired"),
-        "the refusal did not name the expired session:\n{reported}"
-    );
-
-    // Then the command stays up and says what it is doing. The stderr pipe
-    // closing here is the old behaviour: the client exited instead. The three
-    // notices can arrive in one read, so each search covers everything seen.
     read_more_until_marker(&mut stderr, &mut seen, b"starting a new shell")
         .await
         .context("client did not announce a replacement shell")?;
@@ -232,11 +209,13 @@ async fn shell_starts_a_new_session_after_the_remote_daemon_restarts() -> Result
         .await
         .context("client did not announce the replacement shell as ready")?;
     let restart_to_ready = restarted_at.elapsed();
+    assert!(
+        !String::from_utf8_lossy(&seen).contains("session resumed"),
+        "session was not actually lost:\n{}",
+        String::from_utf8_lossy(&seen)
+    );
 
-    // The replacement is a fresh PTY: the marker set before the restart is not
-    // there. Typing only after "is ready" is what a person does too, since
-    // input typed while disconnected is discarded rather than replayed into a
-    // shell with a different working directory and history.
+    // The replacement is a fresh PTY: the marker set before the restart is gone.
     stdin
         .write_all(b"printf 'fresh-%s\n' \"${MARK:-pty}\"; exit 0\n")
         .await?;
@@ -244,7 +223,6 @@ async fn shell_starts_a_new_session_after_the_remote_daemon_restarts() -> Result
         .await
         .context("the replacement shell did not answer as a fresh PTY")?;
     drop(stdin);
-
     let status = tokio::time::timeout(Duration::from_secs(30), shell_child.wait())
         .await
         .context("replacement shell did not exit")??;
@@ -257,56 +235,24 @@ async fn shell_starts_a_new_session_after_the_remote_daemon_restarts() -> Result
         "MEASURE restart_to_replacement_ready_ms={}",
         restart_to_ready.as_millis()
     );
-
-    client.shutdown().await?;
-    server.shutdown().await?;
     Ok(())
 }
 
-#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn shell_waits_for_its_own_daemon_to_restart_and_starts_a_new_session() -> Result<()> {
-    // The other daemon that can go away is the client's own. Its restart
-    // closes the local socket the CLI holds with no exit status, and for a
-    // moment there is nobody to ask for a replacement: the control socket is
-    // gone too. The CLI has to keep asking, once a second, until the daemon is
-    // back, and then start a new shell exactly as it does after a remote
-    // restart. The server still holds the old session detached; that is the
-    // server's business and expires on its own.
-    let server_dir = TempDir::new()?;
-    let client_dir = TempDir::new()?;
-    let server_home = FabricHome::new(server_dir.path());
-    let client_home = FabricHome::new(client_dir.path());
-    let server = start_shell_server(server_home.clone()).await?;
-    let client = FabricNode::start(client_home.clone()).await?;
-    trust_peer(
-        &server_home,
-        &server,
-        client.id(),
-        Some("client"),
-        Some(client.addr()),
-    )
-    .await?;
-    trust_peer(
-        &client_home,
-        &client,
-        server.id(),
-        Some("server"),
-        Some(server.addr()),
-    )
-    .await?;
-
-    let mut shell_child = tokio::process::Command::new(fabric_bin())
-        .arg("--home")
-        .arg(client_home.root())
-        .arg("shell")
-        .arg("server")
+    // The other daemon that can go away is the client's own. Its restart ends
+    // the stream with no exit status, and for a moment there is nobody to ask
+    // for a replacement. The CLI keeps asking, once a second, until the daemon
+    // is back, and then starts a new shell as it does after a remote restart.
+    let mesh = shell_mesh().await?;
+    let (server, client) = (mesh.node(0), mesh.node(1));
+    let mut shell_child = client
+        .command(&["shell", &server.name])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
         .spawn()
-        .context("failed to spawn resumable fabric shell")?;
+        .context("failed to spawn fabric shell")?;
     let mut stdin = shell_child.stdin.take().context("shell stdin missing")?;
     let mut stdout = shell_child.stdout.take().context("shell stdout missing")?;
     let mut stderr = shell_child.stderr.take().context("shell stderr missing")?;
@@ -316,36 +262,14 @@ async fn shell_waits_for_its_own_daemon_to_restart_and_starts_a_new_session() ->
         .await?;
     read_until_marker(&mut stdout, b"before-local-restart").await?;
 
-    // The client's own daemon goes away and comes back with the same identity.
-    client.shutdown().await?;
+    client.stop().await?;
     let mut seen = Vec::new();
     read_more_until_marker(&mut stderr, &mut seen, b"starting a new shell").await?;
-    assert!(
-        !String::from_utf8_lossy(&seen).contains("session resumed"),
-        "the session should have been lost, not resumed:\n{}",
-        String::from_utf8_lossy(&seen)
-    );
-    // Long enough for at least one refused request to the absent daemon.
-    tokio::time::sleep(Duration::from_millis(1500)).await;
-    let client = FabricNode::start(client_home.clone()).await?;
-    trust_peer(
-        &server_home,
-        &server,
-        client.id(),
-        Some("client"),
-        Some(client.addr()),
-    )
-    .await?;
-
+    read_more_until_marker(&mut stderr, &mut seen, b"local daemon unavailable").await?;
+    client.start().await?;
     read_more_until_marker(&mut stderr, &mut seen, b"is ready")
         .await
         .context("client did not announce the replacement shell as ready")?;
-    // Not asserted: whether the client asked before the daemon was back is a
-    // race with the restart. Shown so a run can be read.
-    eprintln!(
-        "client stderr while its daemon restarted:\n{}",
-        String::from_utf8_lossy(&seen)
-    );
     stdin
         .write_all(b"printf 'fresh-%s\n' \"${MARK:-pty}\"; exit 0\n")
         .await?;
@@ -353,7 +277,6 @@ async fn shell_waits_for_its_own_daemon_to_restart_and_starts_a_new_session() ->
         .await
         .context("the replacement shell did not answer as a fresh PTY")?;
     drop(stdin);
-
     let status = tokio::time::timeout(Duration::from_secs(30), shell_child.wait())
         .await
         .context("replacement shell did not exit")??;
@@ -362,9 +285,6 @@ async fn shell_waits_for_its_own_daemon_to_restart_and_starts_a_new_session() ->
         Some(0),
         "exit was not the replacement shell's"
     );
-
-    client.shutdown().await?;
-    server.shutdown().await?;
     Ok(())
 }
 
@@ -401,6 +321,7 @@ async fn shell_sigterm_restores_exact_terminal_mode() -> Result<()> {
         .context("pseudo-terminal did not expose a raw fd")?;
     let before = terminal_snapshot(terminal_fd)?;
     let mut command = CommandBuilder::new(fabric_bin());
+    command.env("PATH", plugin_path());
     command.arg("--home");
     command.arg(client_home.root());
     command.arg("shell");
@@ -449,12 +370,13 @@ async fn unsupervised_restart_preserves_shell_and_exec_in_both_directions() -> R
     let node_b_home = FabricHome::new(node_b_dir.path());
     let _node_a_guard = CliDaemonGuard::new(node_a_home.clone());
 
+    serve_plugins(&node_a_home)?;
     let output = fabric_output(&node_a_home, &["up"])?;
     assert_success(&output, "fabric up");
     let node_a_id: iroh::EndpointId = fabric_stdout(&node_a_home, &["id"])?.trim().parse()?;
     let node_a_addr = cli_addr(&node_a_home)?;
 
-    let node_b = FabricNode::start(node_b_home.clone()).await?;
+    let node_b = start_shell_server(node_b_home.clone()).await?;
     cli_add_peer(
         &node_a_home,
         node_b.id(),
@@ -569,7 +491,7 @@ async fn peer_with_shell_grant_runs_remote_shell_and_propagates_exit() -> Result
     let node_b_home = FabricHome::new(node_b_dir.path());
 
     let node_a = start_shell_server(node_a_home.clone()).await?;
-    let node_b = FabricNode::start(node_b_home.clone()).await?;
+    let node_b = start_shell_server(node_b_home.clone()).await?;
     trust_peer(
         &node_a_home,
         &node_a,
@@ -613,7 +535,7 @@ async fn remote_shell_exposes_fabric_marker_env() -> Result<()> {
     let node_b_home = FabricHome::new(node_b_dir.path());
 
     let node_a = start_shell_server(node_a_home.clone()).await?;
-    let node_b = FabricNode::start(node_b_home.clone()).await?;
+    let node_b = start_shell_server(node_b_home.clone()).await?;
     trust_peer(
         &node_a_home,
         &node_a,
@@ -708,7 +630,7 @@ async fn untrusted_peer_is_refused_when_another_peer_has_a_shell_grant() -> Resu
     let node_c_home = FabricHome::new(node_c_dir.path());
 
     let node_a = start_shell_server(node_a_home.clone()).await?;
-    let node_c = FabricNode::start(node_c_home.clone()).await?;
+    let node_c = start_shell_server(node_c_home.clone()).await?;
     trust_peer(
         &node_c_home,
         &node_c,
@@ -758,7 +680,7 @@ async fn trust_peer_allowing(
         id,
         name.map(str::to_string),
         addr,
-        Some(allow.iter().map(|service| (*service).to_string()).collect()),
+        Some(allow.iter().map(|service| grant(service)).collect()),
     );
     peers.save(home)?;
     node.state().reload_peers().await?;
@@ -778,6 +700,7 @@ impl CliDaemonGuard {
 impl Drop for CliDaemonGuard {
     fn drop(&mut self) {
         let _ = Command::new(fabric_bin())
+            .env("PATH", plugin_path())
             .arg("--home")
             .arg(self.home.root())
             .arg("down")
@@ -787,6 +710,7 @@ impl Drop for CliDaemonGuard {
 
 fn fabric_output(home: &FabricHome, args: &[&str]) -> Result<Output> {
     Command::new(fabric_bin())
+        .env("PATH", plugin_path())
         .arg("--home")
         .arg(home.root())
         .args(args)
@@ -823,6 +747,7 @@ fn cli_add_peer(
     addr_json: String,
 ) -> Result<()> {
     let output = Command::new(fabric_bin())
+        .env("PATH", plugin_path())
         .arg("--home")
         .arg(home.root())
         .arg("add")
@@ -831,7 +756,7 @@ fn cli_add_peer(
         .arg("--addr-json")
         .arg(addr_json)
         .arg("--allow")
-        .arg("shell,exec,echo")
+        .arg("plugin:shell,plugin:exec,echo")
         .output()
         .context("failed to run fabric add")?;
     assert_success(&output, "fabric add");
@@ -1049,6 +974,7 @@ impl PtyShell {
             .context("pseudo-terminal did not expose a raw fd")?;
         let before = terminal_snapshot(terminal_fd)?;
         let mut command = CommandBuilder::new(fabric_bin());
+        command.env("PATH", plugin_path());
         command.arg("--home");
         command.arg(client_home.root());
         command.arg("shell");
@@ -1357,6 +1283,7 @@ async fn a_shell_gives_up_on_an_away_peer_after_its_bound() -> Result<()> {
     server.shutdown().await?;
     let pair = native_pty_system().openpty(PtySize::default())?;
     let mut command = CommandBuilder::new(fabric_bin());
+    command.env("PATH", plugin_path());
     command.env("FABRIC_SHELL_CONNECT_DEADLINE_SECS", "3");
     command.args(["--home"]);
     command.arg(client_home.root());
@@ -1436,7 +1363,7 @@ async fn a_shell_starts_once_an_away_peer_returns() -> Result<()> {
         client_id,
         Some("client".to_string()),
         None,
-        Some(vec!["shell".to_string()]),
+        Some(vec![grant("shell")]),
     );
     peers.save(&server_home)?;
 
@@ -1479,28 +1406,17 @@ async fn a_shell_starts_once_an_away_peer_returns() -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_replacement_shell_starts_on_a_terminal_put_back_first() -> Result<()> {
     // The remote daemon restarts while a program inside the shell holds the
-    // terminal in the alternate screen with mouse reporting on. The session is
-    // lost and the client starts a new shell in the same terminal. That new
-    // shell must not start inside the old program's alternate screen with the
-    // mouse still reporting: the client resets what the old session set before
-    // it announces the loss, and does not reset anything again at the end,
-    // because the fresh shell set nothing.
-    let (_server_dir, _client_dir, server_home, client_home, server, client) =
-        pty_shell_pair().await?;
-    let mut shell = PtyShell::spawn(&client_home, "server")?;
+    // terminal in the alternate screen with mouse reporting on. The new shell
+    // must not start inside the old program's alternate screen: the client
+    // resets what the old session set before it announces the loss, and does
+    // not reset anything again at the end, because the fresh shell set nothing.
+    let mesh = shell_mesh().await?;
+    let (server, client) = (mesh.node(0), mesh.node(1));
+    let mut shell = PtyShell::spawn(&client.fabric_home(), &server.name)?;
     let before = shell.before.clone();
     let (_inner_pid, after_marker) = shell.start_inner_program().await?;
 
-    server.shutdown().await?;
-    let server = start_shell_server(server_home.clone()).await?;
-    trust_peer(
-        &client_home,
-        &client,
-        server.id(),
-        Some("server"),
-        Some(server.addr()),
-    )
-    .await?;
+    server.restart().await?;
 
     let announced = shell
         .wait_for(b"starting a new shell", after_marker)
@@ -1528,9 +1444,6 @@ async fn a_replacement_shell_starts_on_a_terminal_put_back_first() -> Result<()>
         "the alternate screen was left once for the lost session and never again: {}",
         String::from_utf8_lossy(&seen[after_marker..]).replace('\x1b', "\\e")
     );
-
-    client.shutdown().await?;
-    server.shutdown().await?;
     Ok(())
 }
 

@@ -86,10 +86,23 @@ pub const SPAWN_LIMIT: Duration = Duration::from_secs(20);
 /// `label` says what the spawn is for (service, program, who asked); it appears
 /// in [`in_flight`] while the spawn runs and in the log if it was slow.
 pub async fn spawn(label: &str, command: Command) -> io::Result<Child> {
-    spawn_within(label, command, SPAWN_LIMIT).await
+    spawn_within(label, command, SPAWN_LIMIT, true).await
 }
 
-async fn spawn_within(label: &str, command: Command, limit: Duration) -> io::Result<Child> {
+/// [`spawn`], leaving the command in the caller's process group rather than a
+/// group of its own. A plugin started by the daemon uses this for the commands
+/// it runs, so that ending the plugin's group (as the daemon does when it ends
+/// a session, or as its crash cleanup does) ends them too.
+pub async fn spawn_in_caller_group(label: &str, command: Command) -> io::Result<Child> {
+    spawn_within(label, command, SPAWN_LIMIT, false).await
+}
+
+async fn spawn_within(
+    label: &str,
+    command: Command,
+    limit: Duration,
+    own_group: bool,
+) -> io::Result<Child> {
     let began = Instant::now();
     let in_flight = InFlight::begin(label);
     let children = crate::child_tracking::Children::current();
@@ -112,7 +125,8 @@ async fn spawn_within(label: &str, command: Command, limit: Duration) -> io::Res
         if reply.is_closed() {
             return;
         }
-        let result = crate::child_ownership::spawn(command, children, spawn_cancelled, deadline);
+        let result =
+            crate::child_ownership::spawn(command, children, spawn_cancelled, deadline, own_group);
         let _ = reply.send(result);
     }))?;
     let result = tokio::time::timeout(limit, &mut start).await;
@@ -221,7 +235,7 @@ mod tests {
                 Ok(())
             });
         }
-        let error = spawn_within("test slow", command, Duration::from_millis(50))
+        let error = spawn_within("test slow", command, Duration::from_millis(50), true)
             .await
             .expect_err("the spawn takes longer than the limit");
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);

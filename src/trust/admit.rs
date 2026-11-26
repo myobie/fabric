@@ -436,8 +436,12 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_holder_is_admitted_and_both_sides_record_each_other() {
         let fleet = HeldKey::generate("fleet").unwrap();
-        let server = Machine::new().accepting(&fleet, &["mcp"]).holding(&fleet);
-        let client = Machine::new().accepting(&fleet, &["mcp"]).holding(&fleet);
+        let server = Machine::new()
+            .accepting(&fleet, &["plugin:mcp"])
+            .holding(&fleet);
+        let client = Machine::new()
+            .accepting(&fleet, &["plugin:mcp"])
+            .holding(&fleet);
         let (joined, served) = handshake(&client, &server).await;
         let joined = joined.unwrap();
         assert_eq!(joined.outcome.admitted_by, Some(fleet.id()));
@@ -450,7 +454,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn holding_a_key_without_accepting_it_is_one_way() {
         let cloud = HeldKey::generate("cloud").unwrap();
-        let server = Machine::new().accepting(&cloud, &["smalltalk"]);
+        let server = Machine::new().accepting(&cloud, &["plugin:smalltalk"]);
         let client = Machine::new().holding(&cloud);
         let joined = handshake(&client, &server).await.0.unwrap();
         assert_eq!(joined.outcome.admitted_by, Some(cloud.id()));
@@ -464,7 +468,7 @@ pub(crate) mod tests {
             HeldKey::generate("fleet").unwrap(),
             HeldKey::generate("other").unwrap(),
         );
-        let server = Machine::new().accepting(&fleet, &["mcp"]);
+        let server = Machine::new().accepting(&fleet, &["plugin:mcp"]);
         let client = Machine::new().holding(&other);
         let joined = handshake(&client, &server).await.0.unwrap();
         assert_eq!(
@@ -481,7 +485,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_full_key_is_refused_with_the_reason() {
         let fleet = HeldKey::generate("fleet").unwrap();
-        let mut server = Machine::new().accepting(&fleet, &["mcp"]);
+        let mut server = Machine::new().accepting(&fleet, &["plugin:mcp"]);
         let mut rule = server
             .rules
             .rule_for(&Subject::Key(fleet.id()))
@@ -508,9 +512,15 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn the_outcome_lists_other_members_to_join_next() {
         let fleet = HeldKey::generate("fleet").unwrap();
-        let hub = Machine::new().accepting(&fleet, &["mcp"]).holding(&fleet);
-        let a = Machine::new().accepting(&fleet, &["mcp"]).holding(&fleet);
-        let b = Machine::new().accepting(&fleet, &["mcp"]).holding(&fleet);
+        let hub = Machine::new()
+            .accepting(&fleet, &["plugin:mcp"])
+            .holding(&fleet);
+        let a = Machine::new()
+            .accepting(&fleet, &["plugin:mcp"])
+            .holding(&fleet);
+        let b = Machine::new()
+            .accepting(&fleet, &["plugin:mcp"])
+            .holding(&fleet);
         assert!(
             handshake(&a, &hub)
                 .await
@@ -532,7 +542,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_proof_made_for_another_server_is_rejected() {
         let fleet = HeldKey::generate("fleet").unwrap();
-        let server = Machine::new().accepting(&fleet, &["mcp"]);
+        let server = Machine::new().accepting(&fleet, &["plugin:mcp"]);
         let elsewhere = SecretKey::generate().public();
         let thief = SecretKey::generate().public();
         let (mut client_side, server_side) = tokio::io::duplex(MAX_MESSAGE * 2);

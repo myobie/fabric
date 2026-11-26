@@ -153,12 +153,12 @@ impl Denied {
     /// reactions: one waits for the network, the other waits for a person.
     ///
     /// `a_refusal_is_recognisable_from_the_other_side` pins both ends.
-    pub const WIRE_MARKER: &'static str = fabric_service_api::REFUSAL_MARKER;
+    pub const WIRE_MARKER: &'static str = "not permitted for service";
 
     /// Did this error come from a peer refusing us, rather than from the
     /// network?
     pub fn is_refusal(error: &str) -> bool {
-        fabric_service_api::is_refusal(error)
+        error.contains(Self::WIRE_MARKER)
     }
 }
 
@@ -381,11 +381,12 @@ impl PeerBook {
 #        admission key. PERMISSIONS KEY ON THIS AND ONLY THIS.
 # name   a label. On a node rule it is also the name commands accept for that
 #        peer. Nothing about permissions follows a rename.
-# allow  which services the subject may use, by name: shell, exec, echo,
-#        send-file, or any protocol you expose such as web. Anything unlisted
-#        is refused, including a service you expose later.
-# deny   services the subject may never use; \"*\" means everything. Wins over
-#        any grant.
+# allow  what the subject may use: echo (fabric's ping), dial:NAME (a service
+#        exposed with fabric expose), plugin:NAME (a whole plugin instance) or
+#        plugin:NAME/PART (one part of it). Anything unlisted is refused,
+#        including a service you expose later.
+# deny   the same forms, never usable; \"*\" means everything. Wins over any
+#        grant.
 #
 # Node rules only:
 # addr          where to dial the node instead of asking discovery.
@@ -464,6 +465,19 @@ impl PeerBook {
 
     fn accepts_inbound_at(&self, id: &EndpointId, now: time::OffsetDateTime) -> bool {
         self.trust.trusts(id, self.members.key_of(id), now)
+    }
+
+    /// Which parts of plugin instance `plugin` `id` may use now.
+    pub fn part_grants(&self, id: &EndpointId, plugin: &str) -> crate::trust::rules::PartGrants {
+        if self.is_dial_only(id) {
+            return crate::trust::rules::PartGrants::default();
+        }
+        self.trust.part_grants(
+            id,
+            self.members.key_of(id),
+            plugin,
+            time::OffsetDateTime::now_utc(),
+        )
     }
 
     /// What the `[[trust]]` rules say about `id` reaching `service` now.
@@ -749,14 +763,26 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PersistedExpose {
     pub protocol: String,
+    /// The plugin program this exposure runs (`shell` for `fabric-shell`).
+    /// Grants for it are `plugin:<protocol>` and `plugin:<protocol>/<part>`;
+    /// without it they are `dial:<protocol>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin: Option<String>,
     #[serde(flatten)]
     pub target: PersistedExposeTarget,
 }
 
 impl PersistedExpose {
+    /// Mark this exposure as an instance of `plugin`.
+    pub fn with_plugin(mut self, plugin: Option<String>) -> Self {
+        self.plugin = plugin;
+        self
+    }
+
     pub fn socket(protocol: String, socket: PathBuf, peer_header: bool) -> Self {
         Self {
             protocol,
+            plugin: None,
             target: PersistedExposeTarget::Socket {
                 socket,
                 peer_header,
@@ -767,6 +793,7 @@ impl PersistedExpose {
     pub fn exec(protocol: String, argv: Vec<String>, max_children: usize) -> Self {
         Self {
             protocol,
+            plugin: None,
             target: PersistedExposeTarget::Exec { argv, max_children },
         }
     }
@@ -774,6 +801,7 @@ impl PersistedExpose {
     pub fn tcp(protocol: String, addr: String) -> Self {
         Self {
             protocol,
+            plugin: None,
             target: PersistedExposeTarget::Tcp { addr },
         }
     }
@@ -1264,7 +1292,7 @@ mod tests {
         let mut book = PeerBook::default();
         let vps = an_id(1);
         book.add(vps, Some("vps".into()), None);
-        for service in ["sync", "shell", "anything-exposed-later"] {
+        for service in ["plugin:sync", "plugin:shell", "dial:anything-exposed-later"] {
             let denied = book
                 .may(&vps, service)
                 .expect_err("an omitted allow list granted a service");
@@ -1284,7 +1312,7 @@ mod tests {
             toml::from_str(&format!("[[trust]]\nwho = \"node:{id}\"\nallow = []\n"))
                 .expect("an explicit empty allow field must parse");
 
-        for service in ["sync", "shell", "anything-exposed-later"] {
+        for service in ["plugin:sync", "plugin:shell", "dial:anything-exposed-later"] {
             assert_eq!(omitted.may(&id, service), explicit.may(&id, service));
             assert!(omitted.may(&id, service).is_err());
         }
@@ -1415,13 +1443,13 @@ mod tests {
             johannes,
             Some("johannes".into()),
             None,
-            Some(vec!["web".into()]),
+            Some(vec!["dial:web".into()]),
         );
-        assert_eq!(book.may(&johannes, "web"), Ok(()));
+        assert_eq!(book.may(&johannes, "dial:web"), Ok(()));
         assert_eq!(
-            book.may(&johannes, "shell"),
+            book.may(&johannes, "plugin:shell"),
             Err(Denied::NotPermitted {
-                service: "shell".into()
+                service: "plugin:shell".into()
             })
         );
         assert_eq!(
@@ -1437,17 +1465,17 @@ mod tests {
     #[test]
     fn an_unknown_peer_is_not_trusted_rather_than_not_permitted() {
         let book = PeerBook::default();
-        assert_eq!(book.may(&an_id(3), "web"), Err(Denied::NotTrusted));
+        assert_eq!(book.may(&an_id(3), "dial:web"), Err(Denied::NotTrusted));
         assert_eq!(
             Denied::NotTrusted.to_string(),
             "peer is not trusted by this node"
         );
         assert_eq!(
             Denied::NotPermitted {
-                service: "web".into()
+                service: "dial:web".into()
             }
             .to_string(),
-            "peer not permitted for service \"web\""
+            "peer not permitted for service \"dial:web\""
         );
     }
 
@@ -1460,10 +1488,10 @@ mod tests {
         );
         for denied in [
             Denied::NotPermitted {
-                service: "web".into(),
+                service: "dial:web".into(),
             },
             Denied::NoGrants {
-                service: "web".into(),
+                service: "dial:web".into(),
             },
         ] {
             assert_eq!(denied.code(), ErrorCode::PeerNotPermittedForService);
@@ -1485,7 +1513,7 @@ mod tests {
             desktop,
             Some("desktop".into()),
             None,
-            Some(vec!["web".into()]),
+            Some(vec!["dial:web".into()]),
         );
         let mut rules = book.trust().clone();
         let mut rule = rules.rule_for(&Subject::Node(desktop)).unwrap().clone();
@@ -1494,9 +1522,9 @@ mod tests {
         book.set_trust(rules);
         book.add(desktop, Some("desktop".into()), None);
         assert_eq!(
-            book.may(&desktop, "shell"),
+            book.may(&desktop, "plugin:shell"),
             Err(Denied::NotPermitted {
-                service: "shell".into()
+                service: "plugin:shell".into()
             }),
             "re-adding a peer widened its permissions"
         );
@@ -1512,13 +1540,23 @@ mod tests {
     fn renaming_a_peer_does_not_change_what_it_may_reach() {
         let mut book = PeerBook::default();
         let peer = an_id(5);
-        book.add_with_allow(peer, Some("old".into()), None, Some(vec!["web".into()]));
-        book.add_with_allow(peer, Some("new".into()), None, Some(vec!["web".into()]));
-        assert_eq!(book.may(&peer, "web"), Ok(()));
+        book.add_with_allow(
+            peer,
+            Some("old".into()),
+            None,
+            Some(vec!["dial:web".into()]),
+        );
+        book.add_with_allow(
+            peer,
+            Some("new".into()),
+            None,
+            Some(vec!["dial:web".into()]),
+        );
+        assert_eq!(book.may(&peer, "dial:web"), Ok(()));
         assert_eq!(
-            book.may(&peer, "shell"),
+            book.may(&peer, "plugin:shell"),
             Err(Denied::NotPermitted {
-                service: "shell".into()
+                service: "plugin:shell".into()
             })
         );
     }
@@ -1526,7 +1564,7 @@ mod tests {
     #[test]
     fn a_refusal_is_recognisable_from_the_other_side() {
         let denied = Denied::NotPermitted {
-            service: "web".into(),
+            service: "dial:web".into(),
         };
         assert!(
             Denied::is_refusal(&denied.to_string()),
@@ -1535,10 +1573,10 @@ mod tests {
         );
         // As it actually arrives, wrapped by the transport.
         assert!(Denied::is_refusal(
-            "connection lost: closed by peer: peer not permitted for service \"web\" (code 403)"
+            "connection lost: closed by peer: peer not permitted for service \"dial:web\" (code 403)"
         ));
         let no_grants = Denied::NoGrants {
-            service: "web".into(),
+            service: "dial:web".into(),
         };
         assert!(
             Denied::is_refusal(&no_grants.to_string()),
@@ -1695,7 +1733,14 @@ mod tests {
         );
     }
 
-    const DIAL_ONLY_SERVICES: [&str; 6] = ["shell", "exec", "sync", "echo", "send-file", "web"];
+    const DIAL_ONLY_SERVICES: [&str; 6] = [
+        "plugin:shell",
+        "plugin:exec",
+        "plugin:sync",
+        "echo",
+        "plugin:send-file",
+        "dial:web",
+    ];
 
     fn book_with(rule: TrustRule) -> PeerBook {
         PeerBook::from_rules(TrustRules::new(vec![rule]).unwrap())
@@ -1742,10 +1787,10 @@ mod tests {
     #[test]
     fn a_refusal_of_a_dial_only_peer_carries_the_wire_phrase() {
         let id = an_id(0);
-        let book = book_with(peer_with(id, true, vec!["exec".into()]));
-        let denied = book.may(&id, "exec").unwrap_err();
+        let book = book_with(peer_with(id, true, vec!["plugin:exec".into()]));
+        let denied = book.may(&id, "plugin:exec").unwrap_err();
         assert!(
-            fabric_service_api::is_refusal(&denied.to_string()),
+            Denied::is_refusal(&denied.to_string()),
             "the dialling side would take this for a network fault: {denied}"
         );
     }
@@ -1754,7 +1799,12 @@ mod tests {
     fn re_adding_a_dial_only_peer_keeps_it_dial_only_and_ungranted() {
         let id = an_id(0);
         let mut book = PeerBook::default();
-        book.add_with_allow(id, Some("ci".into()), None, Some(vec!["exec".into()]));
+        book.add_with_allow(
+            id,
+            Some("ci".into()),
+            None,
+            Some(vec!["plugin:exec".into()]),
+        );
         book.add_dial_only(id, Some("ci".into()), None);
         assert!(book.is_dial_only(&id));
         assert!(
@@ -1763,7 +1813,12 @@ mod tests {
         );
 
         // `fabric add` with or without --allow.
-        book.add_with_allow(id, Some("ci".into()), None, Some(vec!["shell".into()]));
+        book.add_with_allow(
+            id,
+            Some("ci".into()),
+            None,
+            Some(vec!["plugin:shell".into()]),
+        );
         book.add_with_allow(id, Some("ci".into()), None, None);
         assert!(book.is_dial_only(&id), "a re-add lifted dial-only");
         assert!(
@@ -1771,7 +1826,7 @@ mod tests {
             "a re-add granted a dial-only peer"
         );
 
-        let grants = vec!["exec".to_string()];
+        let grants = vec!["plugin:exec".to_string()];
         assert!(
             book.refuse_grants_for_dial_only(&id.to_string(), &grants)
                 .is_err()
@@ -1795,8 +1850,8 @@ mod tests {
             home.peers_path(),
             format!(
                 "[[trust]]\nwho = \"node:{id}\"\nname = \"ci\"\ndial_only = true\n\
-                 allow = [\"shell\", \"exec\", \"sync\"]\n\n\
-                 [[trust]]\nwho = \"node:{other}\"\nname = \"dev\"\nallow = [\"exec\"]\n"
+                 allow = [\"plugin:shell\", \"plugin:exec\", \"plugin:sync\"]\n\n\
+                 [[trust]]\nwho = \"node:{other}\"\nname = \"dev\"\nallow = [\"plugin:exec\"]\n"
             ),
         )
         .unwrap();
@@ -1808,12 +1863,12 @@ mod tests {
             "the contradiction was not noticed"
         );
         assert!(
-            book.may(&id, "exec").is_err(),
+            book.may(&id, "plugin:exec").is_err(),
             "a hand-written grant was honoured"
         );
         assert!(!book.trusted_ids().contains(&id));
         assert!(
-            book.may(&other, "exec").is_ok(),
+            book.may(&other, "plugin:exec").is_ok(),
             "an unrelated peer lost its grant"
         );
 
@@ -1833,7 +1888,7 @@ mod tests {
             raw.contains("dial_only = true"),
             "the file lost the flag: {raw}"
         );
-        assert!(saved.may(&other, "exec").is_ok());
+        assert!(saved.may(&other, "plugin:exec").is_ok());
     }
 
     #[test]
@@ -1861,10 +1916,15 @@ mod tests {
         let mut book = PeerBook::default();
         book.add_inbound_only(id, Some("phone".into()), None, Some(vec!["echo".into()]));
         book.add(id, Some("phone".into()), None);
-        book.add_with_allow(id, Some("phone".into()), None, Some(vec!["web".into()]));
+        book.add_with_allow(
+            id,
+            Some("phone".into()),
+            None,
+            Some(vec!["dial:web".into()]),
+        );
 
         assert!(book.is_inbound_only(&id), "a re-add lifted inbound-only");
-        assert!(book.may(&id, "web").is_ok());
+        assert!(book.may(&id, "dial:web").is_ok());
     }
 
     #[test]

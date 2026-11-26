@@ -237,7 +237,7 @@ mod tests {
 
     fn rules_with(key: PublicKey, edit: impl FnOnce(&mut TrustRule)) -> TrustRules {
         let mut rule = TrustRule::new(Subject::Key(key));
-        rule.allow = vec!["smalltalk".into()];
+        rule.allow = vec!["plugin:smalltalk".into()];
         edit(&mut rule);
         TrustRules::new(vec![rule]).unwrap()
     }
@@ -289,9 +289,9 @@ mod tests {
     fn a_member_moves_to_the_last_key_it_proved() {
         let (k1, k2, node) = (id(), id(), id());
         let mut r1 = TrustRule::new(Subject::Key(k1));
-        r1.allow = vec!["a".into()];
+        r1.allow = vec!["dial:a".into()];
         let mut r2 = TrustRule::new(Subject::Key(k2));
-        r2.allow = vec!["b".into()];
+        r2.allow = vec!["dial:b".into()];
         let rules = TrustRules::new(vec![r1, r2]).unwrap();
         let mut members = Members::default();
         members.admit(node, k1, &rules, now()).unwrap();

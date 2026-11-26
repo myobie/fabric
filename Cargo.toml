@@ -1,8 +1,11 @@
 [workspace]
 members = [
     ".",
-    "crates/fabric-service-api",
+    "crates/fabric-plugin",
     "crates/fabric-stdio",
+    "crates/fabric-exec",
+    "crates/fabric-shell",
+    "crates/fabric-send-file",
 ]
 
 [package]
@@ -14,7 +17,7 @@ description = "Local socket facade for iroh-backed cross-machine transports"
 repository = "https://github.com/compoundingtech/fabric"
 
 [dependencies]
-fabric-service-api = { path = "crates/fabric-service-api" }
+fabric-plugin = { path = "crates/fabric-plugin" }
 anyhow = "1"
 blake3 = "1"
 data-encoding = "2"

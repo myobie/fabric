@@ -270,6 +270,7 @@ impl TerminalState {
     }
 
     /// True when nothing the session did is still in effect.
+    #[cfg(test)]
     pub fn is_clean(&self) -> bool {
         self.modes.is_empty() && !self.keypad_application && !self.attributes_set
     }

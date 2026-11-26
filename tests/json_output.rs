@@ -7,6 +7,8 @@
 //! normalised. To accept an intended change, run with `UPDATE_GOLDEN=1` and
 //! review the diff in `tests/golden/json/`.
 
+mod support;
+
 use std::{fs, path::PathBuf, process::Command, time::Duration};
 
 use anyhow::{Context, Result, bail};
@@ -34,10 +36,21 @@ struct Ran {
     code: Option<i32>,
 }
 
+/// `PATH` with the built plugins first, as the harness gives every node.
+fn plugin_path() -> std::ffi::OsString {
+    let mut path = std::ffi::OsString::from(support::mesh::bin_dir());
+    if let Some(existing) = std::env::var_os("PATH") {
+        path.push(":");
+        path.push(existing);
+    }
+    path
+}
+
 async fn fabric(home: &FabricHome, args: &[&str]) -> Result<Ran> {
     let output = tokio::time::timeout(
         COMMAND_TIMEOUT,
         tokio::process::Command::new(fabric_bin())
+            .env("PATH", plugin_path())
             .arg("--home")
             .arg(home.root())
             .args(args)
@@ -499,6 +512,19 @@ async fn every_json_command_prints_one_stable_object() -> Result<()> {
     let drop_dir = TempDir::new()?;
     let server_home = FabricHome::new(server_dir.path());
     let client_home = FabricHome::new(client_dir.path());
+    // The send-file plugin, by absolute path so this in-process daemon finds it.
+    tokio::task::spawn_blocking(support::mesh::ensure_plugins_built).await??;
+    std::fs::create_dir_all(server_home.root())?;
+    std::fs::write(
+        server_home.root().join("config.toml"),
+        format!(
+            "[[exposes]]\nprotocol = \"send-file\"\nplugin = \"send-file\"\ntype = \"exec\"\nargv = [{:?}, \"serve\"]\n",
+            support::mesh::bin_dir()
+                .join("fabric-send-file")
+                .display()
+                .to_string()
+        ),
+    )?;
     let server = FabricNode::start(server_home.clone()).await?;
     let client = FabricNode::start(client_home.clone()).await?;
 
@@ -515,7 +541,7 @@ async fn every_json_command_prints_one_stable_object() -> Result<()> {
         client.id(),
         Some("client".into()),
         Some(client.addr()),
-        Some(vec!["echo".into(), "send-file".into()]),
+        Some(vec!["echo".into(), "plugin:send-file".into()]),
     );
     server_book.save(&server_home)?;
     server.state().reload_peers().await?;
@@ -525,7 +551,11 @@ async fn every_json_command_prints_one_stable_object() -> Result<()> {
         server.id(),
         Some("server".into()),
         Some(server.addr()),
-        Some(vec!["echo".into(), "web".into(), "send-file".into()]),
+        Some(vec![
+            "echo".into(),
+            "dial:web".into(),
+            "plugin:send-file".into(),
+        ]),
     );
     client_book.save(&client_home)?;
     client.state().reload_peers().await?;

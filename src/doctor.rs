@@ -732,8 +732,13 @@ fn classify_peer_version_failure(
         .find(|line| !line.is_empty())
         .unwrap_or("the command failed");
     // A person reads this; the code is for programs (docs/errors.md).
+    let code = crate::error::code_in_text(reason);
     let reason = crate::error::without_tokens(reason.strip_prefix("Error: ").unwrap_or(reason));
-    if exit_code == Some(fabric_service_api::REFUSED_EXIT_CODE) {
+    // Refused by the peer, or the peer does not run the exec plugin at all:
+    // either way it chose not to serve exec here.
+    if exit_code == Some(fabric_plugin::REFUSED_EXIT_CODE)
+        || code == Some(crate::error::ErrorCode::ServiceNotExposed)
+    {
         PeerVersionError::PolicyRefusal(reason)
     } else {
         PeerVersionError::Failed(reason)
@@ -1277,7 +1282,7 @@ mod tests {
     #[test]
     fn exit_126_identifies_an_exec_policy_refusal() {
         let refusal = classify_peer_version_failure(
-            Some(fabric_service_api::REFUSED_EXIT_CODE),
+            Some(fabric_plugin::REFUSED_EXIT_CODE),
             "",
             "peer \"laptop\" refused service \"exec\"",
         );
@@ -1289,7 +1294,7 @@ mod tests {
 
         // The error line `fabric exec` prints reads as the sentence alone.
         let coded = classify_peer_version_failure(
-            Some(fabric_service_api::REFUSED_EXIT_CODE),
+            Some(fabric_plugin::REFUSED_EXIT_CODE),
             "",
             "Error: fabric:peer_not_permitted_for_service peer \"laptop\" refused service \"exec\"",
         );

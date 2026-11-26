@@ -25,8 +25,6 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-use fabric_service_api::{PeerStream, Service};
-
 use crate::{
     admission::{Admission, Grant},
     config::FabricHome,
@@ -38,6 +36,8 @@ use crate::{
 // connection gets one session id; reconnecting iroh attaches replay unacked
 // chunks and preserve the exposed Unix service connection on the accept side.
 const MAX_FRAME_LEN: usize = 1024 * 1024;
+/// How long an exposed exec child has to end after SIGTERM before SIGKILL.
+const EXEC_TERMINATE_GRACE: Duration = Duration::from_secs(2);
 const LOCAL_READ_BUF: usize = 8192;
 const MAX_BUFFERED_BYTES: usize = 4 * 1024 * 1024;
 const SERVER_SESSION_REAP_INTERVAL: Duration = Duration::from_secs(60);
@@ -80,21 +80,10 @@ pub enum ServerTarget {
     Exec {
         argv: Vec<String>,
         limit: Arc<ExecLimit>,
+        /// Set for the child on top of the daemon's environment: who the peer
+        /// is, the service, and for a plugin the parts it was granted.
+        env: Vec<(String, String)>,
     },
-    /// A registered service, served on the session's byte stream.
-    Service(ServiceTarget),
-}
-
-/// A service as a tunnel target.
-#[derive(Clone)]
-pub struct ServiceTarget(pub Arc<dyn Service>);
-
-impl fmt::Debug for ServiceTarget {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("ServiceTarget")
-            .field(&self.0.name())
-            .finish()
-    }
 }
 
 #[derive(Debug)]
@@ -2178,7 +2167,7 @@ async fn serve_connection_inner(
         audit.session_id(session_id);
     }
     let peer_id = admission.peer();
-    let children = fabric_service_api::child_tracking::Children::current()
+    let children = fabric_plugin::child_tracking::Children::current()
         .unwrap_or_default()
         .with_session(session_id);
     let (session, is_new_session) = match children
@@ -2371,53 +2360,10 @@ async fn create_server_session(
                 Box::new(write),
             ))
         }
-        ServerTarget::Exec { argv, limit } => {
-            spawn_exec_session(session_id, peer_id, argv, limit).await
-        }
-        ServerTarget::Service(ServiceTarget(service)) => {
-            spawn_service_session(session_id, peer_id, service).await
+        ServerTarget::Exec { argv, limit, env } => {
+            spawn_exec_session(session_id, peer_id, argv, limit, env).await
         }
     }
-}
-
-async fn spawn_service_session(
-    session_id: TunnelSessionId,
-    peer_id: EndpointId,
-    service: Arc<dyn Service>,
-) -> Result<(Arc<TunnelSession>, LocalRead)> {
-    let (service_end, tunnel) = tokio::io::duplex(64 * 1024);
-    let (service_read, service_write) = tokio::io::split(service_end);
-    let (tunnel_read, tunnel_write) = tokio::io::split(tunnel);
-    let kill = CancellationToken::new();
-    let done = CancellationToken::new();
-    let finished = done.clone();
-    let children = fabric_service_api::child_tracking::Children::current().unwrap_or_default();
-    let name = service.name();
-    let audit = crate::audit::current();
-    if let Some(audit) = &audit {
-        audit.session_id(session_id);
-    }
-    let serving = service.serve(PeerStream {
-        peer: peer_id.to_string(),
-        read: Box::new(service_read),
-        write: Box::new(service_write),
-        closed: kill.clone(),
-        grants: None,
-    });
-    tokio::spawn(async move {
-        let _finished = finished.drop_guard();
-        if let Err(error) = children.scope(crate::audit::scope(audit, serving)).await {
-            eprintln!("fabric: {name} session {session_id} failed: {error:#}");
-        }
-    });
-
-    Ok(TunnelSession::new_parts_with_cleanup(
-        session_id,
-        peer_id,
-        Box::new(tunnel_read),
-        Box::new(tunnel_write),
-        Some(SessionCleanup { kill, done }),
-    ))
 }
 
 async fn spawn_exec_session(
@@ -2425,6 +2371,7 @@ async fn spawn_exec_session(
     peer_id: EndpointId,
     argv: Vec<String>,
     limit: Arc<ExecLimit>,
+    env: Vec<(String, String)>,
 ) -> Result<(Arc<TunnelSession>, LocalRead)> {
     let mut audit = crate::audit::exec_attempt();
     let Some(program) = argv.first() else {
@@ -2461,12 +2408,13 @@ async fn spawn_exec_session(
     let mut command = Command::new(program);
     command
         .args(&argv[1..])
+        .envs(env)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
     let spawn_label = format!("exposed-exec {label} for {peer_id}");
-    let mut child = fabric_service_api::child_spawn::spawn(&spawn_label, command)
+    let mut child = fabric_plugin::child_spawn::spawn(&spawn_label, command)
         .await
         .map_err(|error| {
             if let Some(audit) = audit.take() {
@@ -2486,7 +2434,7 @@ async fn spawn_exec_session(
     // child that sleeps holding it (a splice from an idle socket does) would park
     // a runtime worker for as long as it sleeps.
     let pipe_label = format!("{label} (session {session_id})");
-    let stdin = fabric_service_api::child_pipes::stdin_writer(
+    let stdin = fabric_plugin::child_pipes::stdin_writer(
         child
             .stdin
             .take()
@@ -2498,7 +2446,7 @@ async fn spawn_exec_session(
         inner: stdin,
         counts: counts.clone(),
     };
-    let stdout = fabric_service_api::child_pipes::stdout_reader(
+    let stdout = fabric_plugin::child_pipes::stdout_reader(
         child
             .stdout
             .take()
@@ -2512,7 +2460,7 @@ async fn spawn_exec_session(
         drain: output_done.clone(),
     };
     if let Some(stderr) = child.stderr.take() {
-        let stderr = fabric_service_api::child_pipes::stderr_reader(stderr, &pipe_label)
+        let stderr = fabric_plugin::child_pipes::stderr_reader(stderr, &pipe_label)
             .context("exposed exec child stderr could not be handed to its thread")?;
         let stderr = crate::audit::CountRead {
             inner: stderr,
@@ -2541,7 +2489,9 @@ async fn spawn_exec_session(
         let result = tokio::select! {
             result = child.wait() => result,
             _ = kill_wait.cancelled() => {
-                match child.kill().await {
+                // SIGTERM first: a plugin uses the grace to end what it
+                // started outside its process group, such as a shell's PTY.
+                match child.terminate(EXEC_TERMINATE_GRACE).await {
                     Ok(()) => {
                         // kill() also waits/reaps. Its cached status can name
                         // a natural exit that raced session cleanup, or the

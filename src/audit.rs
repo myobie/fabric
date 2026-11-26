@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -67,8 +67,6 @@ pub struct CallRecord {
 pub enum Record {
     ExecStart(CallRecord),
     ExecEnd(CallRecord),
-    ShellStart(CallRecord),
-    ShellEnd(CallRecord),
     Refused(CallRecord),
     AuditLoss {
         time: String,
@@ -81,22 +79,14 @@ pub enum Record {
 impl Record {
     pub fn call(&self) -> Option<&CallRecord> {
         match self {
-            Self::ExecStart(record)
-            | Self::ExecEnd(record)
-            | Self::ShellStart(record)
-            | Self::ShellEnd(record)
-            | Self::Refused(record) => Some(record),
+            Self::ExecStart(record) | Self::ExecEnd(record) | Self::Refused(record) => Some(record),
             Self::AuditLoss { .. } => None,
         }
     }
 
     fn bound_argv(&mut self) {
         let call = match self {
-            Self::ExecStart(call)
-            | Self::ExecEnd(call)
-            | Self::ShellStart(call)
-            | Self::ShellEnd(call)
-            | Self::Refused(call) => call,
+            Self::ExecStart(call) | Self::ExecEnd(call) | Self::Refused(call) => call,
             Self::AuditLoss { .. } => return,
         };
         if let Some(argv) = &call.argv {
@@ -173,30 +163,6 @@ fn bounded_argv(argv: &[String]) -> (Vec<String>, bool) {
     (out, false)
 }
 
-#[derive(Debug)]
-struct RefusalWindow {
-    last: Instant,
-    seen: Instant,
-    suppressed: u64,
-}
-#[derive(Debug)]
-struct PreauthRefusals {
-    pairs: std::collections::HashMap<(String, String), RefusalWindow>,
-    window: Instant,
-    emitted: usize,
-    other_suppressed: u64,
-}
-impl Default for PreauthRefusals {
-    fn default() -> Self {
-        Self {
-            pairs: Default::default(),
-            window: Instant::now(),
-            emitted: 0,
-            other_suppressed: 0,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuditStatus {
     pub dropped_records: u64,
@@ -224,8 +190,6 @@ struct Shared {
     records: AtomicUsize,
     summarizing: AtomicBool,
     active_calls: AtomicUsize,
-    preauth_records: AtomicUsize,
-    preauth: Mutex<PreauthRefusals>,
 }
 
 impl Shared {
@@ -288,11 +252,10 @@ impl Default for Options {
 /// Clones share bounded admission and loss accounting. Drop never joins disk I/O.
 #[derive(Debug, Clone)]
 pub struct Audit {
-    sender: mpsc::SyncSender<(Box<[u8]>, bool)>,
+    sender: mpsc::SyncSender<Box<[u8]>>,
     shared: Arc<Shared>,
     since: String,
     max_bytes: usize,
-    preauth_limit: usize,
 }
 
 impl Audit {
@@ -319,7 +282,7 @@ impl Audit {
         max_bytes: usize,
         mut sink: impl FnMut(&[u8]) -> Result<()> + Send + 'static,
     ) -> Self {
-        let (sender, receiver) = mpsc::sync_channel::<(Box<[u8]>, bool)>(entries);
+        let (sender, receiver) = mpsc::sync_channel::<Box<[u8]>>(entries);
         let shared = Arc::new(Shared::default());
         let worker = shared.clone();
         let spawned = std::thread::Builder::new()
@@ -329,13 +292,13 @@ impl Audit {
                 loop {
                     let mut consumed = None;
                     let disconnected = match receiver.recv_timeout(Duration::from_secs(1)) {
-                        Ok((record, preauth)) => {
+                        Ok(record) => {
                             let bytes = record.len();
                             if let Err(error) = sink(&record) {
                                 worker.lose();
                                 audit_write_warning(&mut warning, &error);
                             }
-                            consumed = Some((bytes, preauth));
+                            consumed = Some(bytes);
                             false
                         }
                         Err(mpsc::RecvTimeoutError::Disconnected) => true,
@@ -361,10 +324,7 @@ impl Audit {
                         }
                     }
                     worker.summarizing.store(false, Ordering::Release);
-                    if let Some((bytes, preauth)) = consumed {
-                        if preauth {
-                            worker.preauth_records.fetch_sub(1, Ordering::Release);
-                        }
+                    if let Some(bytes) = consumed {
                         worker.bytes.fetch_sub(bytes, Ordering::Release);
                         worker.records.fetch_sub(1, Ordering::Release);
                     }
@@ -383,18 +343,17 @@ impl Audit {
             shared,
             since: timestamp(SystemTime::now()),
             max_bytes,
-            preauth_limit: (entries / 4).clamp(1, 64),
         }
     }
 
     pub fn record(&self, mut record: Record) {
         record.bound_argv();
-        if !self.enqueue(record, false) {
+        if !self.enqueue(record) {
             self.shared.lose();
         }
     }
 
-    fn enqueue(&self, record: Record, preauth: bool) -> bool {
+    fn enqueue(&self, record: Record) -> bool {
         let Ok(encoded) = encode(&record) else {
             return false;
         };
@@ -414,100 +373,12 @@ impl Audit {
             return false;
         }
         self.shared.records.fetch_add(1, Ordering::Release);
-        if preauth {
-            self.shared.preauth_records.fetch_add(1, Ordering::Release);
-        }
-        if self
-            .sender
-            .try_send((encoded.into_boxed_slice(), preauth))
-            .is_err()
-        {
+        if self.sender.try_send(encoded.into_boxed_slice()).is_err() {
             self.shared.bytes.fetch_sub(bytes, Ordering::Release);
             self.shared.records.fetch_sub(1, Ordering::Release);
-            if preauth {
-                self.shared.preauth_records.fetch_sub(1, Ordering::Release);
-            }
             return false;
         }
         true
-    }
-
-    /// Unknown mux targets and unrelated ALPNs are deliberately not audited.
-    /// Bound distinct-key floods as well as repeated refusals for one key.
-    pub(crate) fn preauth_refused(&self, peer: String, name: Option<String>, service: &str) {
-        if !matches!(service, "exec" | "shell") {
-            return;
-        }
-        let mut state = self
-            .shared
-            .preauth
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let now = Instant::now();
-        if now.duration_since(state.window) >= Duration::from_secs(1) {
-            state.window = now;
-            state.emitted = 0;
-            let mut expired = 0;
-            state.pairs.retain(|_, pair| {
-                if now.duration_since(pair.seen) < Duration::from_secs(2) {
-                    true
-                } else {
-                    expired += pair.suppressed;
-                    false
-                }
-            });
-            state.other_suppressed += expired;
-        }
-        let key = (peer.clone(), service.to_owned());
-        let blocked = state.emitted >= 64
-            || self.shared.preauth_records.load(Ordering::Acquire) >= self.preauth_limit;
-        if let Some(pair) = state.pairs.get_mut(&key) {
-            pair.seen = now;
-            if blocked || now.duration_since(pair.last) < Duration::from_secs(1) {
-                pair.suppressed += 1;
-                return;
-            }
-        } else if blocked || state.pairs.len() >= 128 {
-            state.other_suppressed += 1;
-            return;
-        }
-        let suppressed = state.pairs.get(&key).map_or(0, |pair| pair.suppressed);
-        let call = self.call(
-            peer,
-            name,
-            Some(service.into()),
-            if service == "shell" {
-                Kind::Shell
-            } else {
-                Kind::Exec
-            },
-        );
-        let mut record = call
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .record
-            .clone();
-        record.outcome = Some(Outcome::Refused);
-        record.code = Some("fabric:peer_not_in_allow_list".into());
-        record.suppressed_refusals = suppressed;
-        record.other_refusals_suppressed = state.other_suppressed;
-        if self.enqueue(Record::Refused(record), true) {
-            state.emitted += 1;
-            state.other_suppressed = 0;
-            state.pairs.insert(
-                key,
-                RefusalWindow {
-                    last: now,
-                    seen: now,
-                    suppressed: 0,
-                },
-            );
-        } else if let Some(pair) = state.pairs.get_mut(&key) {
-            pair.suppressed += 1;
-        } else {
-            state.other_suppressed += 1;
-        }
     }
 
     pub fn status(&self) -> AuditStatus {
@@ -554,10 +425,29 @@ impl Audit {
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Kind {
     Exec,
-    Shell,
 }
 
-pub(crate) use fabric_service_api::audit::Counts;
+/// Bytes a call moved in each direction.
+#[derive(Debug, Default)]
+pub(crate) struct Counts {
+    input: AtomicU64,
+    output: AtomicU64,
+}
+
+impl Counts {
+    pub(crate) fn add_in(&self, bytes: usize) {
+        self.input.fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+    pub(crate) fn add_out(&self, bytes: usize) {
+        self.output.fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+    pub(crate) fn input(&self) -> u64 {
+        self.input.load(Ordering::Acquire)
+    }
+    pub(crate) fn output(&self) -> u64 {
+        self.output.load(Ordering::Acquire)
+    }
+}
 
 #[derive(Debug)]
 struct CallState {
@@ -661,7 +551,6 @@ impl Call {
         state.record.time = timestamp(SystemTime::now());
         let record = match state.kind {
             Kind::Exec => Record::ExecStart(state.record.clone()),
-            Kind::Shell => Record::ShellStart(state.record.clone()),
         };
         drop(state);
         self.audit.record(record);
@@ -694,7 +583,6 @@ impl Call {
         record.bytes_out = self.counts.output();
         let record = match state.kind {
             Kind::Exec => Record::ExecEnd(record),
-            Kind::Shell => Record::ShellEnd(record),
         };
         drop(state);
         self.audit.record(record);
@@ -835,52 +723,6 @@ impl Drop for CallGuard {
     }
 }
 
-#[derive(Debug)]
-struct ServiceObserver(Call);
-impl fabric_service_api::audit::Observer for ServiceObserver {
-    fn begin(&self) {
-        self.0
-            .audit
-            .shared
-            .active_calls
-            .fetch_add(1, Ordering::Release);
-    }
-    fn end(&self) {
-        self.0
-            .audit
-            .shared
-            .active_calls
-            .fetch_sub(1, Ordering::Release);
-    }
-    fn start(&self, argv: Option<&[String]>) -> bool {
-        self.0.start(argv)
-    }
-    fn counts(&self) -> Arc<Counts> {
-        self.0.counts.clone()
-    }
-    fn observe_exit(&self, status: i32) {
-        self.0
-            .state
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .record
-            .exit_status = Some(status);
-    }
-    fn finish(
-        &self,
-        outcome: fabric_service_api::audit::Outcome,
-        status: Option<i32>,
-        code: Option<&str>,
-    ) {
-        let outcome = match outcome {
-            fabric_service_api::audit::Outcome::Ok => Outcome::Ok,
-            fabric_service_api::audit::Outcome::SpawnFailed => Outcome::SpawnFailed,
-            fabric_service_api::audit::Outcome::Cancelled => Outcome::Cancelled,
-        };
-        self.0.finish_coded(outcome, status, code);
-    }
-}
-
 tokio::task_local! { static CURRENT: Option<Call>; }
 
 pub(crate) fn current() -> Option<Call> {
@@ -888,18 +730,20 @@ pub(crate) fn current() -> Option<Call> {
 }
 
 pub(crate) async fn scope<F: std::future::Future>(call: Option<Call>, future: F) -> F::Output {
-    let observer = call.clone().map(|call| {
-        Arc::new(ServiceObserver(call)) as Arc<dyn fabric_service_api::audit::Observer>
-    });
-    CURRENT
-        .scope(call, fabric_service_api::audit::scope(observer, future))
-        .await
+    CURRENT.scope(call, future).await
 }
 
 pub(crate) fn exec_attempt() -> Option<CallGuard> {
     current().map(CallGuard::new)
 }
-pub(crate) use fabric_service_api::audit::exit_status;
+/// A process's exit status as a shell reports it: 128 plus the signal for a
+/// process a signal ended.
+pub(crate) fn exit_status(status: std::process::ExitStatus) -> i32 {
+    use std::os::unix::process::ExitStatusExt;
+    status
+        .code()
+        .unwrap_or_else(|| 128 + status.signal().unwrap_or(0))
+}
 
 fn audit_write_warning(last: &mut Option<Instant>, error: &anyhow::Error) {
     if last.is_none_or(|last| last.elapsed() >= Duration::from_secs(1)) {
@@ -1248,264 +1092,6 @@ mod tests {
         })
     }
 
-    async fn run_audited_exec(audit: &Audit, argv: Vec<String>) -> Result<(Vec<u8>, i32)> {
-        use tokio::io::{AsyncWriteExt, split};
-        let call = audit.call(
-            "peer-a".into(),
-            Some("laptop".into()),
-            Some("exec".into()),
-            Kind::Exec,
-        );
-        let (mut client, server) = tokio::io::duplex(65536);
-        let serving = tokio::spawn(async move {
-            let (mut read, mut write) = split(server);
-            scope(
-                Some(call),
-                crate::services::exec::serve_exec_session(&mut read, &mut write, "peer-a"),
-            )
-            .await
-        });
-        crate::services::exec::write_client_argv(&mut client, &argv).await?;
-        let mut output = Vec::new();
-        let code = loop {
-            match crate::services::exec::read_server_frame(&mut client).await? {
-                Some(
-                    crate::services::exec::ServerFrame::Stdout(bytes)
-                    | crate::services::exec::ServerFrame::Stderr(bytes),
-                ) => output.extend(bytes),
-                Some(crate::services::exec::ServerFrame::Exit(code)) => break code,
-                Some(crate::services::exec::ServerFrame::Error(_)) => {}
-                None => anyhow::bail!("audited exec closed before exit"),
-            }
-        };
-        client.shutdown().await?;
-        serving.await??;
-        Ok((output, code))
-    }
-
-    #[tokio::test]
-    async fn real_shell_start_and_end_do_not_retain_keystrokes_or_output() -> Result<()> {
-        use tokio::io::{AsyncWriteExt, split};
-        let root = tempfile::tempdir()?;
-        let audit = Audit::start(root.path());
-        let call = audit.call(
-            "peer-a".into(),
-            Some("laptop".into()),
-            Some("shell".into()),
-            Kind::Shell,
-        );
-        let (mut client, server) = tokio::io::duplex(65536);
-        let serving = tokio::spawn(async move {
-            let (mut read, mut write) = split(server);
-            scope(
-                Some(call),
-                crate::services::shell::serve_shell_session(&mut read, &mut write, "peer-a"),
-            )
-            .await
-        });
-        let input = b"printf shell-stdin-sentinel-4421; exit 3\n";
-        crate::services::shell::write_client_stdin(&mut client, input).await?;
-        let mut output = Vec::new();
-        let code = loop {
-            match crate::services::shell::read_server_frame(&mut client).await? {
-                Some(crate::services::shell::ServerFrame::Output(bytes)) => output.extend(bytes),
-                Some(crate::services::shell::ServerFrame::Exit(code)) => break code,
-                Some(crate::services::shell::ServerFrame::Status(_)) => {}
-                Some(crate::services::shell::ServerFrame::Error(error)) => anyhow::bail!("{error}"),
-                None => anyhow::bail!("audited shell closed before exit"),
-            }
-        };
-        assert_eq!(code, 3);
-        assert!(String::from_utf8_lossy(&output).contains("shell-stdin-sentinel-4421"));
-        client.shutdown().await?;
-        serving.await??;
-        assert!(audit.drain(Duration::from_secs(2)).await);
-        let records = read(root.path(), None, None)?.records;
-        assert_eq!(records.len(), 2);
-        assert!(matches!(records[0], Record::ShellStart(_)));
-        assert!(matches!(records[1], Record::ShellEnd(_)));
-        let end = records[1].call().unwrap();
-        assert_eq!(records[0].call().unwrap().session_id, end.session_id);
-        assert!(end.argv.is_none());
-        assert_eq!(end.exit_status, Some(3));
-        assert_eq!(end.bytes_in, input.len() as u64);
-        assert_eq!(end.bytes_out, output.len() as u64);
-        assert!(
-            !fs::read_to_string(root.path().join(AUDIT_FILE))?
-                .contains("shell-stdin-sentinel-4421")
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn shell_signal_exit_does_not_invent_the_pty_fallback_as_a_real_exit_status() -> Result<()>
-    {
-        use tokio::io::split;
-        let root = tempfile::tempdir()?;
-        let audit = Audit::start(root.path());
-        let call = audit.call("peer-a".into(), None, Some("shell".into()), Kind::Shell);
-        let (mut client, server) = tokio::io::duplex(65536);
-        let serving = tokio::spawn(async move {
-            let (mut read, mut write) = split(server);
-            scope(
-                Some(call),
-                crate::services::shell::serve_shell_session(&mut read, &mut write, "peer-a"),
-            )
-            .await
-        });
-        crate::services::shell::write_client_stdin(&mut client, b"kill -KILL $$\n").await?;
-        let code = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                match crate::services::shell::read_server_frame(&mut client).await? {
-                    Some(crate::services::shell::ServerFrame::Exit(code)) => {
-                        return Ok::<_, anyhow::Error>(code);
-                    }
-                    Some(_) => {}
-                    None => anyhow::bail!("shell closed without its wire exit code"),
-                }
-            }
-        })
-        .await??;
-        assert_eq!(code, 1, "retain the existing PTY wire fallback");
-        serving.await??;
-        assert!(audit.drain(Duration::from_secs(2)).await);
-        let records = read(root.path(), None, None)?.records;
-        assert_eq!(records.len(), 2);
-        let Record::ShellEnd(end) = &records[1] else {
-            panic!("missing shell end");
-        };
-        assert!(end.exit_status.is_none(), "a signal is not a real exit 1");
-        assert_eq!(end.outcome, Some(Outcome::Ok));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn real_exec_records_nonzero_exit_payload_counts_and_spawn_failure_without_output_content()
-    -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let script = root.path().join("emit.sh");
-        fs::write(&script, b"AUDIT_PRIVATE_VALUE=environment-sentinel-4916; export AUDIT_PRIVATE_VALUE; printf '%s' \"$AUDIT_PRIVATE_VALUE\"; printf output-sentinel-6124 >&2; exit 7\n")?;
-        let mut files = AuditFiles::new(
-            root.path().into(),
-            Options {
-                max_file_bytes: 1,
-                ..Options::default()
-            },
-        );
-        let audit = Audit::with_sink(16, 65536, move |record| files.append(record));
-        let argv = vec!["/bin/sh".into(), script.to_string_lossy().into_owned()];
-        let (output, code) = run_audited_exec(&audit, argv.clone()).await?;
-        assert_eq!(code, 7);
-        assert_eq!(
-            output.len(),
-            b"environment-sentinel-4916output-sentinel-6124".len()
-        );
-        let (_, code) = run_audited_exec(&audit, vec!["/missing-audit-command".into()]).await?;
-        assert_eq!(code, 127);
-        assert!(audit.drain(Duration::from_secs(2)).await);
-        let records = read(root.path(), None, None)?.records;
-        assert_eq!(records.len(), 4);
-        let end = records[1].call().unwrap();
-        assert_eq!(end.argv.as_ref(), Some(&argv));
-        assert_eq!(end.exit_status, Some(7));
-        assert_eq!(end.outcome, Some(Outcome::Ok));
-        assert_eq!(end.bytes_in, 0);
-        assert_eq!(end.bytes_out, output.len() as u64);
-        let failed = records[3].call().unwrap();
-        assert_eq!(failed.outcome, Some(Outcome::SpawnFailed));
-        assert!(
-            failed.exit_status.is_none(),
-            "a failed spawn has no child exit status"
-        );
-        assert_eq!(failed.code.as_deref(), Some("fabric:spawn_failed"));
-        let paths = audit_paths(root.path())?;
-        assert_eq!(paths.len(), 4, "each real event must exercise rotation");
-        let text = paths
-            .iter()
-            .map(fs::read_to_string)
-            .collect::<io::Result<Vec<_>>>()?
-            .join("\n");
-        for secret in [
-            "environment-sentinel-4916",
-            "output-sentinel-6124",
-            "AUDIT_PRIVATE_VALUE",
-        ] {
-            assert!(!text.contains(secret), "audit retained process content");
-        }
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn preauth_flood_preserves_real_calls_and_reports_suppression() -> Result<()> {
-        let (entered_tx, entered_rx) = mpsc::sync_channel(1);
-        let (release_tx, release_rx) = mpsc::sync_channel(1);
-        let output = Arc::new(Mutex::new(Vec::new()));
-        let records = output.clone();
-        let mut first = true;
-        let audit = Audit::with_sink(16, 65536, move |record| {
-            if first {
-                first = false;
-                entered_tx.send(()).unwrap();
-                release_rx.recv().unwrap();
-            }
-            records.lock().unwrap().push(record.clone());
-            Ok(())
-        });
-        audit.preauth_refused("untrusted".into(), None, "exec");
-        tokio::task::spawn_blocking(move || entered_rx.recv().unwrap()).await?;
-        for n in 0..20_000 {
-            audit.preauth_refused("untrusted".into(), None, "exec");
-            audit.preauth_refused(format!("rotating-key-{n}"), None, "shell");
-            audit.preauth_refused(format!("unrelated-{n}"), None, "sync");
-        }
-        assert!(audit.shared.preauth_records.load(Ordering::Acquire) <= 4);
-        assert!(audit.shared.preauth.lock().unwrap().pairs.len() <= 128);
-        let call = audit.call("trusted".into(), None, Some("exec".into()), Kind::Exec);
-        scope(Some(call), async {
-            let guard = exec_attempt().unwrap();
-            guard.start_exec(&["true".into()]);
-            guard.finish(Outcome::Ok, Some(0), None);
-        })
-        .await;
-        assert_eq!(audit.status().dropped_records, 0);
-        release_tx.send(())?;
-        assert!(audit.drain(Duration::from_secs(3)).await);
-        // Advance only the coalescing clock to keep this test independent of
-        // wall-clock scheduling, without weakening the once-per-second rule.
-        {
-            let mut state = audit.shared.preauth.lock().unwrap();
-            state.window -= Duration::from_secs(1);
-            state
-                .pairs
-                .get_mut(&("untrusted".into(), "exec".into()))
-                .unwrap()
-                .last -= Duration::from_secs(3);
-        }
-        audit.preauth_refused("untrusted".into(), None, "exec");
-        assert!(audit.drain(Duration::from_secs(3)).await);
-        let records = output.lock().unwrap();
-        assert_eq!(
-            records
-                .iter()
-                .filter(|r| matches!(r, Record::ExecStart(_)))
-                .count(),
-            1
-        );
-        assert_eq!(
-            records
-                .iter()
-                .filter(|r| matches!(r, Record::ExecEnd(_)))
-                .count(),
-            1
-        );
-        let last = records.last().unwrap().call().unwrap();
-        assert_eq!(last.suppressed_refusals, 20_000);
-        assert_eq!(last.other_refusals_suppressed, 19_997);
-        assert!(last.argv.is_none());
-        assert_eq!(audit.status().dropped_records, 0);
-        Ok(())
-    }
-
     #[tokio::test]
     async fn separator_heavy_argv_is_truncated_without_losing_call_or_amplifying_queue()
     -> Result<()> {
@@ -1691,14 +1277,16 @@ mod tests {
         scope(Some(call), async {}).await;
         let denied = audit.call("peer-a".into(), None, Some("exec".into()), Kind::Exec);
         denied.refused(crate::error::ErrorCode::PeerNotPermittedForService);
-        let shell = audit.call(
+        let cancelled = audit.call(
             "peer-b".into(),
             Some("server".into()),
-            Some("shell".into()),
-            Kind::Shell,
+            Some("plugin-shell".into()),
+            Kind::Exec,
         );
-        scope(Some(shell), async {
-            drop(fabric_service_api::audit::shell_start().unwrap());
+        scope(Some(cancelled), async {
+            let guard = exec_attempt().unwrap();
+            guard.start_exec(&["fabric-shell".into(), "serve".into()]);
+            drop(guard);
         })
         .await;
         assert!(audit.drain(Duration::from_secs(2)).await);
@@ -1721,7 +1309,7 @@ mod tests {
         );
         assert!(matches!(
             &records[4],
-            Record::ShellEnd(CallRecord {
+            Record::ExecEnd(CallRecord {
                 outcome: Some(Outcome::Cancelled),
                 exit_status: None,
                 ..

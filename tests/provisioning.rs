@@ -235,13 +235,13 @@ fn add_inbound_only_marks_the_peer_and_refuses_the_opposite_flag() -> Result<()>
             "phone",
             "--inbound-only",
             "--allow",
-            "echo,web",
+            "echo,dial:web",
         ],
     )?)?;
     let peers = stdout(fabric(&home, &["peers"])?)?;
     assert_eq!(
         peers,
-        format!("{phone}\tphone\tinbound-only,echo,web"),
+        format!("{phone}\tphone\tinbound-only,echo,dial:web"),
         "peers did not say so"
     );
     let file = fs::read_to_string(home.join("peers.toml"))?;
@@ -250,7 +250,7 @@ fn add_inbound_only_marks_the_peer_and_refuses_the_opposite_flag() -> Result<()>
     // A later add without the flag keeps it, and the grants it was given.
     stdout(fabric(&home, &["add", &phone, "phone"])?)?;
     let peers = stdout(fabric(&home, &["peers"])?)?;
-    assert!(peers.contains("inbound-only,echo,web"), "{peers}");
+    assert!(peers.contains("inbound-only,echo,dial:web"), "{peers}");
 
     // The opposite flag on an existing peer is refused and changes nothing.
     let refused = fabric(&home, &["add", &phone, "phone", "--dial-only"])?;
@@ -264,7 +264,7 @@ fn add_inbound_only_marks_the_peer_and_refuses_the_opposite_flag() -> Result<()>
     let refused = fabric(&home, &["add", &ci, "ci", "--inbound-only"])?;
     assert!(!refused.status.success());
     let peers = stdout(fabric(&home, &["peers"])?)?;
-    assert!(peers.contains(&format!("{phone}\tphone\tinbound-only,echo,web")));
+    assert!(peers.contains(&format!("{phone}\tphone\tinbound-only,echo,dial:web")));
     assert!(peers.contains(&format!("{ci}\tci\tdial-only")));
 
     // Removing the peer is the only way back.

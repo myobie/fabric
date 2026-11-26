@@ -1,6 +1,6 @@
 //! Best-effort durable ownership of service children. Storage is bounded so
 //! remote commands remain available when an operator needs to repair the disk.
-use fabric_service_api::child_tracking::{Owner, Record};
+use fabric_plugin::child_tracking::{Owner, Record};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, OpenOptions},
@@ -515,7 +515,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let ledger = Arc::new(Ledger::start(root.path()));
         let lock = ledger.inner.write.lock().unwrap();
-        let children = fabric_service_api::child_tracking::Children::default()
+        let children = fabric_plugin::child_tracking::Children::default()
             .with_owner(ledger.clone(), "stalled-storage".into());
         let mut command = tokio::process::Command::new("/bin/sh");
         command
@@ -523,7 +523,7 @@ mod tests {
             .stdout(std::process::Stdio::piped());
         let mut child = tokio::time::timeout(
             Duration::from_secs(3),
-            children.scope(fabric_service_api::child_spawn::spawn(
+            children.scope(fabric_plugin::child_spawn::spawn(
                 "stalled ownership storage",
                 command,
             )),

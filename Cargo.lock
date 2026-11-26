@@ -991,7 +991,7 @@ dependencies = [
  "clap",
  "crossterm",
  "data-encoding",
- "fabric-service-api",
+ "fabric-plugin",
  "flate2",
  "http-body-util",
  "hyper",
@@ -1024,14 +1024,52 @@ dependencies = [
 ]
 
 [[package]]
-name = "fabric-service-api"
+name = "fabric-exec"
 version = "0.9.4"
 dependencies = [
  "anyhow",
+ "fabric-plugin",
  "libc",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "fabric-plugin"
+version = "0.9.4"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
  "tokio",
  "tokio-util",
  "tracing",
+]
+
+[[package]]
+name = "fabric-send-file"
+version = "0.9.4"
+dependencies = [
+ "anyhow",
+ "fabric-plugin",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "fabric-shell"
+version = "0.9.4"
+dependencies = [
+ "anyhow",
+ "crossterm",
+ "fabric-plugin",
+ "libc",
+ "portable-pty",
+ "tempfile",
+ "tokio",
+ "tokio-util",
 ]
 
 [[package]]

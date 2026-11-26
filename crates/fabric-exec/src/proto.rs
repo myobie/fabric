@@ -1,4 +1,5 @@
-//! `fabric exec` — the scriptable, non-interactive counterpart to `shell`.
+//! The `fabric exec` protocol: the scriptable, non-interactive counterpart to
+//! `fabric shell`.
 //!
 //! Where `shell` runs a remote process on a PTY and pipes it interactively,
 //! `exec` runs a command with no tty, captures its stdout and stderr as separate
@@ -7,23 +8,20 @@
 //! (`out=$(fabric exec vps -- cat /etc/hostname)`), with none of the
 //! pipe-into-an-interactive-shell gymnastics.
 //!
-//! Security mirrors `shell`: this is arbitrary remote command execution. A
-//! daemon only runs an incoming exec when that peer's `allow` array contains
-//! `exec`. An omitted grant denies the service.
+//! Security mirrors `shell`: this is arbitrary remote command execution. The
+//! daemon lets a stream in only when the peer is granted `plugin:exec` (or a
+//! part of it), and this side runs a command only when the peer may use the
+//! part `run`.
 
-use crate::error::{self, ErrorCode};
 use anyhow::{Context, Result, bail};
-use fabric_service_api::audit;
-use fabric_service_api::{BoxFuture, Bridge, Notice, PeerStream, Protocol, Service};
+use fabric_plugin::codes;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     process::Command,
 };
 
-pub const EXEC_ALPN: &[u8] = b"fabric/exec/0";
-pub const EXEC_PROTOCOL: &str = "fabric/exec/0";
-/// The word a peer's allow array uses for this service.
-pub const SERVICE: &str = "exec";
+/// The part a peer must be granted to run a command.
+pub const RUN: &str = "run";
 
 const MAX_FRAME_LEN: usize = 1024 * 1024;
 const CLIENT_ARGV: u8 = 1;
@@ -33,7 +31,7 @@ const SERVER_EXIT: u8 = 19;
 const SERVER_ERROR: u8 = 20;
 
 /// Exit code sent when policy refuses exec (mirrors `shell`'s 126).
-pub const EXIT_EXEC_DISABLED: i32 = fabric_service_api::REFUSED_EXIT_CODE;
+pub const EXIT_EXEC_DISABLED: i32 = fabric_plugin::REFUSED_EXIT_CODE;
 /// Exit code sent when the requested command could not be spawned (mirrors sh 127).
 const EXIT_SPAWN_FAILED: i32 = 127;
 /// How long to keep forwarding pipe output after the command has exited. The
@@ -56,8 +54,10 @@ where
 {
     serve_exec_failure(
         send,
-        &ErrorCode::PeerNotPermittedForService
-            .reason("refused service \"exec\": add exec to this peer's allow array in peers.toml"),
+        &codes::reason(
+            "peer_not_permitted_for_service",
+            "refused service \"exec\": grant plugin:exec/run to this peer in peers.toml",
+        ),
         EXIT_EXEC_DISABLED,
     )
     .await
@@ -70,78 +70,6 @@ where
 {
     write_server_frame(send, ServerFrame::Error(message.to_string())).await?;
     write_server_frame(send, ServerFrame::Exit(exit_code)).await
-}
-
-const PROTOCOLS: &[Protocol] = &[Protocol {
-    alpn: EXEC_ALPN,
-    resumable: false,
-    accept_event: "builtin_exec_accept",
-}];
-
-/// The exec service, as the base network sees it.
-#[derive(Debug, Default)]
-pub struct Exec;
-
-impl Service for Exec {
-    fn name(&self) -> &'static str {
-        SERVICE
-    }
-
-    fn protocols(&self) -> &'static [Protocol] {
-        PROTOCOLS
-    }
-
-    fn serve(&self, stream: PeerStream) -> BoxFuture<'static, Result<()>> {
-        Box::pin(async move {
-            let PeerStream {
-                peer,
-                mut read,
-                mut write,
-                ..
-            } = stream;
-            serve_exec_session(&mut read, &mut write, &peer).await?;
-            write.shutdown().await?;
-            Ok(())
-        })
-    }
-
-    /// The local `fabric exec` otherwise sees only the stream end, and could
-    /// not tell a refusal (126) from a command that failed to start (1).
-    fn notice(&self, notice: &Notice<'_>) -> Option<Vec<u8>> {
-        // Each carries its code (docs/errors.md): the one the denial or the
-        // failure already named, else the one its kind means.
-        let coded = |error: &str, otherwise: ErrorCode, what: &str| {
-            error::code_in_text(error)
-                .unwrap_or(otherwise)
-                .reason(&format!("{what}: {}", error::without_tokens(error)))
-        };
-        let (message, exit_code) = match notice {
-            Notice::Refused { error } => (
-                coded(
-                    error,
-                    ErrorCode::PeerNotPermittedForService,
-                    "refused service \"exec\"",
-                ),
-                EXIT_EXEC_DISABLED,
-            ),
-            Notice::Unavailable { error } => (
-                coded(
-                    error,
-                    ErrorCode::ServiceUnavailable,
-                    "failed to start service \"exec\"",
-                ),
-                1,
-            ),
-            _ => return None,
-        };
-        let mut bytes = encode_frame(SERVER_ERROR, message.as_bytes())?;
-        bytes.extend(encode_frame(SERVER_EXIT, &exit_code.to_be_bytes())?);
-        Some(bytes)
-    }
-
-    fn bridge(&self) -> Bridge {
-        Bridge::WholeReply
-    }
 }
 
 /// Drive the client side of a `fabric exec` session over the daemon-provided
@@ -180,9 +108,9 @@ where
             ServerFrame::Error(message) => {
                 // The error line every command ends with (docs/errors.md),
                 // naming the code the peer sent, or the one its old text means.
-                let code = error::code_in_text(&message).unwrap_or(ErrorCode::Internal);
-                let text = error::without_tokens(&message);
-                let line = code.reason(&format!("peer {peer:?} {text}"));
+                let code = codes::code_in_text(&message).unwrap_or("internal");
+                let text = codes::without_tokens(&message);
+                let line = codes::reason(code, &format!("peer {peer:?} {text}"));
                 stderr
                     .write_all(format!("Error: {line}\n").as_bytes())
                     .await?;
@@ -214,89 +142,16 @@ where
     Ok(exit_code.unwrap_or(1))
 }
 
-/// Server side of an exec session: read the argv, spawn the command with no tty
-/// and a null stdin, stream its stdout and stderr back as separate frames, then
-/// send the process's exit code.
-/// `PATH` for a spawned command: fabric's own directory, then whatever the
-/// daemon inherited.
-///
-/// Prepended rather than appended, so the fabric that answers is the one
-/// actually running this daemon rather than an older copy earlier in the path.
-/// Absent or unresolvable, the inherited value is returned unchanged: a spawned
-/// command with a slightly short PATH is a much smaller problem than one with no
-/// PATH at all.
-pub fn exec_path_env() -> String {
-    let inherited = std::env::var("PATH").unwrap_or_default();
-    let Some(dir) = std::env::current_exe().ok().and_then(|exe| {
-        fabric_dir(
-            &exe,
-            std::env::args_os()
-                .next()
-                .map(std::path::PathBuf::from)
-                .as_deref(),
-        )
-    }) else {
-        return inherited;
-    };
-    let dir = dir.display().to_string();
-    if inherited.is_empty() {
-        return dir;
-    }
-    if inherited.split(':').any(|entry| entry == dir) {
-        return inherited;
-    }
-    format!("{dir}:{inherited}")
-}
-
-/// The directory of the fabric that a spawned command should find first.
-///
-/// A macOS service can run a signed copy inside an app bundle. That directory
-/// holds no `git-remote-fabric`. launchd's argv[0] names the installed binary
-/// the app mirrors, so its directory is used instead.
-fn fabric_dir(
-    exe: &std::path::Path,
-    argv0: Option<&std::path::Path>,
-) -> Option<std::path::PathBuf> {
-    let in_app = exe
-        .parent()
-        .and_then(std::path::Path::parent)
-        .and_then(std::path::Path::parent)
-        .is_some_and(|bundle| {
-            bundle
-                .extension()
-                .is_some_and(|extension| extension == "app")
-        });
-    if in_app
-        && let Some(argv0) = argv0
-        && argv0.is_absolute()
-    {
-        return argv0.parent().map(std::path::Path::to_path_buf);
-    }
-    exe.parent().map(std::path::Path::to_path_buf)
-}
-
 pub async fn serve_exec_session<R, W>(recv: &mut R, send: &mut W, peer: &str) -> Result<()>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let mut audit = audit::exec_attempt();
-    let counts = audit.as_ref().map(|audit| audit.counts());
     let argv = match read_argv(recv).await? {
         Some(argv) => argv,
         None => return Ok(()),
     };
-    if let Some(audit) = &audit {
-        audit.start_exec(&argv);
-    }
     if argv.is_empty() {
-        if let Some(audit) = audit.take() {
-            audit.finish(
-                audit::Outcome::SpawnFailed,
-                None,
-                Some(ErrorCode::SpawnFailed.as_str()),
-            );
-        }
         write_server_frame(send, ServerFrame::Error("empty command".to_string())).await?;
         return write_server_frame(send, ServerFrame::Exit(EXIT_SPAWN_FAILED)).await;
     }
@@ -304,22 +159,6 @@ where
     let mut command = Command::new(&argv[0]);
     command
         .args(&argv[1..])
-        // Put fabric's own directory on PATH for the spawned command.
-        //
-        // The daemon inherits a minimal environment, so `fabric exec <peer> --
-        // fabric ...` failed with "No such file or directory" even though fabric
-        // was plainly installed. A login shell found it, because a profile adds
-        // the directory; a bare exec did not.
-        //
-        // That is not a cosmetic gap. `fabric update` is deliberately local-only
-        // BECAUSE a fleet sweep composes as `fabric exec <peer> -- fabric
-        // update`. If that composition does not resolve, the argument for
-        // leaving out a sweep subcommand is not true.
-        //
-        // The running binary's own directory, not a login shell: it is
-        // deterministic, it runs no profile code we do not control, and it makes
-        // `fabric exec <peer> -- fabric <anything>` work by construction.
-        .env("PATH", exec_path_env())
         // Markers so the spawned command (and any shell it sources) can tell it is
         // running under fabric exec — in the daemon's session, not the caller's.
         // FABRIC_PEER is the connecting peer's NodeID — who ran this command.
@@ -330,7 +169,7 @@ where
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
 
-    let mut child = match fabric_service_api::child_spawn::spawn(
+    let mut child = match fabric_plugin::child_spawn::spawn_in_caller_group(
         &format!("exec {:?} for {peer}", argv[0]),
         command,
     )
@@ -338,19 +177,12 @@ where
     {
         Ok(child) => child,
         Err(error) => {
-            if let Some(audit) = audit.take() {
-                audit.finish(
-                    audit::Outcome::SpawnFailed,
-                    None,
-                    Some(ErrorCode::SpawnFailed.as_str()),
-                );
-            }
             write_server_frame(
                 send,
-                ServerFrame::Error(
-                    ErrorCode::SpawnFailed
-                        .reason(&format!("failed to spawn {:?}: {error}", argv[0])),
-                ),
+                ServerFrame::Error(codes::reason(
+                    "spawn_failed",
+                    &format!("failed to spawn {:?}: {error}", argv[0]),
+                )),
             )
             .await?;
             return write_server_frame(send, ServerFrame::Exit(EXIT_SPAWN_FAILED)).await;
@@ -359,11 +191,11 @@ where
 
     // Read on threads of their own, never on a runtime worker (see child_pipes).
     let pipe_label = format!("exec {:?} for {peer}", argv[0]);
-    let mut stdout = fabric_service_api::child_pipes::stdout_reader(
+    let mut stdout = fabric_plugin::child_pipes::stdout_reader(
         child.stdout.take().context("child stdout missing")?,
         &pipe_label,
     )?;
-    let mut stderr = fabric_service_api::child_pipes::stderr_reader(
+    let mut stderr = fabric_plugin::child_pipes::stderr_reader(
         child.stderr.take().context("child stderr missing")?,
         &pipe_label,
     )?;
@@ -395,14 +227,12 @@ where
             result = stdout.read(&mut out_buf), if !out_done => match result? {
                 0 => out_done = true,
                 n => {
-                    if let Some(counts) = &counts { counts.add_out(n); }
                     write_server_frame(send, ServerFrame::Stdout(out_buf[..n].to_vec())).await?;
                 },
             },
             result = stderr.read(&mut err_buf), if !err_done => match result? {
                 0 => err_done = true,
                 n => {
-                    if let Some(counts) = &counts { counts.add_out(n); }
                     write_server_frame(send, ServerFrame::Stderr(err_buf[..n].to_vec())).await?;
                 },
             },
@@ -421,10 +251,6 @@ where
         },
     };
 
-    if let Some(audit) = &audit {
-        audit.observe_exit(audit::exit_status(status));
-    }
-
     // The command has exited. Forward what it left in the pipes, then stop at
     // end of file or after a short silence, whichever comes first: a pipe that
     // stays open now belongs to a descendant that outlived the command.
@@ -434,14 +260,12 @@ where
             result = stdout.read(&mut out_buf), if !out_done => match result? {
                 0 => out_done = true,
                 n => {
-                    if let Some(counts) = &counts { counts.add_out(n); }
                     write_server_frame(send, ServerFrame::Stdout(out_buf[..n].to_vec())).await?;
                 },
             },
             result = stderr.read(&mut err_buf), if !err_done => match result? {
                 0 => err_done = true,
                 n => {
-                    if let Some(counts) = &counts { counts.add_out(n); }
                     write_server_frame(send, ServerFrame::Stderr(err_buf[..n].to_vec())).await?;
                 },
             },
@@ -449,9 +273,6 @@ where
         }
     }
 
-    if let Some(audit) = audit.take() {
-        audit.finish(audit::Outcome::Ok, Some(audit::exit_status(status)), None);
-    }
     // `code()` is None when the child was killed by a signal; report 1 there.
     write_server_frame(send, ServerFrame::Exit(status.code().unwrap_or(1))).await
 }
@@ -542,17 +363,6 @@ where
     Ok(Some((header[0], payload)))
 }
 
-fn encode_frame(kind: u8, payload: &[u8]) -> Option<Vec<u8>> {
-    if payload.len() > MAX_FRAME_LEN {
-        return None;
-    }
-    let mut frame = Vec::with_capacity(5 + payload.len());
-    frame.push(kind);
-    frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    frame.extend_from_slice(payload);
-    Some(frame)
-}
-
 async fn write_frame<W>(write: &mut W, kind: u8, payload: &[u8]) -> Result<()>
 where
     W: AsyncWrite + Unpin,
@@ -565,6 +375,8 @@ where
     header[1..].copy_from_slice(&(payload.len() as u32).to_be_bytes());
     write.write_all(&header).await?;
     write.write_all(payload).await?;
+    // The stream may be this process's stdout: flush so a frame leaves now.
+    write.flush().await?;
     Ok(())
 }
 
@@ -896,145 +708,5 @@ mod tests {
             read_server_frame(&mut reader).await.unwrap(),
             Some(ServerFrame::Exit(EXIT_EXEC_DISABLED))
         ));
-    }
-}
-
-#[cfg(test)]
-mod notice_tests {
-    use super::*;
-
-    async fn frames(bytes: Vec<u8>) -> Vec<ServerFrame> {
-        let mut read = bytes.as_slice();
-        let mut frames = Vec::new();
-        while let Some(frame) = read_server_frame(&mut read).await.unwrap() {
-            frames.push(frame);
-        }
-        frames
-    }
-
-    #[tokio::test]
-    async fn a_refusal_reaches_the_local_command_as_error_then_126() {
-        let bytes = Exec
-            .notice(&Notice::Refused {
-                error: "not permitted",
-            })
-            .unwrap();
-        assert!(matches!(
-            frames(bytes).await.as_slice(),
-            [ServerFrame::Error(message), ServerFrame::Exit(126)]
-                if message
-                    == "fabric:peer_not_permitted_for_service refused service \"exec\": not permitted"
-        ));
-    }
-
-    /// A denial that already names its code keeps it, once, at the start.
-    #[tokio::test]
-    async fn a_coded_refusal_keeps_its_code_once() {
-        let bytes = Exec
-            .notice(&Notice::Refused {
-                error: "fabric:peer_not_in_allow_list node is not in fabric allow-list",
-            })
-            .unwrap();
-        assert!(matches!(
-            frames(bytes).await.as_slice(),
-            [ServerFrame::Error(message), ServerFrame::Exit(126)]
-                if message
-                    == "fabric:peer_not_in_allow_list refused service \"exec\": node is not in fabric allow-list"
-        ));
-    }
-
-    #[tokio::test]
-    async fn an_unopened_stream_reaches_the_local_command_as_error_then_1() {
-        let bytes = Exec
-            .notice(&Notice::Unavailable { error: "timed out" })
-            .unwrap();
-        assert!(matches!(
-            frames(bytes).await.as_slice(),
-            [ServerFrame::Error(message), ServerFrame::Exit(1)]
-                if message == "fabric:service_unavailable failed to start service \"exec\": timed out"
-        ));
-    }
-
-    #[test]
-    fn exec_has_nothing_to_say_about_a_resumable_session() {
-        assert!(Exec.notice(&Notice::Resumed).is_none());
-    }
-}
-
-#[cfg(test)]
-mod path_tests {
-    use super::*;
-
-    /// `fabric exec <peer> -- fabric ...` must resolve, because that composition
-    /// is the reason `fabric update` has no fleet-sweep subcommand. If it does
-    /// not resolve, the argument for the smaller scope is not true.
-    #[test]
-    fn a_spawned_command_can_find_the_fabric_that_spawned_it() {
-        let path = exec_path_env();
-        let dir = std::env::current_exe()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .display()
-            .to_string();
-        assert!(
-            path.split(':').any(|entry| entry == dir),
-            "the running fabric's directory is not on the spawned PATH:\n{path}"
-        );
-    }
-
-    /// A daemon running the signed copy inside the macOS app hands its
-    /// commands the installed directory, where `git-remote-fabric` lives.
-    #[test]
-    fn a_daemon_inside_the_app_hands_out_the_installed_directory() {
-        use std::path::{Path, PathBuf};
-        let app = Path::new("/Users/alex/Applications/Fabric.app/Contents/MacOS/fabric");
-        let installed = Path::new("/Users/alex/.local/bin/fabric");
-        assert_eq!(
-            fabric_dir(app, Some(installed)),
-            Some(PathBuf::from("/Users/alex/.local/bin"))
-        );
-        assert_eq!(
-            fabric_dir(app, Some(Path::new("fabric"))),
-            Some(PathBuf::from(
-                "/Users/alex/Applications/Fabric.app/Contents/MacOS"
-            ))
-        );
-        assert_eq!(
-            fabric_dir(installed, Some(Path::new("/opt/elsewhere/fabric"))),
-            Some(PathBuf::from("/Users/alex/.local/bin"))
-        );
-    }
-
-    /// Prepended, so the fabric that answers is the one running this daemon and
-    /// not an older copy sitting earlier in the inherited path.
-    #[test]
-    fn fabric_comes_before_whatever_was_inherited() {
-        let path = exec_path_env();
-        let dir = std::env::current_exe()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .display()
-            .to_string();
-        assert_eq!(
-            path.split(':').next(),
-            Some(dir.as_str()),
-            "fabric's directory is not first:\n{path}"
-        );
-    }
-
-    /// Whatever the daemon inherited has to survive. A command that gains fabric
-    /// and loses `sh` is worse off than before.
-    #[test]
-    fn the_inherited_path_is_kept() {
-        let inherited = std::env::var("PATH").unwrap_or_default();
-        let path = exec_path_env();
-        for entry in inherited.split(':').filter(|entry| !entry.is_empty()) {
-            assert!(
-                path.split(':').any(|kept| kept == entry),
-                "the inherited entry {entry} was dropped:\n{path}"
-            );
-        }
     }
 }

@@ -3,8 +3,8 @@
     {
       "allow": [
         "echo",
-        "web",
-        "send-file"
+        "dial:web",
+        "plugin:send-file"
       ],
       "dial_only": false,
       "inbound_only": false,

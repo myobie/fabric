@@ -191,7 +191,7 @@ impl TrustRule {
             }
         }
         for service in self.allow.iter().chain(&self.deny) {
-            validate_service_name(service, &self.who)?;
+            GrantName::parse(service).with_context(|| format!("trust rule for {}", self.who))?;
         }
         if self.allow.iter().any(|service| service == EVERYTHING) {
             bail!(
@@ -209,19 +209,138 @@ impl TrustRule {
     }
 }
 
-fn validate_service_name(service: &str, who: &Subject) -> Result<()> {
-    if service == EVERYTHING {
-        return Ok(());
-    }
-    let valid = !service.is_empty()
-        && service.len() <= 64
-        && service
+/// Can `name` name a plugin instance? Its grants are `plugin:NAME/PART`, so it
+/// holds no `/`.
+pub fn valid_plugin_instance(name: &str) -> bool {
+    valid_name(name)
+}
+
+/// Capabilities of fabric itself that a rule grants by their bare name. Every
+/// other grant names an exposure (`dial:NAME`) or a plugin (`plugin:NAME` or
+/// `plugin:NAME/PART`).
+pub const CORE_CAPABILITIES: &[&str] = &["echo"];
+
+/// What one `allow` or `deny` entry names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GrantName<'a> {
+    /// `"*"`: everything (deny only).
+    Everything,
+    /// A core capability, such as `echo`.
+    Core(&'a str),
+    /// `dial:NAME`: a plain exposure.
+    Dial(&'a str),
+    /// `plugin:NAME`: every part of a plugin instance.
+    Plugin(&'a str),
+    /// `plugin:NAME/PART`: one part of a plugin instance.
+    Part(&'a str, &'a str),
+}
+
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
             .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"-_.:/".contains(&byte));
-    if !valid {
-        bail!("trust rule for {who}: {service:?} is not a service name");
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+}
+
+fn valid_part(part: &str) -> bool {
+    !part.is_empty()
+        && part.len() <= 128
+        && part
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_.:/".contains(&byte))
+}
+
+impl<'a> GrantName<'a> {
+    /// Parse one entry, with advice when it is not one of the kinds.
+    pub fn parse(raw: &'a str) -> Result<Self> {
+        if raw == EVERYTHING {
+            return Ok(GrantName::Everything);
+        }
+        if let Some(name) = raw.strip_prefix("dial:") {
+            // An exposure is named by its protocol, which may hold `/` and `:`.
+            if !valid_part(name) {
+                bail!("{raw:?}: {name:?} is not an exposure name");
+            }
+            return Ok(GrantName::Dial(name));
+        }
+        if let Some(rest) = raw.strip_prefix("plugin:") {
+            return match rest.split_once('/') {
+                Some((name, part)) => {
+                    if !valid_name(name) {
+                        bail!("{raw:?}: {name:?} is not a plugin name");
+                    }
+                    if !valid_part(part) {
+                        bail!("{raw:?}: {part:?} is not a part name");
+                    }
+                    Ok(GrantName::Part(name, part))
+                }
+                None => {
+                    if !valid_name(rest) {
+                        bail!("{raw:?}: {rest:?} is not a plugin name");
+                    }
+                    Ok(GrantName::Plugin(rest))
+                }
+            };
+        }
+        if let Some(core) = CORE_CAPABILITIES.iter().find(|core| **core == raw) {
+            return Ok(GrantName::Core(core));
+        }
+        if raw.contains(':') {
+            bail!(
+                "{raw:?}: a grant is dial:NAME, plugin:NAME, plugin:NAME/PART or a core capability ({})",
+                CORE_CAPABILITIES.join(", ")
+            );
+        }
+        bail!(
+            "{raw:?} needs a kind: write plugin:{raw} for a plugin, dial:{raw} for a service exposed with `fabric expose`, or name a core capability ({})",
+            CORE_CAPABILITIES.join(", ")
+        )
     }
-    Ok(())
+}
+
+/// Does an `allow` entry grant `request`? A request is a core capability,
+/// `dial:NAME`, `plugin:NAME` (any part of the plugin, which is what letting a
+/// stream in needs) or `plugin:NAME/PART`.
+fn allow_matches(entry: &str, request: &str) -> bool {
+    if entry == request {
+        return true;
+    }
+    match (GrantName::parse(entry), GrantName::parse(request)) {
+        (Ok(GrantName::Part(plugin, _)), Ok(GrantName::Plugin(wanted))) => plugin == wanted,
+        (Ok(GrantName::Plugin(plugin)), Ok(GrantName::Part(wanted, _))) => plugin == wanted,
+        _ => false,
+    }
+}
+
+/// Does a `deny` entry refuse `request`? Denying a plugin denies each part;
+/// denying a part leaves the rest of the plugin alone.
+fn deny_matches(entry: &str, request: &str) -> bool {
+    if entry == EVERYTHING || entry == request {
+        return true;
+    }
+    matches!(
+        (GrantName::parse(entry), GrantName::parse(request)),
+        (Ok(GrantName::Plugin(plugin)), Ok(GrantName::Part(wanted, _))) if plugin == wanted
+    )
+}
+
+/// The parts of one plugin a peer may use, as its plugin is told them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PartGrants {
+    /// Every part, including ones the plugin adds later, except `denied`.
+    pub all: bool,
+    /// The parts granted by name, when not `all`.
+    pub parts: Vec<String>,
+    /// Parts denied by name. They win over `all` and over `parts`.
+    pub denied: Vec<String>,
+}
+
+impl PartGrants {
+    pub fn allows(&self, part: &str) -> bool {
+        !self.denied.iter().any(|denied| denied == part)
+            && (self.all || self.parts.iter().any(|granted| granted == part))
+    }
 }
 
 /// The outcome of asking whether a node may use a service.
@@ -320,13 +439,13 @@ impl TrustRules {
         }
         if let Some(rule) = rules
             .iter()
-            .find(|rule| rule.deny.iter().any(|s| s == service || s == EVERYTHING))
+            .find(|rule| rule.deny.iter().any(|s| deny_matches(s, service)))
         {
             return Decision::Denied { by: rule.who };
         }
         if rules
             .iter()
-            .any(|rule| rule.allow.iter().any(|s| s == service))
+            .any(|rule| rule.allow.iter().any(|s| allow_matches(s, service)))
         {
             return Decision::Permitted;
         }
@@ -348,15 +467,52 @@ impl TrustRules {
         {
             return Vec::new();
         }
-        let denied: HashSet<&str> = rules
-            .iter()
-            .flat_map(|rule| rule.deny.iter().map(String::as_str))
-            .collect();
         let mut grants: Vec<String> = Vec::new();
         for service in rules.iter().flat_map(|rule| &rule.allow) {
-            if !denied.contains(service.as_str()) && !grants.contains(service) {
+            let denied = rules
+                .iter()
+                .any(|rule| rule.deny.iter().any(|entry| deny_matches(entry, service)));
+            if !denied && !grants.contains(service) {
                 grants.push(service.clone());
             }
+        }
+        grants
+    }
+
+    /// Which parts of plugin `plugin` `node` may use. Call it once the
+    /// plugin itself is permitted; the plugin enforces the answer.
+    pub fn part_grants(
+        &self,
+        node: &EndpointId,
+        admitted_by: Option<&PublicKey>,
+        plugin: &str,
+        now: OffsetDateTime,
+    ) -> PartGrants {
+        let rules = self.applicable(node, admitted_by, now);
+        let mut grants = PartGrants::default();
+        for rule in &rules {
+            for entry in &rule.allow {
+                match GrantName::parse(entry) {
+                    Ok(GrantName::Plugin(name)) if name == plugin => grants.all = true,
+                    Ok(GrantName::Part(name, part))
+                        if name == plugin && !grants.parts.iter().any(|p| p == part) =>
+                    {
+                        grants.parts.push(part.to_string());
+                    }
+                    _ => {}
+                }
+            }
+            for entry in &rule.deny {
+                if let Ok(GrantName::Part(name, part)) = GrantName::parse(entry)
+                    && name == plugin
+                    && !grants.denied.iter().any(|p| p == part)
+                {
+                    grants.denied.push(part.to_string());
+                }
+            }
+        }
+        if grants.all {
+            grants.parts.clear();
         }
         grants
     }
@@ -534,19 +690,19 @@ mod tests {
             [[trust]]
             who = "key:{fleet}"
             name = "fleet"
-            allow = ["smalltalk", "mcp", "send-file"]
+            allow = ["plugin:smalltalk", "plugin:mcp", "plugin:send-file"]
 
             [[trust]]
             who = "key:{cloud}"
             name = "cloud"
-            allow = ["smalltalk"]
+            allow = ["plugin:smalltalk"]
             expires = "2026-12-31T00:00:00Z"
             ephemeral_after = "24h"
             max_members = 20
 
             [[trust]]
             who = "node:{main}"
-            allow = ["shell", "exec"]
+            allow = ["plugin:shell", "plugin:exec"]
 
             [[trust]]
             who = "node:{bad}"
@@ -568,7 +724,7 @@ mod tests {
     fn round_trips_through_toml() {
         let rule = TrustRule {
             name: Some("cloud".into()),
-            allow: vec!["smalltalk".into()],
+            allow: vec!["plugin:smalltalk".into()],
             expires: Some(at("2026-12-31T00:00:00Z")),
             ephemeral_after: Some(Duration::from_secs(90 * 60)),
             max_members: Some(3),
@@ -619,7 +775,19 @@ mod tests {
             ),
             (
                 format!("[[trust]]\nwho = \"key:{key}\"\nallow = [\"a b\"]\n"),
-                "not a service name",
+                "needs a kind",
+            ),
+            (
+                format!("[[trust]]\nwho = \"key:{key}\"\nallow = [\"shell\"]\n"),
+                "write plugin:shell for a plugin, dial:shell",
+            ),
+            (
+                format!("[[trust]]\nwho = \"key:{key}\"\nallow = [\"web:x\"]\n"),
+                "a grant is dial:NAME",
+            ),
+            (
+                format!("[[trust]]\nwho = \"key:{key}\"\nallow = [\"plugin:a b\"]\n"),
+                "not a plugin name",
             ),
             (
                 format!("[[trust]]\nwho = \"key:{key}\"\nmax_members = 0\n"),
@@ -646,27 +814,31 @@ mod tests {
     #[test]
     fn a_member_gets_its_key_grants_and_nothing_else() {
         let (key, node) = (id(), id());
-        let rules =
-            TrustRules::new(vec![rule(Subject::Key(key), &["smalltalk", "mcp"], &[])]).unwrap();
+        let rules = TrustRules::new(vec![rule(
+            Subject::Key(key),
+            &["plugin:smalltalk", "plugin:mcp"],
+            &[],
+        )])
+        .unwrap();
         assert_eq!(
-            rules.decide(&node, Some(&key), "mcp", now()),
+            rules.decide(&node, Some(&key), "plugin:mcp", now()),
             Decision::Permitted
         );
         assert_eq!(
-            rules.decide(&node, Some(&key), "shell", now()),
+            rules.decide(&node, Some(&key), "plugin:shell", now()),
             Decision::NotPermitted
         );
         assert_eq!(
-            rules.decide(&node, None, "mcp", now()),
+            rules.decide(&node, None, "plugin:mcp", now()),
             Decision::NotTrusted
         );
         assert_eq!(
-            rules.decide(&node, Some(&id()), "mcp", now()),
+            rules.decide(&node, Some(&id()), "plugin:mcp", now()),
             Decision::NotTrusted
         );
         assert_eq!(
             rules.grants(&node, Some(&key), now()),
-            vec!["smalltalk", "mcp"]
+            vec!["plugin:smalltalk", "plugin:mcp"]
         );
     }
 
@@ -674,25 +846,25 @@ mod tests {
     fn grants_add_up_across_node_and_key_rules() {
         let (key, node) = (id(), id());
         let rules = TrustRules::new(vec![
-            rule(Subject::Key(key), &["smalltalk"], &[]),
-            rule(Subject::Node(node), &["shell"], &[]),
+            rule(Subject::Key(key), &["plugin:smalltalk"], &[]),
+            rule(Subject::Node(node), &["plugin:shell"], &[]),
         ])
         .unwrap();
         assert_eq!(
-            rules.decide(&node, Some(&key), "shell", now()),
+            rules.decide(&node, Some(&key), "plugin:shell", now()),
             Decision::Permitted
         );
         assert_eq!(
-            rules.decide(&node, Some(&key), "smalltalk", now()),
+            rules.decide(&node, Some(&key), "plugin:smalltalk", now()),
             Decision::Permitted
         );
         assert_eq!(
-            rules.decide(&node, None, "smalltalk", now()),
+            rules.decide(&node, None, "plugin:smalltalk", now()),
             Decision::NotPermitted
         );
         assert_eq!(
             rules.grants(&node, Some(&key), now()),
-            vec!["shell", "smalltalk"]
+            vec!["plugin:shell", "plugin:smalltalk"]
         );
     }
 
@@ -700,30 +872,37 @@ mod tests {
     fn deny_always_wins() {
         let (key, node) = (id(), id());
         let rules = TrustRules::new(vec![
-            rule(Subject::Key(key), &["smalltalk", "shell"], &[]),
-            rule(Subject::Node(node), &[], &["shell"]),
+            rule(
+                Subject::Key(key),
+                &["plugin:smalltalk", "plugin:shell"],
+                &[],
+            ),
+            rule(Subject::Node(node), &[], &["plugin:shell"]),
         ])
         .unwrap();
         assert_eq!(
-            rules.decide(&node, Some(&key), "shell", now()),
+            rules.decide(&node, Some(&key), "plugin:shell", now()),
             Decision::Denied {
                 by: Subject::Node(node)
             }
         );
         assert_eq!(
-            rules.decide(&node, Some(&key), "smalltalk", now()),
+            rules.decide(&node, Some(&key), "plugin:smalltalk", now()),
             Decision::Permitted
         );
-        assert_eq!(rules.grants(&node, Some(&key), now()), vec!["smalltalk"]);
+        assert_eq!(
+            rules.grants(&node, Some(&key), now()),
+            vec!["plugin:smalltalk"]
+        );
         assert!(rules.trusts(&node, Some(&key), now()));
 
         let everything = TrustRules::new(vec![
-            rule(Subject::Key(key), &["smalltalk"], &[]),
-            rule(Subject::Node(node), &["shell"], &["*"]),
+            rule(Subject::Key(key), &["plugin:smalltalk"], &[]),
+            rule(Subject::Node(node), &["plugin:shell"], &["*"]),
         ])
         .unwrap();
         assert!(matches!(
-            everything.decide(&node, Some(&key), "smalltalk", now()),
+            everything.decide(&node, Some(&key), "plugin:smalltalk", now()),
             Decision::Denied { .. }
         ));
         assert!(everything.grants(&node, Some(&key), now()).is_empty());
@@ -733,28 +912,31 @@ mod tests {
     #[test]
     fn an_expired_key_trusts_nobody_but_node_rules_still_apply() {
         let (key, node) = (id(), id());
-        let mut key_rule = rule(Subject::Key(key), &["smalltalk"], &[]);
+        let mut key_rule = rule(Subject::Key(key), &["plugin:smalltalk"], &[]);
         key_rule.expires = Some(now());
         let rules = TrustRules::new(vec![key_rule.clone()]).unwrap();
         assert_eq!(
-            rules.decide(&node, Some(&key), "smalltalk", now()),
+            rules.decide(&node, Some(&key), "plugin:smalltalk", now()),
             Decision::NotTrusted
         );
         assert!(rules.accepted_keys(now()).is_empty());
         let before = now() - time::Duration::seconds(1);
         assert_eq!(
-            rules.decide(&node, Some(&key), "smalltalk", before),
+            rules.decide(&node, Some(&key), "plugin:smalltalk", before),
             Decision::Permitted
         );
 
-        let with_node =
-            TrustRules::new(vec![key_rule, rule(Subject::Node(node), &["shell"], &[])]).unwrap();
+        let with_node = TrustRules::new(vec![
+            key_rule,
+            rule(Subject::Node(node), &["plugin:shell"], &[]),
+        ])
+        .unwrap();
         assert_eq!(
-            with_node.decide(&node, Some(&key), "shell", now()),
+            with_node.decide(&node, Some(&key), "plugin:shell", now()),
             Decision::Permitted
         );
         assert_eq!(
-            with_node.decide(&node, Some(&key), "smalltalk", now()),
+            with_node.decide(&node, Some(&key), "plugin:smalltalk", now()),
             Decision::NotPermitted
         );
     }
@@ -764,7 +946,7 @@ mod tests {
         let key = id();
         let members: Vec<_> = (0..5).map(|_| id()).collect();
         let mut rules =
-            TrustRules::new(vec![rule(Subject::Key(key), &["smalltalk"], &[])]).unwrap();
+            TrustRules::new(vec![rule(Subject::Key(key), &["plugin:smalltalk"], &[])]).unwrap();
         assert!(
             members
                 .iter()
@@ -783,12 +965,70 @@ mod tests {
     fn upsert_replaces_by_subject_and_validates() {
         let key = id();
         let mut rules = TrustRules::default();
-        rules.upsert(rule(Subject::Key(key), &["a"], &[])).unwrap();
-        rules.upsert(rule(Subject::Key(key), &["b"], &[])).unwrap();
+        rules
+            .upsert(rule(Subject::Key(key), &["dial:a"], &[]))
+            .unwrap();
+        rules
+            .upsert(rule(Subject::Key(key), &["dial:b"], &[]))
+            .unwrap();
         assert_eq!(rules.rules().len(), 1);
-        assert_eq!(rules.rules()[0].allow, vec!["b"]);
+        assert_eq!(rules.rules()[0].allow, vec!["dial:b"]);
         assert!(rules.upsert(rule(Subject::Key(key), &["*"], &[])).is_err());
-        assert_eq!(rules.rules()[0].allow, vec!["b"]);
+        assert_eq!(rules.rules()[0].allow, vec!["dial:b"]);
+    }
+
+    #[test]
+    fn a_plugin_grant_covers_every_part_and_a_part_grant_only_its_own() {
+        let (key, node) = (id(), id());
+        let rules = TrustRules::new(vec![
+            rule(
+                Subject::Key(key),
+                &["plugin:git/read", "dial:web", "echo"],
+                &[],
+            ),
+            rule(Subject::Node(node), &["plugin:mcp"], &["plugin:mcp/delete"]),
+        ])
+        .unwrap();
+        let decide = |service| rules.decide(&node, Some(&key), service, now());
+        // Letting a stream in needs any part of the plugin.
+        assert_eq!(decide("plugin:git"), Decision::Permitted);
+        assert_eq!(decide("plugin:git/read"), Decision::Permitted);
+        assert_eq!(decide("plugin:git/write"), Decision::NotPermitted);
+        assert_eq!(decide("plugin:mcp"), Decision::Permitted);
+        assert_eq!(decide("plugin:mcp/search"), Decision::Permitted);
+        assert!(matches!(
+            decide("plugin:mcp/delete"),
+            Decision::Denied { .. }
+        ));
+        assert_eq!(decide("dial:web"), Decision::Permitted);
+        assert_eq!(decide("plugin:web"), Decision::NotPermitted);
+        assert_eq!(decide("echo"), Decision::Permitted);
+
+        let git = rules.part_grants(&node, Some(&key), "git", now());
+        assert!(!git.all);
+        assert!(git.allows("read") && !git.allows("write"));
+        let mcp = rules.part_grants(&node, Some(&key), "mcp", now());
+        assert!(mcp.all);
+        assert!(mcp.allows("search") && mcp.allows("added-later") && !mcp.allows("delete"));
+    }
+
+    #[test]
+    fn denying_a_plugin_denies_its_parts_and_star_denies_everything() {
+        let node = id();
+        let rules = TrustRules::new(vec![rule(
+            Subject::Node(node),
+            &["plugin:git/read"],
+            &["plugin:git"],
+        )])
+        .unwrap();
+        assert!(matches!(
+            rules.decide(&node, None, "plugin:git/read", now()),
+            Decision::Denied { .. }
+        ));
+        assert!(matches!(
+            rules.decide(&node, None, "plugin:git", now()),
+            Decision::Denied { .. }
+        ));
     }
 
     #[test]

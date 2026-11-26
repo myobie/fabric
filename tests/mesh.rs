@@ -94,7 +94,7 @@ async fn strangers_and_denied_nodes_are_refused() -> Result<()> {
 async fn connect_reaches_an_exec_exposure() -> Result<()> {
     let mesh = Mesh::start(2).await?;
     let (server, client) = (mesh.node(0), mesh.node(1));
-    mesh.trust(server, client, &["upper"]).await?;
+    mesh.trust(server, client, &["dial:upper"]).await?;
     mesh.trust(client, server, &[]).await?;
     server
         .ok(&["expose", "upper", "--exec", "--", "tr", "a-z", "A-Z"])
@@ -105,5 +105,57 @@ async fn connect_reaches_an_exec_exposure() -> Result<()> {
         .await?;
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(stdout(&output), "HELLO OVER FABRIC\n");
+    Ok(())
+}
+
+/// `fabric connect` says why it could not connect, on stderr with the code,
+/// and exits with the code's status: 77 for a refusal, 69 for a fault.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn connect_explains_a_refusal_a_missing_service_and_an_unreachable_peer() -> Result<()> {
+    let mesh = Mesh::start(3).await?;
+    let (server, client, stranger) = (mesh.node(0), mesh.node(1), mesh.node(2));
+    mesh.trust(server, client, &["dial:upper"]).await?;
+    mesh.trust(client, server, &[]).await?;
+    mesh.trust(stranger, server, &[]).await?;
+    server
+        .ok(&["expose", "upper", "--exec", "--", "tr", "a-z", "A-Z"])
+        .await?;
+    server
+        .ok(&["expose", "secret", "--exec", "--", "cat"])
+        .await?;
+
+    let cases: [(&support::mesh::Node, &str, &str, i32); 3] = [
+        (client, "secret", "peer_not_permitted_for_service", 77),
+        (client, "nothing-here", "service_not_exposed", 69),
+        (stranger, "upper", "peer_not_in_allow_list", 77),
+    ];
+    for (node, service, code, status) in cases {
+        let output = node.connect_with_input(server, service, b"x\n").await?;
+        let err = stderr(&output);
+        assert_eq!(
+            output.status.code(),
+            Some(status),
+            "{} connect {service}: {err}",
+            node.name
+        );
+        assert!(
+            err.contains(&format!("fabric:{code}")),
+            "{} connect {service}: {err}",
+            node.name
+        );
+        assert!(stdout(&output).is_empty());
+    }
+
+    // An unreachable peer: stopped, so nothing answers within the wait.
+    server.stop().await?;
+    let output = client
+        .run_with_input(&["connect", &server.name, "upper", "--wait", "1"], b"x\n")
+        .await?;
+    let err = stderr(&output);
+    assert_eq!(output.status.code(), Some(69), "{err}");
+    assert!(
+        err.contains("fabric:peer_offline") || err.contains("fabric:unreachable"),
+        "{err}"
+    );
     Ok(())
 }

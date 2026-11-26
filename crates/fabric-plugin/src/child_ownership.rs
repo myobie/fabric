@@ -51,6 +51,24 @@ impl Child {
         self.start_kill()?;
         self.wait().await.map(|_| ())
     }
+    /// Ask the command and its process group to end with SIGTERM, and kill
+    /// them if they have not after `grace`. A plugin uses the grace to end what
+    /// it started outside its group, such as a shell on a PTY.
+    pub async fn terminate(&mut self, grace: std::time::Duration) -> io::Result<()> {
+        if self.inner.id().is_some() {
+            unsafe {
+                libc::kill(-(self.pid as libc::pid_t), libc::SIGTERM);
+                libc::kill(self.pid as libc::pid_t, libc::SIGTERM);
+            }
+            if tokio::time::timeout(grace, self.inner.wait()).await.is_ok() {
+                // Exited; what is left of its group is still killed.
+                self.killed_group = false;
+                self.kill_group();
+                return Ok(());
+            }
+        }
+        self.kill().await
+    }
     pub async fn wait(&mut self) -> io::Result<ExitStatus> {
         let status = self.inner.wait().await?;
         // Normal completion ends this command's ownership. Preserve existing
@@ -145,6 +163,7 @@ pub(crate) fn spawn(
     children: Option<Children>,
     cancelled: Arc<std::sync::atomic::AtomicBool>,
     deadline: libc::timespec,
+    own_group: bool,
 ) -> io::Result<Child> {
     let parent_pid = unsafe { libc::getpid() };
     // Strong references pin the exact descriptors through fork: none can be
@@ -165,7 +184,7 @@ pub(crate) fn spawn(
             }
             // PTYs already made a new session/group. Other commands get their
             // own group without detaching them from the daemon's session.
-            if libc::getpgrp() != libc::getpid() && libc::setpgid(0, 0) != 0 {
+            if own_group && libc::getpgrp() != libc::getpid() && libc::setpgid(0, 0) != 0 {
                 return Err(io::Error::last_os_error());
             }
             #[cfg(target_os = "linux")]
@@ -415,7 +434,7 @@ mod tests {
         let deadline = deadline_after(Duration::from_secs(20)).unwrap();
         submit(Box::new(move || {
             let _runtime = runtime.enter();
-            let _ = send.send(spawn(command, Some(children), token, deadline));
+            let _ = send.send(spawn(command, Some(children), token, deadline, true));
         }))
         .unwrap();
         tokio::time::timeout(Duration::from_secs(2), ready)
@@ -465,6 +484,7 @@ mod tests {
                 Some(children),
                 Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 deadline,
+                true,
             ));
         }))
         .unwrap();

@@ -1,4 +1,4 @@
-//! One-shot file transfer between two peers.
+//! The `fabric send-file` protocol: one-shot file transfer between two peers.
 //!
 //! scp-shaped: one file, one direction, no state kept afterwards and nothing
 //! ever deleted. There is no manifest, no reconciliation, and no way for this
@@ -26,13 +26,6 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use fabric_service_api::{BoxFuture, PeerStream, Protocol, Service};
-
-pub const SEND_FILE_ALPN: &[u8] = b"fabric/send-file/0";
-
-/// The name a permission is written against: `allow = ["send-file"]`.
-pub const SERVICE: &str = "send-file";
-
 /// The largest file this will move in one shot.
 ///
 /// A limit rather than none, because the receiving side writes it to disk and a
@@ -42,59 +35,6 @@ pub const SERVICE: &str = "send-file";
 pub const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
-
-/// Under `fabric::`, so the daemon's log filter admits these lines.
-const LOG_TARGET: &str = "fabric::send_file";
-
-const PROTOCOLS: &[Protocol] = &[Protocol {
-    alpn: SEND_FILE_ALPN,
-    resumable: false,
-    accept_event: "send_file_accept",
-}];
-
-/// The receiving side: every file from a peer lands in that peer's directory
-/// under `inbox`.
-#[derive(Debug, Clone)]
-pub struct SendFile {
-    inbox: PathBuf,
-}
-
-impl SendFile {
-    pub fn new(inbox: PathBuf) -> Self {
-        Self { inbox }
-    }
-}
-
-impl Service for SendFile {
-    fn name(&self) -> &'static str {
-        SERVICE
-    }
-
-    fn protocols(&self) -> &'static [Protocol] {
-        PROTOCOLS
-    }
-
-    /// The peer's own id names the inbox, taken from the authenticated stream
-    /// rather than from anything the sender said, so a peer cannot choose where
-    /// its files land.
-    fn serve(&self, stream: PeerStream) -> BoxFuture<'static, Result<()>> {
-        let inbox = self.inbox.clone();
-        Box::pin(async move {
-            let PeerStream {
-                peer, read, write, ..
-            } = stream;
-            match receive(tokio::io::join(read, write), &inbox, &peer).await {
-                Ok(path) => {
-                    tracing::info!(target: LOG_TARGET, peer = %peer, path = %path.display(), "received a file");
-                }
-                Err(error) => {
-                    tracing::debug!(target: LOG_TARGET, peer = %peer, %error, "refused or failed to receive a file");
-                }
-            }
-            Ok(())
-        })
-    }
-}
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Header {
@@ -197,6 +137,7 @@ where
 
 /// Send one file whose bytes are already in hand. A convenience over
 /// [`send_from_reader`] for small payloads and the tests.
+#[cfg(test)]
 pub async fn send<S>(stream: S, name: &str, bytes: &[u8]) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,

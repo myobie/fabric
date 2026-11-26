@@ -130,10 +130,11 @@ jobs:
         run: timeout 5m cargo test --locked -p fabric --test pathwatch_slice -- --test-threads=1
 
       - name: Shell and restart contract
-        run: timeout 15m cargo test --locked -p fabric --test shell -- --test-threads=1
+        run: timeout 20m cargo test --locked -p fabric --test shell -- --test-threads=1
 
-      - name: A service built on the base network's public interface
-        run: timeout 5m cargo test --locked -p fabric --test services -- --test-threads=1
+      # These build the plugin binaries on first use (tests/support/mesh.rs).
+      - name: The exec, shell and send-file plugins
+        run: timeout 10m cargo test --locked -p fabric --test plugins -- --test-threads=1
 
       - name: Admission keys between real daemons
         run: timeout 5m cargo test --locked -p fabric --test trust_admission -- --test-threads=1

@@ -604,7 +604,7 @@ fn machine_view() -> String {
         "pressure(10s/60s): {pressure} | own-cgroup: {throttling} | {} | {children} | {} | {} | {}",
         summarize_blocked(&stats),
         stuck_thread_waits(),
-        fabric_service_api::child_spawn::in_flight(),
+        fabric_plugin::child_spawn::in_flight(),
         child_details()
     )
 }

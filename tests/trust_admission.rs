@@ -71,7 +71,7 @@ async fn admission_keys_admit_members_with_exactly_their_rules_grants() -> Resul
         &format!(
             "{}{}",
             accepting(&fleet, &["echo"]),
-            accepting(&cloud, &["smalltalk"])
+            accepting(&cloud, &["plugin:smalltalk"])
         ),
         &[&fleet],
     )?;
@@ -129,7 +129,7 @@ async fn admission_keys_admit_members_with_exactly_their_rules_grants() -> Resul
     let deny = format!(
         "{}{}[[trust]]\nwho = \"node:{}\"\ndeny = [\"*\"]\n",
         accepting(&fleet, &["echo"]),
-        accepting(&cloud, &["smalltalk"]),
+        accepting(&cloud, &["plugin:smalltalk"]),
         laptop_node.id()
     );
     fs::write(hub.home.peers_path(), deny)?;
@@ -140,7 +140,10 @@ async fn admission_keys_admit_members_with_exactly_their_rules_grants() -> Resul
     );
 
     // Removing the key's rule removes every member admitted by it.
-    fs::write(hub.home.peers_path(), accepting(&cloud, &["smalltalk"]))?;
+    fs::write(
+        hub.home.peers_path(),
+        accepting(&cloud, &["plugin:smalltalk"]),
+    )?;
     hub_node.state().reload_peers().await?;
     let book = PeerBook::load(&hub.home)?;
     assert!(!book.accepts_inbound(&laptop_node.id()));

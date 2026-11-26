@@ -20,20 +20,33 @@ use crate::config::PeerBook;
 /// The grant that let a peer in, which is what a new peer book must still give.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Grant {
-    /// Trust alone: the shared connection, or a service that checks a narrower
-    /// grant itself on every request.
+    /// Trust alone. Only tests admit with it now that every stream names a
+    /// service.
+    #[cfg(test)]
     Trust,
     /// The peer's grant for this service, by the name a person writes in
-    /// `allow`.
+    /// `allow`: `echo` or `dial:NAME`.
     Service(String),
+    /// A plugin instance, and the parts the plugin was told the peer may use.
+    /// A reload that changes those parts ends the admission, because the
+    /// plugin enforces parts from what it was told at the start.
+    Plugin {
+        name: String,
+        parts: crate::trust::PartGrants,
+    },
 }
 
 impl Grant {
     /// Does `book` still give `peer` this grant?
     pub fn permitted(&self, book: &PeerBook, peer: &EndpointId) -> bool {
         match self {
+            #[cfg(test)]
             Grant::Trust => book.accepts_inbound(peer),
             Grant::Service(service) => book.may(peer, service).is_ok(),
+            Grant::Plugin { name, parts } => {
+                book.may(peer, &format!("plugin:{name}")).is_ok()
+                    && book.part_grants(peer, name) == *parts
+            }
         }
     }
 }
@@ -42,7 +55,7 @@ impl Grant {
 #[derive(Debug, Default)]
 pub struct Admissions {
     live: Mutex<Live>,
-    child_owner: Option<Arc<dyn fabric_service_api::child_tracking::Owner>>,
+    child_owner: Option<Arc<dyn fabric_plugin::child_tracking::Owner>>,
 }
 
 #[derive(Debug, Default)]
@@ -59,9 +72,7 @@ struct Entry {
 }
 
 impl Admissions {
-    pub(crate) fn with_child_owner(
-        owner: Arc<dyn fabric_service_api::child_tracking::Owner>,
-    ) -> Self {
+    pub(crate) fn with_child_owner(owner: Arc<dyn fabric_plugin::child_tracking::Owner>) -> Self {
         Self {
             child_owner: Some(owner),
             ..Self::default()
@@ -75,7 +86,7 @@ impl Admissions {
         let mut live = self.live.lock().unwrap();
         let id = live.next;
         live.next += 1;
-        let mut children = fabric_service_api::child_tracking::Children::default();
+        let mut children = fabric_plugin::child_tracking::Children::default();
         if let Some(owner) = &self.child_owner {
             children = children.with_owner(owner.clone(), format!("admission-{id}"));
         }
@@ -123,12 +134,12 @@ pub struct Admission {
     peer: EndpointId,
     grant: Grant,
     revoked: CancellationToken,
-    children: fabric_service_api::child_tracking::Children,
+    children: fabric_plugin::child_tracking::Children,
     admissions: Arc<Admissions>,
 }
 
 impl Admission {
-    pub(crate) fn children(&self) -> fabric_service_api::child_tracking::Children {
+    pub(crate) fn children(&self) -> fabric_plugin::child_tracking::Children {
         self.children.clone()
     }
 
@@ -162,7 +173,7 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
-    const SERVICES: [&str; 3] = ["shell", "exec", "web"];
+    const SERVICES: [&str; 3] = ["plugin:shell", "plugin:exec", "dial:web"];
 
     /// Four peers. Each case gets fresh ones; only their positions matter.
     fn peers() -> Vec<EndpointId> {
@@ -245,7 +256,7 @@ mod tests {
         let ids = peers();
         let admissions = Arc::new(Admissions::default());
         let trusted = admissions.admit(ids[0], Grant::Trust);
-        let service = admissions.admit(ids[0], Grant::Service("shell".into()));
+        let service = admissions.admit(ids[0], Grant::Service("dial:shell".into()));
         let no_grants = book(&ids, &[Some(vec![false; 3]), None, None, None]);
         assert_eq!(admissions.revoke(&no_grants), 1);
         assert!(!trusted.revoked().is_cancelled());

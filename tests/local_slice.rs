@@ -1,3 +1,5 @@
+mod support;
+
 use std::{
     fs,
     io::Read,
@@ -2072,7 +2074,7 @@ async fn separate_peer_and_daemon_configs_restore_on_restart() -> Result<()> {
     assert!(raw_config.contains("stdio-cat"));
     assert!(!raw_config.contains("node-b"));
     let raw_peers = fs::read_to_string(node_a_home.peers_path())?;
-    assert!(raw_peers.contains("\"shell\""));
+    assert!(raw_peers.contains("\"plugin:shell\""));
     assert!(raw_peers.contains("node-b"));
 
     node_a.shutdown().await?;
@@ -2717,6 +2719,7 @@ async fn exec_names_the_peer_and_service_when_the_peer_acl_refuses_it() -> Resul
     let client_dir = TempDir::new()?;
     let server_home = FabricHome::new(server_dir.path());
     let client_home = FabricHome::new(client_dir.path());
+    serve_exec_plugin(&server_home)?;
     let server = FabricNode::start(server_home.clone()).await?;
     let client = FabricNode::start(client_home.clone()).await?;
 
@@ -2742,6 +2745,7 @@ async fn exec_names_the_peer_and_service_when_the_peer_acl_refuses_it() -> Resul
     let output = tokio::time::timeout(
         FABRIC_COMMAND_TIMEOUT,
         tokio::process::Command::new(fabric_bin())
+            .env("PATH", plugin_path())
             .arg("--home")
             .arg(client_home.root())
             .args(["exec", "server", "--", "fabric", "--version"])
@@ -2786,6 +2790,7 @@ async fn exec_exits_when_the_command_exits_even_if_a_background_child_holds_its_
     let client_dir = TempDir::new()?;
     let server_home = FabricHome::new(server_dir.path());
     let client_home = FabricHome::new(client_dir.path());
+    serve_exec_plugin(&server_home)?;
     let server = FabricNode::start(server_home.clone()).await?;
     let client = FabricNode::start(client_home.clone()).await?;
     trust_peer_allowing(
@@ -2817,6 +2822,7 @@ async fn exec_exits_when_the_command_exits_even_if_a_background_child_holds_its_
             let output = tokio::time::timeout(
                 FABRIC_COMMAND_TIMEOUT,
                 tokio::process::Command::new(fabric_bin())
+                    .env("PATH", plugin_path())
                     .arg("--home")
                     .arg(home)
                     .args(["exec", "server", "--", "sh", "-c", script])
@@ -2921,6 +2927,7 @@ async fn doctor_reports_an_exec_refusing_peer_build_as_information() -> Result<(
     let client_dir = TempDir::new()?;
     let server_home = FabricHome::new(server_dir.path());
     let client_home = FabricHome::new(client_dir.path());
+    serve_exec_plugin(&server_home)?;
     let server = FabricNode::start(server_home.clone()).await?;
     let client = FabricNode::start(client_home.clone()).await?;
 
@@ -2946,6 +2953,7 @@ async fn doctor_reports_an_exec_refusing_peer_build_as_information() -> Result<(
     let output = tokio::time::timeout(
         FABRIC_COMMAND_TIMEOUT,
         tokio::process::Command::new(fabric_bin())
+            .env("PATH", plugin_path())
             .arg("--home")
             .arg(client_home.root())
             .arg("doctor")
@@ -3162,13 +3170,51 @@ async fn trust_peer(
                 "web",
             ]
             .into_iter()
-            .map(str::to_string)
+            .map(grant)
             .collect(),
         ),
     );
     peers.save(home)?;
     node.state().reload_peers().await?;
     Ok(())
+}
+
+/// `PATH` with the built plugins first, as the harness gives every node.
+fn plugin_path() -> std::ffi::OsString {
+    let mut path = std::ffi::OsString::from(support::mesh::bin_dir());
+    if let Some(existing) = std::env::var_os("PATH") {
+        path.push(":");
+        path.push(existing);
+    }
+    path
+}
+
+/// The exec plugin in `home`'s config.toml, by absolute path so an in-process
+/// daemon finds it.
+fn serve_exec_plugin(home: &FabricHome) -> Result<()> {
+    support::mesh::ensure_plugins_built()?;
+    std::fs::create_dir_all(home.root())?;
+    std::fs::write(
+        home.root().join("config.toml"),
+        format!(
+            "[[exposes]]\nprotocol = \"exec\"\nplugin = \"exec\"\ntype = \"exec\"\nargv = [{:?}, \"serve\"]\n",
+            support::mesh::bin_dir()
+                .join("fabric-exec")
+                .display()
+                .to_string()
+        ),
+    )?;
+    Ok(())
+}
+
+/// The `[[trust]]` word for a name these tests grant: core capabilities as
+/// written, the plugins as plugins, every other name an exposure.
+fn grant(service: &str) -> String {
+    match service {
+        "echo" => service.to_string(),
+        "shell" | "exec" | "send-file" => format!("plugin:{service}"),
+        other => format!("dial:{other}"),
+    }
 }
 
 async fn exposed_protocols(home: &FabricHome) -> Result<Vec<String>> {
@@ -3242,7 +3288,7 @@ async fn assert_status_does_not_expose(home: &FabricHome, protocol: &str) -> Res
 async fn assert_status_has_shell_grant(home: &FabricHome) -> Result<()> {
     wait_for_status(home).await?;
     assert!(
-        PeerBook::load(home)?.grants_service("shell"),
+        PeerBook::load(home)?.grants_service("plugin:shell"),
         "peers.toml should grant a peer shell"
     );
     Ok(())
@@ -3265,6 +3311,7 @@ fn fabric_bin() -> &'static str {
 
 fn run_fabric(home: &FabricHome, args: &[&str]) -> Result<String> {
     let mut child = Command::new(fabric_bin())
+        .env("PATH", plugin_path())
         .arg("--home")
         .arg(home.root())
         .args(args)
@@ -3745,7 +3792,7 @@ async fn trust_peer_allowing(
         id,
         name.map(str::to_string),
         addr,
-        Some(allow.iter().map(|s| s.to_string()).collect()),
+        Some(allow.iter().map(|s| grant(s)).collect()),
     );
     peers.save(home)?;
     node.state().reload_peers().await?;
@@ -4240,7 +4287,7 @@ async fn down_then_up_is_a_barrier_for_idle_and_live_exec_cycles() -> Result<()>
             &client.id().to_string(),
             "client",
             "--allow",
-            "stdio-cat/normal,stdio-cat/ignore-term",
+            "dial:stdio-cat/normal,dial:stdio-cat/ignore-term",
             "--inbound-only",
         ],
     )?;

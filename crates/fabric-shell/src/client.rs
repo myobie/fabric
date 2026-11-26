@@ -1,14 +1,13 @@
 //! The interactive side of `fabric shell`: the local terminal, the stdin pump,
 //! and the loop that replaces a session that ended without an exit status.
 //!
-//! It talks to the remote shell through a local socket the daemon bridges to
-//! the peer, and asks for a new socket through `request_socket` when a session
+//! It talks to the remote shell through a stream the local daemon opened to
+//! the peer, and asks for a new stream through `request_stream` when a session
 //! has to be replaced. It knows nothing else about the daemon.
 
 use std::{
     future::Future,
     io::IsTerminal,
-    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -19,8 +18,8 @@ use std::{
 use anyhow::Result;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use super::{
-    ServerFrame,
+use crate::{
+    proto::ServerFrame,
     terminal::{TerminalModeGuard, TerminalState},
 };
 
@@ -31,20 +30,6 @@ use super::{
 const SHELL_REPLACEMENT_DEADLINE: Duration = Duration::from_secs(5 * 60);
 /// How often to ask the local daemon again while it is itself unavailable.
 const SHELL_REPLACEMENT_LOCAL_RETRY: Duration = Duration::from_secs(1);
-/// How long a first session waits for a connection to a peer that is away.
-/// A roaming peer usually returns within a minute; one that does not gets a
-/// clear end instead of a terminal held forever.
-/// `FABRIC_SHELL_CONNECT_DEADLINE_SECS` overrides it.
-const SHELL_CONNECT_DEADLINE: Duration = Duration::from_secs(2 * 60);
-
-fn shell_connect_deadline() -> Duration {
-    std::env::var("FABRIC_SHELL_CONNECT_DEADLINE_SECS")
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-        .map(Duration::from_secs)
-        .unwrap_or(SHELL_CONNECT_DEADLINE)
-}
-
 /// The stdin pump's view of the session it feeds.
 ///
 /// A shell session that ends without an exit status is replaced by a new one
@@ -65,10 +50,6 @@ struct ShellInput {
     eof: AtomicBool,
     /// Ctrl-C typed while not forwarding: the person wants out of the wait.
     interrupted: AtomicBool,
-    /// The daemon reported a wait in progress (a status frame) and the session
-    /// has not answered since. Bytes still go through, but Ctrl-C means "stop
-    /// waiting": nothing on the far side is reading it.
-    waiting: AtomicBool,
     interrupt: tokio::sync::Notify,
 }
 
@@ -80,26 +61,19 @@ impl ShellInput {
             discarded: AtomicUsize::new(0),
             eof: AtomicBool::new(false),
             interrupted: AtomicBool::new(false),
-            waiting: AtomicBool::new(false),
             interrupt: tokio::sync::Notify::new(),
         }
     }
 
-    fn set_waiting(&self, waiting: bool) {
-        self.waiting.store(waiting, Ordering::SeqCst);
-    }
-
-    fn is_waiting(&self) -> bool {
-        self.waiting.load(Ordering::SeqCst)
-    }
-
-    /// Connect to a session socket, tell the remote PTY the window size, and
-    /// make it the pump's destination.
-    async fn attach(&self, socket: &Path) -> Result<tokio::net::unix::OwnedReadHalf> {
-        let stream = tokio::net::UnixStream::connect(socket).await?;
+    /// Use a session stream: tell the remote PTY the window size, and make it
+    /// the pump's destination.
+    async fn attach(
+        &self,
+        stream: tokio::net::UnixStream,
+    ) -> Result<tokio::net::unix::OwnedReadHalf> {
         let (read, mut write) = stream.into_split();
         let (cols, rows) = terminal_size();
-        super::write_client_resize(&mut write, rows, cols).await?;
+        crate::proto::write_client_resize(&mut write, rows, cols).await?;
         *self.write.lock().await = Some(write);
         Ok(read)
     }
@@ -135,7 +109,7 @@ impl ShellInput {
         let (cols, rows) = terminal_size();
         if let Some(write) = self.write.lock().await.as_mut() {
             // A failed write is the session going away; the reader reports it.
-            let _ = super::write_client_resize(write, rows, cols).await;
+            let _ = crate::proto::write_client_resize(write, rows, cols).await;
         }
     }
 
@@ -147,20 +121,15 @@ impl ShellInput {
             if read == 0 {
                 self.eof.store(true, Ordering::SeqCst);
                 if let Some(write) = self.write.lock().await.as_mut() {
-                    let _ = super::write_client_eof(write).await;
+                    let _ = crate::proto::write_client_eof(write).await;
                 }
                 return Ok(());
-            }
-            if self.is_forwarding() && self.is_waiting() && buf[..read].contains(&0x03) {
-                self.interrupted.store(true, Ordering::SeqCst);
-                self.interrupt.notify_one();
-                continue;
             }
             if self.is_forwarding() {
                 if let Some(write) = self.write.lock().await.as_mut() {
                     // A failed write is the session going away; the reader
                     // reports the loss, and these bytes are part of it.
-                    let _ = super::write_client_stdin(write, &buf[..read]).await;
+                    let _ = crate::proto::write_client_stdin(write, &buf[..read]).await;
                 }
                 continue;
             }
@@ -278,16 +247,10 @@ enum ShellSessionEnd {
     Lost {
         answered: bool,
     },
-    /// Ctrl-C typed while waiting: for a replacement shell to answer, or for
-    /// the daemon to reach the peer.
-    Interrupted {
-        replacement: bool,
-    },
+    /// Ctrl-C typed while waiting for a replacement shell to answer.
+    Interrupted,
     /// The replacement shell did not answer within the deadline.
     DeadlinePassed,
-    /// The first session waited for a connection to the peer for
-    /// `SHELL_CONNECT_DEADLINE` without one.
-    ConnectTimedOut,
 }
 
 enum ReplacementOutcome {
@@ -305,16 +268,20 @@ enum ReplacementOutcome {
 /// restart, a sleep past the TTL) or a socket that simply closed. A session that
 /// had answered is replaced, visibly; a session that never answered ended in a
 /// refusal the daemon has already explained, and the command ends as before.
-pub async fn run_client<R, F>(peer: &str, socket: PathBuf, mut request_socket: R) -> Result<i32>
+pub async fn run_client<R, F>(
+    peer: &str,
+    stream: tokio::net::UnixStream,
+    mut request_stream: R,
+) -> Result<i32>
 where
     R: FnMut() -> F,
-    F: Future<Output = Result<PathBuf>>,
+    F: Future<Output = Result<tokio::net::UnixStream>>,
 {
     let mut signals = ShellSignals::new()?;
     let terminal = TerminalModeGuard::enable_if_terminal()?;
     let mut terminal_state = track_terminal_state();
     let input = Arc::new(ShellInput::new());
-    let mut read = input.attach(&socket).await?;
+    let mut read = input.attach(stream).await?;
     let stdin_task = tokio::spawn(input.clone().pump_stdin());
 
     let mut stdout = tokio::io::stdout();
@@ -337,23 +304,13 @@ where
             .await?;
             match end {
                 ShellSessionEnd::Exited(code) => break Ok(code),
-                ShellSessionEnd::Interrupted { replacement } => {
-                    let message = if replacement {
-                        format!("fabric: interrupted while waiting for a new remote shell to {peer:?}")
-                    } else {
-                        format!("fabric: stopped waiting for {peer:?}")
-                    };
-                    notices.line(&message).await?;
-                    break Ok(130);
-                }
-                ShellSessionEnd::ConnectTimedOut => {
+                ShellSessionEnd::Interrupted => {
                     notices
                         .line(&format!(
-                            "fabric: no connection to {peer:?} within {}s; it may be away. Try again later",
-                            shell_connect_deadline().as_secs()
+                            "fabric: interrupted while waiting for a new remote shell to {peer:?}"
                         ))
                         .await?;
-                    break Ok(1);
+                    break Ok(130);
                 }
                 ShellSessionEnd::DeadlinePassed => {
                     notices
@@ -384,7 +341,7 @@ where
                         .await?;
                     input.detach().await;
                     let deadline = tokio::time::Instant::now() + SHELL_REPLACEMENT_DEADLINE;
-                    match wait_for_replacement_shell(&mut request_socket, &input, &mut notices, deadline)
+                    match wait_for_replacement_shell(&mut request_stream, &input, &mut notices, deadline)
                         .await?
                     {
                         ReplacementOutcome::Connected(replacement) => {
@@ -440,25 +397,20 @@ async fn run_shell_session(
     mut answer_deadline: Option<tokio::time::Instant>,
 ) -> Result<ShellSessionEnd> {
     let mut answered = false;
-    // Set when a first session starts waiting for the peer; a replacement has
-    // its own deadline in `answer_deadline`.
-    let mut connect_deadline: Option<tokio::time::Instant> = None;
-    let incoming = super::next_server_frame(read);
+    let incoming = crate::proto::next_server_frame(read);
     tokio::pin!(incoming);
     loop {
         tokio::select! {
             frame = &mut incoming => {
                 let (frame, read) = frame;
-                incoming.set(super::next_server_frame(read));
+                incoming.set(crate::proto::next_server_frame(read));
                 let Some(frame) = frame? else {
                     return Ok(ShellSessionEnd::Lost { answered });
                 };
                 match frame {
                     ServerFrame::Output(bytes) => {
-                        input.set_waiting(false);
                         if !answered {
                             answered = true;
-                            connect_deadline = None;
                             if answer_deadline.take().is_some() {
                                 let discarded = input.resume_forwarding();
                                 let mut ready =
@@ -480,14 +432,6 @@ async fn run_shell_session(
                     }
                     ServerFrame::Error(message) => {
                         notices.line(&format!("fabric: peer {peer:?} {message}")).await?;
-                    }
-                    ServerFrame::Status(message) => {
-                        input.set_waiting(message != super::RESUMED_STATUS);
-                        if !answered && answer_deadline.is_none() && connect_deadline.is_none() {
-                            connect_deadline =
-                                Some(tokio::time::Instant::now() + shell_connect_deadline());
-                        }
-                        notices.status(&message).await?;
                     }
                     ServerFrame::Exit(code) => {
                         notices.end_status().await?;
@@ -511,18 +455,11 @@ async fn run_shell_session(
                     }
                 }
             }
-            _ = input.interrupt.notified(), if !input.is_forwarding() || input.is_waiting() => {
+            _ = input.interrupt.notified(), if !input.is_forwarding() => {
                 if input.take_interrupt() {
                     notices.end_status().await?;
-                    return Ok(ShellSessionEnd::Interrupted {
-                        replacement: !input.is_forwarding(),
-                    });
+                    return Ok(ShellSessionEnd::Interrupted);
                 }
-            }
-            _ = tokio::time::sleep_until(connect_deadline.unwrap_or_else(tokio::time::Instant::now)),
-                if connect_deadline.is_some() => {
-                notices.end_status().await?;
-                return Ok(ShellSessionEnd::ConnectTimedOut);
             }
             _ = tokio::time::sleep_until(answer_deadline.unwrap_or_else(tokio::time::Instant::now)),
                 if answer_deadline.is_some() => {
@@ -536,19 +473,19 @@ async fn run_shell_session(
 /// Obtain and connect a replacement shell socket, retrying while the local
 /// daemon is itself unavailable (it may be restarting too), until `deadline`.
 async fn wait_for_replacement_shell<R, F>(
-    request_socket: &mut R,
+    request_stream: &mut R,
     input: &ShellInput,
     notices: &mut ShellNotices,
     deadline: tokio::time::Instant,
 ) -> Result<ReplacementOutcome>
 where
     R: FnMut() -> F,
-    F: Future<Output = Result<PathBuf>>,
+    F: Future<Output = Result<tokio::net::UnixStream>>,
 {
     let mut local_unavailable_reported = false;
     loop {
-        match request_socket().await {
-            Ok(socket) => match input.attach(&socket).await {
+        match request_stream().await {
+            Ok(stream) => match input.attach(stream).await {
                 Ok(read) => return Ok(ReplacementOutcome::Connected(read)),
                 Err(error) => {
                     notices
@@ -558,6 +495,17 @@ where
                         .await?;
                 }
             },
+            Err(error)
+                if error
+                    .downcast_ref::<fabric_plugin::ConnectError>()
+                    .is_some_and(|error| error.code != "daemon_not_running") =>
+            {
+                notices
+                    .status(&format!(
+                        "fabric: no new remote shell yet ({error:#}); retrying"
+                    ))
+                    .await?;
+            }
             Err(error) => {
                 if !local_unavailable_reported {
                     local_unavailable_reported = true;

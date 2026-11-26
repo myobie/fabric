@@ -128,7 +128,7 @@ async fn the_edge_forwards_http_to_a_peers_service_streamed_and_only_with_the_se
         edge.id(),
         Some("edge".into()),
         Some(edge.addr()),
-        Some(vec!["web".into()]),
+        Some(vec!["dial:web".into()]),
     );
     book.save(&service_home)?;
     service.state().reload_peers().await?;

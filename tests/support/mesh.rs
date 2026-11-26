@@ -77,6 +77,51 @@ pub fn bin_dir() -> PathBuf {
         .to_path_buf()
 }
 
+/// The plugin binaries the harness puts on every node's PATH. `cargo test -p
+/// fabric` builds only fabric's own binaries, so the first mesh in a test
+/// process builds these, once, with the same cargo and profile.
+pub const PLUGIN_PACKAGES: &[&str] = &[
+    "fabric-exec",
+    "fabric-shell",
+    "fabric-send-file",
+    "fabric-git",
+    "fabric-mcp",
+    "fabric-testbins",
+];
+
+/// Build [`PLUGIN_PACKAGES`] once per test process.
+pub fn ensure_plugins_built() -> Result<()> {
+    static BUILT: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+    BUILT
+        .get_or_init(|| {
+            let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+            let mut command = std::process::Command::new(cargo);
+            command
+                .arg("build")
+                .current_dir(env!("CARGO_MANIFEST_DIR"))
+                .stdout(Stdio::null());
+            for package in PLUGIN_PACKAGES {
+                if Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("crates")
+                    .join(package)
+                    .exists()
+                {
+                    command.args(["-p", package]);
+                }
+            }
+            if bin_dir().ends_with("release") {
+                command.arg("--release");
+            }
+            let output = command.output().map_err(|error| error.to_string())?;
+            if !output.status.success() {
+                return Err(String::from_utf8_lossy(&output.stderr).into_owned());
+            }
+            Ok(())
+        })
+        .clone()
+        .map_err(|error| anyhow::anyhow!("building the plugins failed: {error}"))
+}
+
 /// A pkarr relay: PUT stores a signed packet under a key, GET returns it.
 /// Enough for iroh's `PkarrPublisher` and `PkarrResolver`.
 #[derive(Clone, Default)]
@@ -171,6 +216,7 @@ impl Mesh {
 
     /// The infrastructure alone, with no nodes yet.
     pub async fn new() -> Result<Self> {
+        tokio::task::spawn_blocking(ensure_plugins_built).await??;
         let dir = tempfile::Builder::new()
             .prefix("fm")
             .tempdir_in("/tmp")
