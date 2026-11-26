@@ -32,6 +32,11 @@ Deprecated, Fixed or Security.
   and `fabric-mcp` (`fabric mcp expose | connect`), which serves a stdio MCP
   server with per-tool grants over stdio and over Streamable HTTP through
   `fabric edge`.
+- The release archive holds fabric and every plugin (`fabric-exec`,
+  `fabric-shell`, `fabric-send-file`, `fabric-git`, `git-remote-fabric`,
+  `fabric-mcp`). `install.sh` installs them all beside `fabric`, and
+  `fabric update` replaces them all, one atomic rename per binary with a
+  rollback copy each; `fabric update --rollback` puts the plugins back too.
 - `[network] discovery`: publish and resolve addresses through a pkarr relay
   you run instead of n0's DNS (`fabric up --discovery URL`).
 - `fabric edge reload`. `fabric edge add | rm | listen` and the reload apply to

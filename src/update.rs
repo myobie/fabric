@@ -247,16 +247,29 @@ pub fn verify_sha256(bytes: &[u8], expected: &str) -> Result<()> {
     Ok(())
 }
 
-/// Take the `fabric` binary out of a release archive.
+/// Every binary a release archive holds, `fabric` first: fabric and the
+/// plugins that ship with it. The release workflow, install.sh and this list
+/// must agree; a test reads all three.
+pub const RELEASE_BINARIES: &[&str] = &[
+    "fabric",
+    "fabric-exec",
+    "fabric-shell",
+    "fabric-send-file",
+    "fabric-git",
+    "git-remote-fabric",
+    "fabric-mcp",
+];
+
+/// Take the binaries out of a release archive, in [`RELEASE_BINARIES`] order.
 ///
-/// A release archive holds exactly one member, literal `fabric`: no
-/// dot-prefixed path, directory or extra file. Anything else is not a release
-/// we published.
-pub fn extract_release_binary(archive: &[u8]) -> Result<Vec<u8>> {
+/// A release archive holds exactly those members, each a literal name: no
+/// dot-prefixed path, directory, missing binary or extra file. Anything else
+/// is not a release we published.
+pub fn extract_release(archive: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
     use std::io::Read;
     let decoder = flate2::read::GzDecoder::new(archive);
     let mut tar = tar::Archive::new(decoder);
-    let mut fabric: Option<Vec<u8>> = None;
+    let mut found: Vec<(String, Vec<u8>)> = Vec::new();
     let mut names = Vec::new();
     for entry in tar.entries().context("the archive could not be read")? {
         let mut entry = entry.context("the archive holds an unreadable member")?;
@@ -268,18 +281,69 @@ pub fn extract_release_binary(archive: &[u8]) -> Result<Vec<u8>> {
         let raw = entry.path_bytes().into_owned();
         let name = String::from_utf8_lossy(&raw).into_owned();
         names.push(name.clone());
-        if raw.as_slice() == b"fabric" {
+        if RELEASE_BINARIES
+            .iter()
+            .any(|binary| binary.as_bytes() == raw.as_slice())
+            && !found.iter().any(|(seen, _)| *seen == name)
+        {
             let mut bytes = Vec::new();
             entry
                 .read_to_end(&mut bytes)
                 .with_context(|| format!("the {name} member could not be read"))?;
-            fabric = Some(bytes);
+            found.push((name, bytes));
         }
     }
-    match fabric {
-        Some(fabric) if names.len() == 1 => Ok(fabric),
-        _ => bail!("the archive is not a fabric release: expected `fabric` alone, found {names:?}"),
+    if found.len() != RELEASE_BINARIES.len() || names.len() != RELEASE_BINARIES.len() {
+        bail!(
+            "the archive is not a fabric release: expected exactly {RELEASE_BINARIES:?}, found {names:?}"
+        );
     }
+    found.sort_by_key(|(name, _)| {
+        RELEASE_BINARIES
+            .iter()
+            .position(|binary| binary == name)
+            .unwrap_or(usize::MAX)
+    });
+    Ok(found)
+}
+
+/// Put each plugin binary beside `fabric_path`, one atomic rename per binary,
+/// keeping what was there as `<name>.rollback-<stamp>`. A binary whose bytes
+/// are already installed is left alone. Returns the names it replaced.
+pub fn install_companions(
+    fabric_path: &Path,
+    companions: &[(String, Vec<u8>)],
+    stamp: &str,
+) -> Result<Vec<String>> {
+    let mut replaced = Vec::new();
+    for (name, bytes) in companions {
+        let path = fabric_path.with_file_name(name);
+        if std::fs::read(&path).is_ok_and(|current| current == *bytes) {
+            continue;
+        }
+        install_binary(&path, bytes, stamp)
+            .with_context(|| format!("failed to install {}", path.display()))?;
+        replaced.push(name.clone());
+    }
+    Ok(replaced)
+}
+
+/// Put back the plugin binaries an update with `stamp` replaced, from their
+/// `<name>.rollback-<stamp>` copies, so a rollback returns the whole set.
+fn restore_companions(fabric_path: &Path, stamp: &str, new_stamp: &str) -> Result<Vec<String>> {
+    let mut restored = Vec::new();
+    for name in &RELEASE_BINARIES[1..] {
+        let path = fabric_path.with_file_name(name);
+        let rollback = fabric_path.with_file_name(format!("{name}.rollback-{stamp}"));
+        if !rollback.exists() {
+            continue;
+        }
+        let bytes = std::fs::read(&rollback)
+            .with_context(|| format!("failed to read {}", rollback.display()))?;
+        install_binary(&path, &bytes, new_stamp)?;
+        restored.push((*name).to_string());
+    }
+    Ok(restored)
 }
 
 /// The version a release tag promises. Tags are `v<version>`; the binary reports
@@ -1442,12 +1506,21 @@ pub async fn run(home: &crate::config::FabricHome, options: UpdateOptions) -> Re
     verify_sha256(&archive, &expected_hash)?;
     println!("checksum\tok");
 
-    let binary = extract_release_binary(&archive)?;
+    let mut binaries = extract_release(&archive)?;
+    let companions = binaries.split_off(1);
+    let binary = binaries.pop().expect("a release holds fabric").1;
+    let stamp = timestamp();
     if release_matches_installed(&binary, &installed_path) {
+        if !options.dry_run {
+            // The daemon need not restart for plugins: each stream starts its
+            // plugin afresh.
+            for name in install_companions(&installed_path, &companions, &stamp)? {
+                println!("installed\t{name}");
+            }
+        }
         println!("up to date: the release holds exactly the installed bytes");
         return Ok(0);
     }
-    let stamp = timestamp();
     let staged = stage_binary(&installed_path, &binary, &stamp)?;
 
     // Ask the binary what it is before trusting it with the name of the one
@@ -1541,6 +1614,9 @@ pub async fn run(home: &crate::config::FabricHome, options: UpdateOptions) -> Re
     println!("installed\t{}", binary_version(&installed_path)?);
     if rollback.exists() {
         println!("rollback\t{}", rollback.display());
+    }
+    for name in install_companions(&installed_path, &companions, &stamp)? {
+        println!("installed\t{name}");
     }
     let running = binary_version(&installed_path)?;
     finish(home, &options, &rollback, &generation, &running)?;
@@ -1694,6 +1770,17 @@ async fn roll_back(
     println!("installed\t{}", binary_version(installed_path)?);
     if previous.exists() {
         println!("rollback\t{}", previous.display());
+    }
+    // The plugins the same update replaced go back too.
+    if let Some(old_stamp) = rollback
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.rsplit_once(".rollback-"))
+        .map(|(_, stamp)| stamp.to_string())
+    {
+        for name in restore_companions(installed_path, &old_stamp, &stamp)? {
+            println!("restored\t{name}");
+        }
     }
     let running = binary_version(installed_path)?;
     finish(home, options, &previous, &generation, &running)?;
@@ -2327,19 +2414,110 @@ mod tests {
         verify_sha256(bytes, &hash).expect("a matching checksum was rejected");
     }
 
-    #[test]
-    fn a_paired_archive_is_refused() {
-        let archive = make_archive(&[
-            ("fabric", b"daemon ELF-ish"),
-            ("fabric-sync", b"companion ELF-ish"),
-        ]);
-        assert!(extract_release_binary(&archive).is_err());
+    /// Every release binary, each holding its own name as bytes.
+    fn full_set() -> Vec<(&'static str, &'static [u8])> {
+        RELEASE_BINARIES
+            .iter()
+            .map(|name| (*name, name.as_bytes()))
+            .collect()
     }
 
     #[test]
-    fn a_fabric_only_release_archive_is_accepted() {
-        let archive = make_archive(&[("fabric", b"daemon ELF-ish")]);
-        assert_eq!(extract_release_binary(&archive).unwrap(), b"daemon ELF-ish");
+    fn the_full_release_set_is_accepted_in_order() {
+        let mut members = full_set();
+        members.reverse();
+        let extracted = extract_release(&make_archive(&members)).unwrap();
+        let names: Vec<&str> = extracted.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, RELEASE_BINARIES);
+        assert!(
+            extracted
+                .iter()
+                .all(|(name, bytes)| name.as_bytes() == bytes)
+        );
+    }
+
+    #[test]
+    fn an_archive_missing_a_plugin_or_with_a_stranger_is_refused() {
+        let missing = full_set()
+            .into_iter()
+            .filter(|(name, _)| *name != "fabric-shell")
+            .collect::<Vec<_>>();
+        assert!(extract_release(&make_archive(&missing)).is_err());
+        assert!(extract_release(&make_archive(&[("fabric", b"daemon ELF-ish")])).is_err());
+        let mut stranger = full_set();
+        stranger.push(("fabric-sync", b"companion ELF-ish"));
+        assert!(extract_release(&make_archive(&stranger)).is_err());
+        let mut doubled = full_set();
+        doubled.push(("fabric-exec", b"again"));
+        assert!(extract_release(&make_archive(&doubled)).is_err());
+    }
+
+    /// Every plugin lands beside fabric, the old ones are kept as rollbacks,
+    /// and a rollback puts the whole set back.
+    #[test]
+    fn companions_install_beside_fabric_and_roll_back_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let fabric = dir.path().join("fabric");
+        std::fs::write(&fabric, b"fabric").unwrap();
+        std::fs::write(dir.path().join("fabric-exec"), b"old exec").unwrap();
+        let companions: Vec<(String, Vec<u8>)> = RELEASE_BINARIES[1..]
+            .iter()
+            .map(|name| (name.to_string(), format!("new {name}").into_bytes()))
+            .collect();
+        let replaced = install_companions(&fabric, &companions, "100").unwrap();
+        assert_eq!(replaced.len(), RELEASE_BINARIES.len() - 1);
+        for name in &RELEASE_BINARIES[1..] {
+            let path = dir.path().join(name);
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                format!("new {name}").as_bytes()
+            );
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o111,
+                0o111
+            );
+        }
+        assert_eq!(
+            std::fs::read(dir.path().join("fabric-exec.rollback-100")).unwrap(),
+            b"old exec"
+        );
+        // Unchanged bytes are not replaced again.
+        assert!(
+            install_companions(&fabric, &companions, "101")
+                .unwrap()
+                .is_empty()
+        );
+
+        let restored = restore_companions(&fabric, "100", "102").unwrap();
+        assert_eq!(restored, ["fabric-exec"]);
+        assert_eq!(
+            std::fs::read(dir.path().join("fabric-exec")).unwrap(),
+            b"old exec"
+        );
+    }
+
+    /// The release workflow packs, and install.sh installs, exactly this list.
+    #[test]
+    fn the_workflow_and_the_installer_ship_the_same_binaries() {
+        let workflow = include_str!("../.github/workflows/release.yml");
+        let installer = include_str!("../install.sh");
+        let list_in = |text: &str, marker: &str| -> Vec<String> {
+            let line = text
+                .lines()
+                .find(|line| line.contains(marker))
+                .unwrap_or_else(|| panic!("no {marker} line"));
+            let list = line
+                .split_once('"')
+                .map(|(_, rest)| rest)
+                .unwrap_or_default();
+            list.trim_end_matches('"')
+                .split_whitespace()
+                .map(str::to_string)
+                .collect()
+        };
+        assert_eq!(list_in(workflow, "RELEASE_BINARIES="), RELEASE_BINARIES);
+        assert_eq!(list_in(installer, "RELEASE_BINARIES="), RELEASE_BINARIES);
     }
 
     /// Write a tar header by hand so the stored name is EXACTLY what we say.
@@ -2401,7 +2579,7 @@ mod tests {
         );
 
         assert!(
-            extract_release_binary(&archive).is_err(),
+            extract_release(&archive).is_err(),
             "./fabric is not the member name a fabric release has"
         );
     }
@@ -2410,15 +2588,18 @@ mod tests {
     fn an_archive_with_an_extra_member_is_refused() {
         let archive = make_archive(&[("fabric", b"ELF-ish"), ("install.sh", b"rm -rf /")]);
         assert!(
-            extract_release_binary(&archive).is_err(),
-            "a release holds one member; a second one is somebody else's archive"
+            extract_release(&archive).is_err(),
+            "a member outside the release set is somebody else's archive"
         );
     }
 
     #[test]
     fn an_archive_without_fabric_is_refused() {
-        let archive = make_archive(&[("fabric", b"ELF-ish"), ("something-else", b"nope")]);
-        assert!(extract_release_binary(&archive).is_err());
+        let others = full_set()
+            .into_iter()
+            .filter(|(name, _)| *name != "fabric")
+            .collect::<Vec<_>>();
+        assert!(extract_release(&make_archive(&others)).is_err());
     }
 
     #[test]
@@ -2482,10 +2663,11 @@ mod tests {
     }
 
     #[test]
-    fn the_release_workflow_packages_only_fabric() {
+    fn the_release_workflow_packages_the_release_set_and_checks_it() {
         let workflow = include_str!("../.github/workflows/release.yml");
-        assert!(workflow.contains("-C dist/package fabric\n"));
-        assert!(workflow.contains("[[ \"$members\" != \"fabric\" ]]"));
+        assert!(workflow.contains("-C dist/package $RELEASE_BINARIES\n"));
+        assert!(workflow.contains("[[ \"$members\" != \"$expected\" ]]"));
+        assert!(workflow.contains("--workspace --exclude fabric-testbins"));
         assert!(!workflow.contains("fabric-sync"));
     }
 }

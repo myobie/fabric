@@ -221,3 +221,129 @@ fn a_pinned_version_asks_nothing_about_releases() -> Result<()> {
     }
     Ok(())
 }
+
+/// A curl that serves a release from local files: `$ARCHIVE` for the archive
+/// and `$ARCHIVE.sha256` for its checksum.
+const SERVING_CURL: &str = r#"#!/bin/sh
+url=""
+dest=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) dest="$2"; shift 2 ;;
+    http*) url="$1"; echo "$1" >> "$URL_LOG"; shift ;;
+    *) shift ;;
+  esac
+done
+case "$url" in
+  *.tar.gz.sha256) cp "$ARCHIVE.sha256" "$dest" ;;
+  *.tar.gz) cp "$ARCHIVE" "$dest" ;;
+  *) exit 22 ;;
+esac
+"#;
+
+/// A prebuilt install puts every binary of the release beside fabric, and an
+/// archive missing one is not installed at all.
+#[test]
+fn a_prebuilt_install_puts_every_release_binary_beside_fabric() -> Result<()> {
+    use sha2::{Digest, Sha256};
+    let release_binaries = fabric::update::RELEASE_BINARIES;
+    let make = |dir: &Path, members: &[&str]| -> Result<PathBuf> {
+        let mut tar_bytes = Vec::new();
+        {
+            let mut tar = tar::Builder::new(&mut tar_bytes);
+            for name in members {
+                let script = format!(
+                    "#!/bin/sh\ncase \"$1\" in --version) echo 0.2.99+abc1234 ;; *) echo {name} ;; esac\n"
+                );
+                let mut header = tar::Header::new_gnu();
+                header.set_size(script.len() as u64);
+                header.set_mode(0o755);
+                header.set_cksum();
+                tar.append_data(&mut header, name, script.as_bytes())?;
+            }
+            tar.finish()?;
+        }
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut gz, &tar_bytes)?;
+        let archive = gz.finish()?;
+        let path = dir.join("release.tar.gz");
+        fs::write(&path, &archive)?;
+        let hash: String = Sha256::digest(&archive)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        fs::write(
+            dir.join("release.tar.gz.sha256"),
+            format!("{hash}  dist/x\n"),
+        )?;
+        Ok(path)
+    };
+    let run = |members: &[&str]| -> Result<(Output, PathBuf, TempDir)> {
+        let temp = TempDir::new()?;
+        let bin = temp.path().join("bin");
+        fs::create_dir(&bin)?;
+        for tool in TOOLS.iter().chain(&[
+            "tar",
+            "gzip",
+            "sort",
+            "cp",
+            "mv",
+            "chmod",
+            "date",
+            "mkdir",
+            "shasum",
+            "sha256sum",
+            "sh",
+            "perl",
+        ]) {
+            if let Ok(path) = find_tool(tool) {
+                symlink(path, bin.join(tool))?;
+            }
+        }
+        let stub = bin.join("curl");
+        fs::write(&stub, SERVING_CURL)?;
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755))?;
+        let archive = make(temp.path(), members)?;
+        let installed = temp.path().join("installed");
+        let output = Command::new("/bin/sh")
+            .args(["-s", "--", "--version", "0.2.99"])
+            .stdin(Stdio::from(fs::File::open(install_script())?))
+            .env_clear()
+            .env("PATH", &bin)
+            .env("HOME", temp.path())
+            .env("FABRIC_BIN_DIR", &installed)
+            .env("URL_LOG", temp.path().join("urls"))
+            .env("ARCHIVE", &archive)
+            .output()?;
+        Ok((output, installed, temp))
+    };
+
+    let (output, installed, _temp) = run(release_binaries)?;
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.status.success(), "{said}");
+    for name in release_binaries {
+        let path = installed.join(name);
+        let mode = fs::metadata(&path)
+            .with_context(|| format!("{name} was not installed: {said}"))?
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o111, 0o111, "{name} is not executable");
+    }
+
+    let without_shell: Vec<&str> = release_binaries
+        .iter()
+        .copied()
+        .filter(|name| *name != "fabric-shell")
+        .collect();
+    let (output, installed, _temp) = run(&without_shell)?;
+    assert!(
+        !output.status.success(),
+        "an incomplete release was installed"
+    );
+    assert!(!installed.join("fabric").exists());
+    Ok(())
+}

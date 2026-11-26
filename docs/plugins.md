@@ -12,8 +12,11 @@ Fabric owns:
 - opening streams on the client side (`fabric connect`, and the same thing
   from Rust through the `fabric-plugin` crate).
 
-The plugin owns its protocol, and enforces its own parts. It is installed only
-where it is wanted: a machine that never serves shells needs no `fabric-shell`.
+The plugin owns its protocol, and enforces its own parts. The plugins in this
+repository ship in the same release archive as `fabric`: `install.sh` puts them
+beside it and `fabric update` replaces them with it. A machine serves only the
+ones it is told to (`fabric plugin add`); a plugin that is installed but not
+added answers nobody.
 
 The plugins in this repository:
 

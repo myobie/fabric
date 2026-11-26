@@ -40,21 +40,29 @@ jobs:
           tool: cross
 
       - name: Build
-        run: ${{ matrix.builder }} build --release --target ${{ matrix.target }}
+        # fabric and every plugin that ships with it; not the test programs.
+        run: ${{ matrix.builder }} build --release --target ${{ matrix.target }} --workspace --exclude fabric-testbins
 
       - name: Package
         shell: bash
         run: |
           set -euo pipefail
+          # The release set. src/update.rs and install.sh name the same list,
+          # and a test holds the three together.
+          RELEASE_BINARIES="fabric fabric-exec fabric-shell fabric-send-file fabric-git git-remote-fabric fabric-mcp"
           mkdir -p dist/package
-          cp "target/${{ matrix.target }}/release/fabric" dist/package/fabric
-          chmod 755 dist/package/fabric
+          for binary in $RELEASE_BINARIES; do
+            cp "target/${{ matrix.target }}/release/$binary" "dist/package/$binary"
+            chmod 755 "dist/package/$binary"
+          done
           archive="dist/fabric-${{ matrix.target }}.tar.gz"
-          tar -czf "$archive" -C dist/package fabric
-          members="$(tar -tzf "$archive")"
-          if [[ "$members" != "fabric" ]]; then
-            echo "release archive must contain exactly fabric" >&2
-            printf 'archive members:\n%s\n' "$members" >&2
+          # shellcheck disable=SC2086
+          tar -czf "$archive" -C dist/package $RELEASE_BINARIES
+          members="$(tar -tzf "$archive" | sort | tr '\n' ' ')"
+          expected="$(printf '%s\n' $RELEASE_BINARIES | sort | tr '\n' ' ')"
+          if [[ "$members" != "$expected" ]]; then
+            echo "release archive must contain exactly: $RELEASE_BINARIES" >&2
+            printf 'archive members: %s\n' "$members" >&2
             exit 1
           fi
           if command -v shasum >/dev/null 2>&1; then

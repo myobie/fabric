@@ -197,17 +197,24 @@ mod explicit_url {
             })
         }
 
-        /// A release archive whose `fabric` is a script that reports `version`.
+        /// A release archive whose `fabric` is a script that reports
+        /// `version`, with every plugin of the release set beside it.
         fn archive_reporting(&self, version: &str) -> Result<(String, String)> {
-            let script = format!("#!/bin/sh\necho \"{version}\"\n");
             let mut tar_bytes = Vec::new();
             {
                 let mut tar = tar::Builder::new(&mut tar_bytes);
-                let mut header = tar::Header::new_gnu();
-                header.set_size(script.len() as u64);
-                header.set_mode(0o755);
-                header.set_cksum();
-                tar.append_data(&mut header, "fabric", script.as_bytes())?;
+                for name in fabric::update::RELEASE_BINARIES {
+                    let script = if *name == "fabric" {
+                        format!("#!/bin/sh\necho \"{version}\"\n")
+                    } else {
+                        format!("#!/bin/sh\necho \"{name} {version}\"\n")
+                    };
+                    let mut header = tar::Header::new_gnu();
+                    header.set_size(script.len() as u64);
+                    header.set_mode(0o755);
+                    header.set_cksum();
+                    tar.append_data(&mut header, name, script.as_bytes())?;
+                }
                 tar.finish()?;
             }
             let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
@@ -224,14 +231,18 @@ mod explicit_url {
         }
 
         fn update(&self, version: &str, extra: &[&str]) -> Result<std::process::Output> {
+            self.run_update(version, &[&["--dry-run"], extra].concat())
+        }
+
+        fn run_update(&self, version: &str, args: &[&str]) -> Result<std::process::Output> {
             let (url, hash) = self.archive_reporting(version)?;
             Command::new(&self.installed)
                 .env("PATH", &self.empty_path)
                 .env("HOME", self.bin_dir.parent().unwrap())
                 .args(["--home"])
                 .arg(self.bin_dir.parent().unwrap().join("home"))
-                .args(["update", "--dry-run", "--url", &url, "--sha256", &hash])
-                .args(extra)
+                .args(["update", "--url", &url, "--sha256", &hash])
+                .args(args)
                 .output()
                 .context("failed to run fabric update")
         }
@@ -317,5 +328,48 @@ mod explicit_url {
         )?;
         assert!(!out.status.success());
         sandbox.assert_untouched()
+    }
+
+    /// An update replaces fabric and every plugin beside it, each by its own
+    /// rename with a rollback copy. (A rollback restoring the set is a unit
+    /// test in src/update.rs: the fabric installed here is a script.)
+    #[test]
+    fn an_update_installs_the_whole_release_and_rolls_it_back() -> Result<()> {
+        let sandbox = Sandbox::new()?;
+        // An older plugin already beside fabric.
+        let exec = sandbox.bin_dir.join("fabric-exec");
+        std::fs::write(&exec, "#!/bin/sh\necho old exec\n")?;
+        std::fs::set_permissions(&exec, std::fs::Permissions::from_mode(0o755))?;
+
+        let out = sandbox.run_update("99.0.0+abcdef0", &["--no-restart"])?;
+        assert!(out.status.success(), "{}", shown(&out));
+        for name in fabric::update::RELEASE_BINARIES {
+            let path = sandbox.bin_dir.join(name);
+            let said = Command::new(&path).arg("--version").output()?;
+            let expected = if *name == "fabric" {
+                "99.0.0+abcdef0\n".to_string()
+            } else {
+                format!("{name} 99.0.0+abcdef0\n")
+            };
+            assert_eq!(String::from_utf8_lossy(&said.stdout), expected, "{name}");
+        }
+        let names: Vec<String> = std::fs::read_dir(&sandbox.bin_dir)?
+            .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()))
+            .collect::<std::io::Result<_>>()?;
+        assert!(
+            names
+                .iter()
+                .any(|name| name.starts_with("fabric.rollback-"))
+                && names
+                    .iter()
+                    .any(|name| name.starts_with("fabric-exec.rollback-")),
+            "{names:?}"
+        );
+        assert!(
+            !names.iter().any(|name| name.starts_with('.')),
+            "a staged file was left behind: {names:?}"
+        );
+
+        Ok(())
     }
 }

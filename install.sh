@@ -138,6 +138,38 @@ require_cargo() {
   fi
 }
 
+# fabric and the plugins that ship with it, `fabric` first. The release
+# workflow and src/update.rs name the same list; a test holds them together.
+RELEASE_BINARIES="fabric fabric-exec fabric-shell fabric-send-file fabric-git git-remote-fabric fabric-mcp"
+
+# Install one plugin binary beside fabric, atomically, keeping a rollback.
+install_companion() {
+  companion_src="$1"
+  companion_target="$INSTALL_DIR/$(basename "$companion_src")"
+  companion_tmp="$companion_target.new.$$"
+  cp "$companion_src" "$companion_tmp"
+  chmod 755 "$companion_tmp"
+  if [ -e "$companion_target" ]; then
+    cp "$companion_target" "$companion_target.rollback-$stamp"
+  fi
+  if ! mv -f "$companion_tmp" "$companion_target"; then
+    rm -f "$companion_tmp"
+    die "failed to install $companion_target"
+  fi
+  echo "installed: $companion_target"
+}
+
+# Install every release binary found in a directory: fabric, then its plugins.
+install_release_dir() {
+  release_dir="$1"
+  install_binary "$release_dir/fabric"
+  for release_name in $RELEASE_BINARIES; do
+    [ "$release_name" = fabric ] && continue
+    [ -f "$release_dir/$release_name" ] || die "$release_name is missing from $release_dir"
+    install_companion "$release_dir/$release_name"
+  done
+}
+
 install_binary() {
   src="$1"
   target="$INSTALL_DIR/fabric"
@@ -155,14 +187,14 @@ install_binary() {
   # window where the path is missing. `fabric restart` then re-execs the new
   # binary at this same path, which is how a live daemon is swapped in place.
   stamp=$(date -u +%Y%m%dT%H%M%SZ)
-  tmp="$target.new.$$"
-  cp "$src" "$tmp"
-  chmod 755 "$tmp"
+  new_tmp="$target.new.$$"
+  cp "$src" "$new_tmp"
+  chmod 755 "$new_tmp"
   if [ -e "$target" ]; then
     cp "$target" "$target.rollback-$stamp"
   fi
-  if ! mv -f "$tmp" "$target"; then
-    rm -f "$tmp"
+  if ! mv -f "$new_tmp" "$target"; then
+    rm -f "$new_tmp"
     die "failed to install $target"
   fi
   INSTALLED_TARGET="$target"
@@ -239,11 +271,11 @@ build_from_source_dir() {
   expected_tag="${2:-}"
   require_cargo
   warn "building fabric from source: $src_dir"
-  cargo build --release --manifest-path "$src_dir/Cargo.toml"
+  cargo build --release --manifest-path "$src_dir/Cargo.toml" --workspace --exclude fabric-testbins
   if [ -n "$expected_tag" ]; then
     verify_binary_version "$src_dir/target/release/fabric" "$expected_tag"
   fi
-  install_binary "$src_dir/target/release/fabric"
+  install_release_dir "$src_dir/target/release"
 }
 
 build_release_source() {
@@ -302,9 +334,10 @@ install_prebuilt() {
     return 1
   fi
   verify_checksum "$archive" "$checksum"
-  members=$(tar -tzf "$archive")
-  if [ "$members" != "fabric" ]; then
-    warn "release archive $url did not contain exactly fabric"
+  members=$(tar -tzf "$archive" | sort | tr '\n' ' ')
+  expected=$(printf '%s\n' $RELEASE_BINARIES | sort | tr '\n' ' ')
+  if [ "$members" != "$expected" ]; then
+    warn "release archive $url did not contain exactly: $RELEASE_BINARIES"
     rm -rf "$tmp"
     return 1
   fi
@@ -320,7 +353,7 @@ install_prebuilt() {
   fi
 
   verify_binary_version "$tmp/fabric" "$tag"
-  install_binary "$tmp/fabric"
+  install_release_dir "$tmp"
   rm -rf "$tmp"
   return 0
 }
