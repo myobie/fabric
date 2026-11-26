@@ -181,10 +181,10 @@ to make it public; each route's URL carries its own secret:
 
 ```sh
 fabric edge listen 127.0.0.1:8790
-fabric edge add tools --peer silber --service mcp-gateway   # prints /s/<secret>/tools
+fabric edge add tools --peer workbench --service mcp-gateway   # prints /s/<secret>/tools
 fabric restart
 cloudflared tunnel --url http://127.0.0.1:8790
-# https://<host>/s/<secret>/tools/mcp  →  silber's mcp-gateway service at /mcp
+# https://<host>/s/<secret>/tools/mcp  →  workbench's mcp-gateway service at /mcp
 ```
 
 The peer must grant this machine the service, like any dial. `config.toml`

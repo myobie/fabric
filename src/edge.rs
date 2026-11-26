@@ -13,7 +13,7 @@
 //!
 //! [[edge.route]]
 //! name = "tools"
-//! peer = "silber"            # a peer name or node id
+//! peer = "workbench"            # a peer name or node id
 //! service = "mcp-gateway"    # an exposed service on that peer
 //! secret = "<64 hex chars>"
 //! ```
@@ -160,7 +160,7 @@ mod tests {
             listen: Some("127.0.0.1:8790".parse().unwrap()),
             routes: vec![EdgeRoute {
                 name: "tools".into(),
-                peer: "silber".into(),
+                peer: "workbench".into(),
                 service: "mcp-gateway".into(),
                 secret: "a".repeat(64),
             }],
