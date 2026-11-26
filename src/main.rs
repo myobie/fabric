@@ -218,6 +218,19 @@ enum Commands {
         /// would), then start and join the machines it names.
         #[arg(long)]
         key: Option<String>,
+        /// Use this relay instead of n0's (repeatable). Saved to config.toml
+        /// as `[network] relays`.
+        #[arg(long = "relay")]
+        relays: Vec<String>,
+        /// Reach relays through this proxy: "env" (HTTPS_PROXY/HTTP_PROXY, the
+        /// default), "none", or a URL. Saved as `[network] proxy`.
+        #[arg(long)]
+        proxy: Option<String>,
+        /// Also trust the certificate authorities in this PEM file for relay
+        /// TLS (repeatable), for a proxy that re-signs TLS. Saved as
+        /// `[network] extra_ca_roots`.
+        #[arg(long = "ca-root")]
+        ca_roots: Vec<PathBuf>,
         /// Keep owner-scoped runtime peers and grants in daemon-owned state.
         #[arg(long)]
         runtime_peers: bool,
@@ -1187,6 +1200,9 @@ async fn run(cli: Cli) -> Result<()> {
                 }
                 Commands::Up {
                     key,
+                    relays,
+                    proxy,
+                    ca_roots,
                     runtime_peers,
                     foreground,
                     allow_shell,
@@ -1198,6 +1214,27 @@ async fn run(cli: Cli) -> Result<()> {
                     if let Some(ticket) = key {
                         let held = fabric::trust::cli::import_key(&home, &ticket, None)?;
                         eprintln!("holding admission key {:?}", held.name);
+                    }
+                    if !relays.is_empty() || proxy.is_some() || !ca_roots.is_empty() {
+                        let mut config = fabric::config::FabricConfig::load(&home)?;
+                        let network = config.network_mut();
+                        if !relays.is_empty() {
+                            network.relays = relays;
+                        }
+                        if let Some(proxy) = proxy {
+                            network.proxy = proxy.parse()?;
+                        }
+                        if !ca_roots.is_empty() {
+                            network.extra_ca_roots = ca_roots
+                                .into_iter()
+                                .map(|path| {
+                                    fs::canonicalize(&path).with_context(|| {
+                                        format!("{} does not exist", path.display())
+                                    })
+                                })
+                                .collect::<Result<_>>()?;
+                        }
+                        config.save(&home)?;
                     }
                     let options = daemon_options(
                         allow_shell,

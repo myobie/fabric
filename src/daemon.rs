@@ -965,7 +965,9 @@ async fn build_daemon_endpoint(
     pairing_gate: Option<Arc<pairing::Gate>>,
 ) -> Result<Endpoint> {
     let secret_key = load_or_create_identity(home)?;
-    let endpoint = Endpoint::builder(presets::N0)
+    let network = FabricConfig::load(home)?.network().clone();
+    let endpoint = network
+        .apply(Endpoint::builder(presets::N0))?
         .secret_key(secret_key)
         .alpns(accepted_alpns(services, exposures, pairing_gate.is_some()))
         .hooks(AllowListHook {

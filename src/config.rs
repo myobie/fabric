@@ -1815,6 +1815,12 @@ pub struct FabricConfig {
     exposes: Vec<PersistedExpose>,
     #[serde(default)]
     dials: Vec<PersistedDial>,
+    /// Relays, proxy and extra CA roots. See `crate::network`.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::network::NetworkConfig::is_default"
+    )]
+    network: crate::network::NetworkConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1902,6 +1908,14 @@ impl FabricConfig {
         self.macos_signing_identity = identity;
     }
 
+    pub fn network(&self) -> &crate::network::NetworkConfig {
+        &self.network
+    }
+
+    pub fn network_mut(&mut self) -> &mut crate::network::NetworkConfig {
+        &mut self.network
+    }
+
     pub fn dials(&self) -> &[PersistedDial] {
         &self.dials
     }
@@ -1939,6 +1953,7 @@ impl FabricConfig {
     }
 
     fn validate(&self) -> Result<()> {
+        self.network.validate()?;
         PeerBook {
             peers: self.peers.clone(),
             ..PeerBook::default()
