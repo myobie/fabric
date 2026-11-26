@@ -150,14 +150,6 @@ impl BackoffKey {
             alpn: String::from_utf8_lossy(alpn).to_string(),
         }
     }
-
-    /// The single record for the inbound accept loop.
-    fn accept_loop() -> Self {
-        Self {
-            peer: String::new(),
-            alpn: String::new(),
-        }
-    }
 }
 
 #[derive(Debug)]
@@ -217,6 +209,7 @@ impl FailureBackoff {
         states.retain(|_, state| !state.is_idle(now));
     }
 
+    #[cfg(test)]
     async fn wait(&self, key: &BackoffKey, cancel: &CancellationToken) -> bool {
         loop {
             let delay = {
@@ -246,6 +239,7 @@ impl FailureBackoff {
     }
 
     /// Record a failure that also delays this key's next attempt.
+    #[cfg(test)]
     async fn record_failure(
         &self,
         key: &BackoffKey,
@@ -1161,6 +1155,7 @@ fn interface_snapshot(state: &netwatch::interfaces::State) -> InterfaceSnapshot 
 }
 
 impl DaemonState {
+    #[cfg(test)]
     async fn new(
         home: FabricHome,
         cancel: CancellationToken,
@@ -1288,6 +1283,7 @@ impl DaemonState {
         self.peer_connections.peer_count().await
     }
 
+    #[cfg(test)]
     pub(crate) fn telemetry(&self) -> Arc<TelemetryStore> {
         self.telemetry.clone()
     }

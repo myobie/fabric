@@ -1,7 +1,7 @@
 use std::{
     env, fs,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
     thread,
     time::{Duration, Instant},
 };
@@ -10,9 +10,10 @@ use anyhow::{Context, Result, bail};
 
 use crate::config::{FabricConfig, FabricHome};
 
-/// Not `cfg`-gated, so the restart argv below and its test build on every
-/// platform. A Linux-only string cannot be tested from a Mac, and this is the
-/// exact shape whose regression takes a remote machine down.
+/// Built for tests on every platform, so the restart argv below and its test
+/// build on a Mac too. This is the exact shape whose regression takes a remote
+/// machine down.
+#[cfg(any(target_os = "linux", test))]
 const SERVICE_NAME: &str = "fabric.service";
 /// The file-sync companion's service, from releases that shipped one. Install
 /// and uninstall remove it if it is still there.
@@ -21,16 +22,19 @@ const LEGACY_SYNC_SERVICE_NAME: &str = "fabric-sync.service";
 const LAUNCHD_LABEL: &str = "com.compoundingtech.fabric";
 #[cfg(target_os = "macos")]
 const LEGACY_LAUNCHD_SYNC_LABEL: &str = "com.compoundingtech.fabric-sync";
+#[cfg(any(target_os = "macos", test))]
 /// How long to wait for launchd to fully unload a booted-out service before
 /// bootstrapping the same label again — bootout is async, and bootstrapping a
 /// still-loaded label races into "Bootstrap failed: 5: Input/output error".
 const LAUNCHD_UNLOAD_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(any(target_os = "macos", test))]
 /// Poll interval while waiting for unload / between bootstrap retries.
 const LAUNCHD_RETRY_BACKOFF: Duration = Duration::from_millis(300);
 /// How long install waits for the freshly started daemon to accept on its
 /// control socket before reporting that it did not come up.
 const CONTROL_READY_TIMEOUT: Duration = Duration::from_secs(15);
 const CONTROL_READY_POLL: Duration = Duration::from_millis(100);
+#[cfg(target_os = "macos")]
 /// Bootstrap attempts before giving up — a re-install must be safe to re-run.
 const LAUNCHD_BOOTSTRAP_MAX_ATTEMPTS: usize = 5;
 
@@ -85,16 +89,6 @@ impl ServiceSpec {
 
     fn program(&self) -> Option<PathBuf> {
         self.app_dir.as_ref().map(|dir| dir.join("fabric"))
-    }
-
-    fn current(
-        home: &FabricHome,
-        allow_shell: bool,
-        allow_exec: bool,
-        memory_max_mb: Option<u64>,
-    ) -> Result<Self> {
-        let exe = env::current_exe().context("failed to resolve current fabric executable")?;
-        Self::new(exe, home.root(), allow_shell, allow_exec, memory_max_mb)
     }
 
     fn program_arguments(&self) -> Vec<String> {
@@ -332,6 +326,7 @@ pub fn uninstall() -> Result<()> {
     Ok(())
 }
 
+#[cfg(any(target_os = "linux", test))]
 /// The command that restarts the managed Linux service, handed to systemd to
 /// run on its own rather than issued in place.
 ///
@@ -634,6 +629,7 @@ fn native_service_status_command() -> Result<String> {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 /// Interpret `systemctl --user is-enabled fabric.service`.
 ///
 /// `present` is whether the unit file exists, `ran` whether the query executed,
@@ -657,6 +653,7 @@ fn interpret_systemd_is_enabled(present: bool, ran: bool, stdout: &str) -> Servi
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
 /// Interpret launchd signals: whether the plist is present and whether the
 /// label is currently loaded (`launchctl print` succeeds).
 fn interpret_launchd(present: bool, loaded: bool) -> ServiceEnablement {
@@ -865,6 +862,7 @@ fn remove_legacy_launchd_sync() {
     let _ = fs::remove_file(&plist_path);
 }
 
+#[cfg(any(target_os = "macos", test))]
 /// Restore a plist to what it was before a failed install: its previous bytes,
 /// or absent if there was no file to begin with.
 fn restore_plist(path: &std::path::Path, previous: Option<&[u8]>) {
@@ -886,6 +884,7 @@ fn restore_plist(path: &std::path::Path, previous: Option<&[u8]>) {
     }
 }
 
+#[cfg(target_os = "macos")]
 /// Whether launchd holds a persistent disable override for our label, or None
 /// when that cannot be determined. `fabric service uninstall` sets this, and it
 /// outlives the plist, so install both clears it and restores it on failure.
@@ -902,17 +901,19 @@ fn launchd_label_disabled(domain: &str, label: &str) -> Option<bool> {
     Some(line.contains("true") || line.contains("disabled"))
 }
 
+#[cfg(target_os = "macos")]
 /// True when launchd can address this domain from the current session.
 fn launchd_domain_available(domain: &str) -> bool {
     Command::new("launchctl")
         .args(["print", domain])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .status()
         .map(|status| status.success())
         .unwrap_or(false)
 }
 
+#[cfg(target_os = "macos")]
 fn launchd_domain_unavailable_message(domain: &str) -> String {
     format!(
         "launchd domain {domain} is not available from this session, so the managed service \
@@ -932,6 +933,7 @@ fn bootstrap_and_start(plist_path: &std::path::Path, domain: &str, target: &str)
     launchd_register(&plist, domain, target, &mut real_launchctl)
 }
 
+#[cfg(any(target_os = "macos", test))]
 /// What `launchctl` did, so a test can assert the order rather than the source.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum LaunchctlStep {
@@ -941,6 +943,7 @@ enum LaunchctlStep {
     Kickstart,
 }
 
+#[cfg(target_os = "macos")]
 fn real_launchctl(step: LaunchctlStep, args: &[&str]) -> Result<()> {
     match step {
         LaunchctlStep::Bootout => {
@@ -966,6 +969,7 @@ fn real_launchctl(step: LaunchctlStep, args: &[&str]) -> Result<()> {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
 /// Register the service with launchd, in the one order that works from any prior
 /// state.
 ///
@@ -997,6 +1001,7 @@ fn launchd_register(
     Ok(())
 }
 
+#[cfg(any(target_os = "macos", test))]
 /// launchctl `bootout` fails when there is nothing to unload — a fresh install or
 /// an already-stopped service — with "No such process" (ESRCH, code 3) or
 /// "Could not find service …". That is expected and harmless; every other failure
@@ -1005,17 +1010,19 @@ fn bootout_failure_is_ignorable(code: Option<i32>, stderr: &str) -> bool {
     code == Some(3) || stderr.contains("No such process") || stderr.contains("Could not find")
 }
 
+#[cfg(any(target_os = "macos", test))]
 /// True if launchd currently has the service loaded in the domain.
 fn launchd_service_loaded(target: &str) -> bool {
     Command::new("launchctl")
         .args(["print", target])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .status()
         .map(|status| status.success())
         .unwrap_or(false)
 }
 
+#[cfg(any(target_os = "macos", test))]
 /// Block until the service is no longer loaded, or the timeout elapses. `bootout`
 /// returns before launchd has finished unloading, so bootstrapping immediately
 /// can hit the loaded/unloading label and fail with EIO.
@@ -1026,6 +1033,7 @@ fn wait_for_launchd_unloaded(target: &str, timeout: Duration) {
     }
 }
 
+#[cfg(target_os = "macos")]
 /// Bootstrap the service, retrying on transient failure. Treats "already loaded"
 /// (e.g. a concurrent bootstrap won the race) as success, so a re-install is
 /// idempotent and never leaves the daemon dead.

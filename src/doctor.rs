@@ -1167,8 +1167,6 @@ use crate::config::{FabricHome, PeerBook};
 use crate::control::{ControlRequest, ControlResponse, PeerReachability};
 use crate::service::ServiceEnablement;
 
-/// Where the OS service definition would live on this platform.
-
 /// Collect everything the checks reason about.
 ///
 /// Anything that cannot be established becomes `None`, never a cheerful

@@ -180,6 +180,7 @@ impl ClientConnectionNotices {
 
     /// What this connection would write into the local stream for `event`, so a
     /// caller that must not inject bytes can prove it does not.
+    #[cfg(test)]
     pub fn encode_for_test(&self, event: &ClientConnectionEvent) -> Option<Vec<u8>> {
         (self.encode)(event)
     }
@@ -804,6 +805,7 @@ impl TunnelSession {
         Ok(())
     }
 
+    #[cfg(test)]
     async fn local_input_ended(&self) -> bool {
         self.state.lock().await.send_closed.is_some()
     }
