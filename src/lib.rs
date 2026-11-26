@@ -8,6 +8,8 @@ use iroh::{
 };
 
 mod admission;
+#[doc(hidden)]
+pub mod background_writer;
 mod child_ledger;
 pub mod config;
 pub mod control;
@@ -16,8 +18,10 @@ mod dial_queue;
 pub mod doctor;
 pub mod edge;
 /// Stable error codes (docs/errors.md).
-pub use fabric_config::error;
+pub mod error;
+mod home;
 pub mod identity;
+pub mod log;
 pub mod macos_app;
 pub mod mux;
 pub mod network;
@@ -34,7 +38,11 @@ const SPIKE_ALPN: &[u8] = b"fabric/spike/echo/0";
 
 /// The build this binary reports.
 pub fn version_string() -> String {
-    fabric_config::version_string()
+    format!(
+        "{}+{}",
+        env!("CARGO_PKG_VERSION"),
+        option_env!("FABRIC_BUILD_SHA").unwrap_or("unknown")
+    )
 }
 
 pub async fn iroh_spike_round_trip(payload: &[u8]) -> Result<Vec<u8>> {

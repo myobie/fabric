@@ -11,8 +11,8 @@
 //! daemon only runs an incoming exec when that peer's `allow` array contains
 //! `exec`. An omitted grant denies the service.
 
+use crate::error::{self, ErrorCode};
 use anyhow::{Context, Result, bail};
-use fabric_config::error::{self, ErrorCode};
 use fabric_service_api::audit;
 use fabric_service_api::{BoxFuture, Bridge, Notice, PeerStream, Protocol, Service};
 use tokio::{

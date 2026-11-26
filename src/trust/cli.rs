@@ -5,8 +5,8 @@
 
 use std::{str::FromStr, time::Duration};
 
+use crate::home::FabricHome;
 use anyhow::{Context, Result, bail};
-use fabric_config::FabricHome;
 use iroh::EndpointId;
 use serde::Serialize;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};

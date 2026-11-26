@@ -2,7 +2,6 @@
 members = [
     ".",
     "crates/fabric-service-api",
-    "crates/fabric-config",
     "crates/fabric-stdio",
 ]
 
@@ -15,7 +14,6 @@ description = "Local socket facade for iroh-backed cross-machine transports"
 repository = "https://github.com/compoundingtech/fabric"
 
 [dependencies]
-fabric-config = { path = "crates/fabric-config" }
 fabric-service-api = { path = "crates/fabric-service-api" }
 anyhow = "1"
 blake3 = "1"

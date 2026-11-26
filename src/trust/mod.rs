@@ -21,7 +21,7 @@ mod book_tests {
 
     use std::fs;
 
-    use fabric_config::FabricHome;
+    use crate::home::FabricHome;
     use iroh::{PublicKey, SecretKey};
     use time::OffsetDateTime;
 

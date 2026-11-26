@@ -24,7 +24,7 @@
 //! days of log text. Keeping it is what lets a later change compare a live path
 //! against the relay. This module deliberately makes no such decision itself.
 
-use fabric_config::log_eprintln as eprintln;
+use crate::log_eprintln as eprintln;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};

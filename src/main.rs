@@ -1427,7 +1427,7 @@ async fn run(cli: Cli) -> Result<()> {
                     )
                     .await
                     {
-                        fabric_config::log::stderr(&format!("Error: {error:?}"));
+                        fabric::log::stderr(&format!("Error: {error:?}"));
                         std::process::exit(1);
                     }
                 }

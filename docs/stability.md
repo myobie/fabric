@@ -51,7 +51,7 @@ Anything this page does not name is internal.
 - Files under the state directory other than `identity.toml`, and the
   `config.toml` layout. What it records is stable through the commands that
   write it.
-- The Rust crates (`fabric`, `fabric-config`, `fabric-service-api`) as
+- The Rust crates (`fabric`, `fabric-service-api`) as
   libraries. `fabric-stdio` is the exception and is
   provisional.
 

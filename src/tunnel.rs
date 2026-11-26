@@ -10,9 +10,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::error::{ErrorCode, FabricError};
+use crate::log_eprintln as eprintln;
 use anyhow::{Context, Result, bail};
-use fabric_config::error::{ErrorCode, FabricError};
-use fabric_config::log_eprintln as eprintln;
 use iroh::{
     EndpointAddr, EndpointId,
     endpoint::{Connection, RecvStream, SendStream},
@@ -1356,7 +1356,7 @@ async fn run_client_attach_loop(
                 // and failures retain their existing behavior.
                 if !session.has_attached().await
                     && error.downcast_ref::<ServerRejected>().is_some()
-                    && fabric_config::error::code_of(&error) == ErrorCode::SessionLimitReached
+                    && crate::error::code_of(&error) == ErrorCode::SessionLimitReached
                     && let Some(deadline) = notices.as_ref().and_then(|n| n.admission_deadline)
                 {
                     if let Err(error) = session.probe_local_endpoint().await {
@@ -2193,12 +2193,12 @@ async fn serve_connection_inner(
             let code = if expired_resume {
                 ErrorCode::SessionExpired
             } else {
-                fabric_config::error::code_of(&error)
+                crate::error::code_of(&error)
             };
             if let Some(audit) = crate::audit::current() {
                 audit.refused(code);
             }
-            let message = fabric_config::error::without_tokens(&format!("{error:#}"));
+            let message = crate::error::without_tokens(&format!("{error:#}"));
             send_tunnel_error(&connection, &mut send, code.reason(&message)).await;
             if expired_resume {
                 return Ok(());

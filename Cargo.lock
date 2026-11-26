@@ -991,7 +991,6 @@ dependencies = [
  "clap",
  "crossterm",
  "data-encoding",
- "fabric-config",
  "fabric-service-api",
  "flate2",
  "http-body-util",
@@ -1022,18 +1021,6 @@ dependencies = [
  "tracing-appender",
  "tracing-subscriber",
  "url",
-]
-
-[[package]]
-name = "fabric-config"
-version = "0.9.4"
-dependencies = [
- "anyhow",
- "serde",
- "serde_json",
- "tempfile",
- "time",
- "tokio",
 ]
 
 [[package]]

@@ -27,8 +27,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::error::{ErrorCode, FabricError};
 use anyhow::{Context, Result, bail};
-use fabric_config::error::{ErrorCode, FabricError};
 use iroh::{
     Endpoint, EndpointAddr, EndpointId,
     endpoint::{

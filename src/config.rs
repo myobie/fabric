@@ -6,9 +6,9 @@ use std::{
     str::FromStr,
 };
 
+use crate::error::{ErrorCode, FabricError};
+use crate::log_eprintln as eprintln;
 use anyhow::{Context, Result, bail};
-use fabric_config::error::{ErrorCode, FabricError};
-use fabric_config::log_eprintln as eprintln;
 use iroh::{EndpointAddr, EndpointId, SecretKey};
 use serde::{Deserialize, Serialize};
 use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, Value};
@@ -50,7 +50,7 @@ fn is_false(value: &bool) -> bool {
 /// process; this TTL bounds how long a session lives, not how much it holds.
 pub const DEFAULT_SERVER_SESSION_DETACHED_TTL_SECS: u64 = 15 * 60;
 
-pub use fabric_config::FabricHome;
+pub use crate::home::FabricHome;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct IdentityFile {
@@ -1771,8 +1771,8 @@ mod tests {
         for seconds in [-1.0, f64::NAN, f64::INFINITY, 0.0001] {
             let error = super::DialOptions::from_seconds(seconds).unwrap_err();
             assert_eq!(
-                fabric_config::error::code_of(&error),
-                fabric_config::error::ErrorCode::InvalidArgument
+                crate::error::code_of(&error),
+                crate::error::ErrorCode::InvalidArgument
             );
         }
         let request: crate::control::ControlRequest = serde_json::from_str(

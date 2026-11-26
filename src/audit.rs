@@ -374,7 +374,7 @@ impl Audit {
                 }
             });
         if let Err(error) = spawned {
-            fabric_config::log_eprintln!(
+            crate::log_eprintln!(
                 "fabric: audit writer could not start: {error}; audit loss remains visible in status"
             );
         }
@@ -622,7 +622,7 @@ impl Call {
         }
     }
 
-    pub(crate) fn refused(&self, code: fabric_config::error::ErrorCode) {
+    pub(crate) fn refused(&self, code: crate::error::ErrorCode) {
         self.refused_with_code(Some(code));
     }
 
@@ -630,7 +630,7 @@ impl Call {
         self.refused_with_code(None);
     }
 
-    fn refused_with_code(&self, code: Option<fabric_config::error::ErrorCode>) {
+    fn refused_with_code(&self, code: Option<crate::error::ErrorCode>) {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         if state.finished || state.started {
             return;
@@ -672,7 +672,7 @@ impl Call {
         &self,
         outcome: Outcome,
         exit_status: Option<i32>,
-        code: Option<fabric_config::error::ErrorCode>,
+        code: Option<crate::error::ErrorCode>,
     ) {
         self.finish_coded(outcome, exit_status, code.map(|code| code.as_str()));
     }
@@ -819,7 +819,7 @@ impl CallGuard {
         self,
         outcome: Outcome,
         status: Option<i32>,
-        code: Option<fabric_config::error::ErrorCode>,
+        code: Option<crate::error::ErrorCode>,
     ) {
         self.0.finish(outcome, status, code);
     }
@@ -903,7 +903,7 @@ pub(crate) use fabric_service_api::audit::exit_status;
 
 fn audit_write_warning(last: &mut Option<Instant>, error: &anyhow::Error) {
     if last.is_none_or(|last| last.elapsed() >= Duration::from_secs(1)) {
-        fabric_config::log_eprintln!(
+        crate::log_eprintln!(
             "fabric: audit write failed: {error:#}; failing open and counting lost records"
         );
         *last = Some(Instant::now());
@@ -983,7 +983,7 @@ impl AuditFiles {
                 .context("sync audit directory")?;
         }
         if let Err(error) = self.prune() {
-            fabric_config::log_eprintln!(
+            crate::log_eprintln!(
                 "fabric: audit retention cleanup failed: {error:#}; appending continues"
             );
         }
@@ -1690,7 +1690,7 @@ mod tests {
         // Reattaching the transport without starting a process adds no event.
         scope(Some(call), async {}).await;
         let denied = audit.call("peer-a".into(), None, Some("exec".into()), Kind::Exec);
-        denied.refused(fabric_config::error::ErrorCode::PeerNotPermittedForService);
+        denied.refused(crate::error::ErrorCode::PeerNotPermittedForService);
         let shell = audit.call(
             "peer-b".into(),
             Some("server".into()),

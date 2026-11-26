@@ -492,8 +492,8 @@ async fn identity_service_output(
     tokio::time::timeout(timeout, command.output())
         .await
         .map_err(|_| {
-            fabric_config::error::FabricError::new(
-                fabric_config::error::ErrorCode::Timeout,
+            crate::error::FabricError::new(
+                crate::error::ErrorCode::Timeout,
                 format!("{program} timed out during identity restart"),
             )
         })?
@@ -519,10 +519,7 @@ async fn identity_service_enablement() -> Result<ServiceEnablement> {
                 .await
             {
                 Ok(output) => output.status.success(),
-                Err(error)
-                    if fabric_config::error::code_of(&error)
-                        == fabric_config::error::ErrorCode::Timeout =>
-                {
+                Err(error) if crate::error::code_of(&error) == crate::error::ErrorCode::Timeout => {
                     return Err(error);
                 }
                 Err(_) => false,
@@ -551,10 +548,7 @@ async fn identity_systemd_enablement(
             true,
             &String::from_utf8_lossy(&output.stdout),
         )),
-        Err(error)
-            if fabric_config::error::code_of(&error)
-                == fabric_config::error::ErrorCode::Timeout =>
-        {
+        Err(error) if crate::error::code_of(&error) == crate::error::ErrorCode::Timeout => {
             Err(error)
         }
         Err(_) => Ok(interpret_systemd_is_enabled(present, false, "")),
@@ -1302,8 +1296,8 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(
-            fabric_config::error::code_of(&error),
-            fabric_config::error::ErrorCode::Timeout
+            crate::error::code_of(&error),
+            crate::error::ErrorCode::Timeout
         );
         Ok(())
     }

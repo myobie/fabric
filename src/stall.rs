@@ -631,7 +631,7 @@ struct Daemon;
 impl Reaction for Daemon {
     fn stalled(&mut self, frozen_for: Duration, threads: &str) {
         let machine = machine_view();
-        fabric_config::log_eprintln!(
+        crate::log_eprintln!(
             "fabric: the async runtime has not run for {}s; threads: {threads}; machine: {machine}",
             frozen_for.as_secs()
         );
@@ -646,7 +646,7 @@ impl Reaction for Daemon {
     }
 
     fn recovered(&mut self, frozen_for: Duration) {
-        fabric_config::log_eprintln!(
+        crate::log_eprintln!(
             "fabric: the async runtime ran again after {}s",
             frozen_for.as_secs()
         );
@@ -662,7 +662,7 @@ impl Reaction for Daemon {
         // First the children, which may be holding the pipe a stuck thread waits
         // on; without this the process can end up half dead and never be replaced.
         let killed = kill_children();
-        fabric_config::log_eprintln!(
+        crate::log_eprintln!(
             "fabric: the async runtime has not run for {}s; killed {killed} child processes and \
              ending the process so the service manager starts a fresh one",
             frozen_for.as_secs()

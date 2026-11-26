@@ -5,8 +5,8 @@ use std::{
     time::Duration,
 };
 
+use crate::error::{ErrorCode, FabricError};
 use anyhow::Result;
-use fabric_config::error::{ErrorCode, FabricError};
 use iroh::EndpointId;
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore},
@@ -83,8 +83,7 @@ pub(crate) fn limit_error(message: &str) -> anyhow::Error {
 /// Typed local errors display prose alone. Preserve their code in listener
 /// diagnostics just as the remote's coded rejection preserves its code.
 pub(crate) fn diagnostic(error: &anyhow::Error) -> String {
-    fabric_config::error::code_of(error)
-        .reason(&fabric_config::error::without_tokens(&format!("{error:#}")))
+    crate::error::code_of(error).reason(&crate::error::without_tokens(&format!("{error:#}")))
 }
 
 pub(crate) struct DialReservation {
@@ -200,7 +199,7 @@ mod tests {
             .unwrap();
         assert_eq!(Instant::now(), start);
         assert_eq!(
-            fabric_config::error::code_of(&error),
+            crate::error::code_of(&error),
             ErrorCode::SessionLimitReached
         );
         drop(live);
@@ -235,7 +234,7 @@ mod tests {
             .await?;
         let waiting = queue.reserve(DEFAULT_QUEUE_TIMEOUT)?;
         assert_eq!(
-            fabric_config::error::code_of(&queue.reserve(DEFAULT_QUEUE_TIMEOUT).err().unwrap()),
+            crate::error::code_of(&queue.reserve(DEFAULT_QUEUE_TIMEOUT).err().unwrap()),
             ErrorCode::SessionLimitReached
         );
         let error = waiting
@@ -244,7 +243,7 @@ mod tests {
             .err()
             .unwrap();
         assert_eq!(
-            fabric_config::error::code_of(&error),
+            crate::error::code_of(&error),
             ErrorCode::SessionLimitReached
         );
         let waiting = queue.reserve(DEFAULT_QUEUE_TIMEOUT)?;

@@ -19,9 +19,9 @@ use std::os::unix::fs::FileTypeExt;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 
+use crate::error::{ErrorCode, FabricError};
+use crate::log_eprintln as eprintln;
 use anyhow::{Context, Result, bail};
-use fabric_config::error::{ErrorCode, FabricError};
-use fabric_config::log_eprintln as eprintln;
 use iroh::{
     Endpoint, EndpointAddr, EndpointId,
     endpoint::{
@@ -943,7 +943,7 @@ fn resolve_log_retention_days(raw: Option<&str>) -> Option<usize> {
     }
 }
 
-static VALIDATION_WRITER: std::sync::OnceLock<fabric_config::background_writer::BackgroundWriter> =
+static VALIDATION_WRITER: std::sync::OnceLock<crate::background_writer::BackgroundWriter> =
     std::sync::OnceLock::new();
 
 pub fn init_daemon_tracing(home: &FabricHome) -> Result<()> {
@@ -959,7 +959,7 @@ pub fn init_daemon_tracing(home: &FabricHome) -> Result<()> {
     let appender = builder
         .build(home.validation_log_dir())
         .context("failed to build the validation log appender")?;
-    let writer = fabric_config::background_writer::BackgroundWriter::spawn(
+    let writer = crate::background_writer::BackgroundWriter::spawn(
         "fabric-validation",
         appender,
         4096,
@@ -2342,7 +2342,7 @@ impl DaemonState {
                 {
                     (ProbeOutcome::Unsupported, None, None, None)
                 } else {
-                    code = Some(match fabric_config::error::code_of(&error) {
+                    code = Some(match crate::error::code_of(&error) {
                         ErrorCode::Internal => ErrorCode::Unreachable,
                         code => code,
                     });
@@ -3254,7 +3254,7 @@ pub async fn run_daemon_with_options(home: FabricHome, options: DaemonOptions) -
     let logging_home = home.clone();
     let _stderr = tokio::task::spawn_blocking(move || {
         init_daemon_tracing(&logging_home)?;
-        Ok::<_, anyhow::Error>(fabric_config::log::init_daemon_stderr()?)
+        Ok::<_, anyhow::Error>(crate::log::init_daemon_stderr()?)
     })
     .await??;
     // For the life of the daemon: if its runtime ever stops running, say why and
@@ -3271,7 +3271,7 @@ pub async fn run_daemon_with_options(home: FabricHome, options: DaemonOptions) -
     };
     let _ = tokio::join!(
         validation,
-        fabric_config::log::drain_daemon_stderr(Duration::from_millis(500))
+        crate::log::drain_daemon_stderr(Duration::from_millis(500))
     );
     result
 }
@@ -8287,7 +8287,7 @@ mod tests {
             std::thread::sleep(Duration::from_secs(3));
             release_tx.send(()).unwrap();
         });
-        let writer = fabric_config::background_writer::BackgroundWriter::spawn(
+        let writer = crate::background_writer::BackgroundWriter::spawn(
             "test-validation",
             SlowSink {
                 entered: entered_tx,
@@ -8343,7 +8343,7 @@ mod tests {
             Ok(_) => bail!("full daemon capacity did not expire"),
         };
         assert_eq!(
-            fabric_config::error::code_of(&error),
+            crate::error::code_of(&error),
             ErrorCode::SessionLimitReached
         );
         let reservation = ServiceDialReservation::reserve(&slots, Some(&queue))?;

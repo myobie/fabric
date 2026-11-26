@@ -263,7 +263,7 @@ where
             audit.finish(
                 audit::Outcome::SpawnFailed,
                 None,
-                Some(fabric_config::error::ErrorCode::SpawnFailed.as_str()),
+                Some(crate::error::ErrorCode::SpawnFailed.as_str()),
             );
         }
         error
@@ -342,7 +342,7 @@ where
             audit.finish(
                 audit::Outcome::SpawnFailed,
                 None,
-                Some(fabric_config::error::ErrorCode::SpawnFailed.as_str()),
+                Some(crate::error::ErrorCode::SpawnFailed.as_str()),
             );
         }
         error
@@ -354,7 +354,7 @@ where
                 audit.finish(
                     audit::Outcome::SpawnFailed,
                     None,
-                    Some(fabric_config::error::ErrorCode::SpawnFailed.as_str()),
+                    Some(crate::error::ErrorCode::SpawnFailed.as_str()),
                 );
             }
             error
@@ -364,7 +364,7 @@ where
             audit.finish(
                 audit::Outcome::SpawnFailed,
                 None,
-                Some(fabric_config::error::ErrorCode::SpawnFailed.as_str()),
+                Some(crate::error::ErrorCode::SpawnFailed.as_str()),
             );
         }
         error
@@ -375,7 +375,7 @@ where
                 audit.finish(
                     audit::Outcome::SpawnFailed,
                     None,
-                    Some(fabric_config::error::ErrorCode::SpawnFailed.as_str()),
+                    Some(crate::error::ErrorCode::SpawnFailed.as_str()),
                 );
             }
             error
