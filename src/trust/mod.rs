@@ -2,6 +2,7 @@
 //! admission keys, the proof a joining node gives, and the members admitted.
 //! See docs/trust.md.
 
+pub mod admit;
 pub mod keys;
 pub mod members;
 pub mod proof;
