@@ -136,6 +136,9 @@ jobs:
       - name: The exec, shell and send-file plugins
         run: timeout 10m cargo test --locked -p fabric --test plugins -- --test-threads=1
 
+      - name: The git plugin and git-remote-fabric
+        run: timeout 10m cargo test --locked -p fabric --test git -- --test-threads=1
+
       - name: Admission keys between real daemons
         run: timeout 5m cargo test --locked -p fabric --test trust_admission -- --test-threads=1
 

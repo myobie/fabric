@@ -1035,6 +1035,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "fabric-git"
+version = "0.9.4"
+dependencies = [
+ "anyhow",
+ "fabric-plugin",
+ "fabric-stdio",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "fabric-plugin"
 version = "0.9.4"
 dependencies = [

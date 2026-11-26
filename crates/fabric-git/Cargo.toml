@@ -1,0 +1,29 @@
+[package]
+name = "fabric-git"
+version = "0.9.4"
+edition = "2024"
+license = "MIT"
+description = "The fabric git plugin: serve repositories over fabric, and the git-remote-fabric helper for fabric::<peer>/<repo> URLs"
+repository = "https://github.com/compoundingtech/fabric"
+
+[[bin]]
+name = "fabric-git"
+path = "src/main.rs"
+
+[[bin]]
+name = "git-remote-fabric"
+path = "src/bin/git-remote-fabric.rs"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+fabric-plugin = { path = "../fabric-plugin" }
+fabric-stdio = { path = "../fabric-stdio" }
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["io-util", "net", "rt"] }
+
+[dev-dependencies]
+tempfile = "3"
