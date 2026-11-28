@@ -57,5 +57,13 @@ The pieces:
 | `node.stop()` / `start()` / `restart()` | daemon lifecycle |
 | `wait_until(what, check)` | poll a condition |
 
+Tests outside this repository (a plugin's own end-to-end test) get the same
+hermetic networking from `fabric-test-network` (in `crates/fabric-testbins`,
+not shipped): `fabric-test-network --dir DIR` runs the loopback relay and
+pkarr relay, prints one JSON line whose `network` field is the `[network]`
+section to put in each node's `config.toml`, answers `GET
+<discovery>/published/<node id>` with 200 once that node has published, and
+exits when its stdin closes. smalltalk's `tests/fabric_e2e.rs` uses it.
+
 Run one target with `cargo test --test mesh`. Targets that start daemons run
 with `--test-threads=1` in CI.

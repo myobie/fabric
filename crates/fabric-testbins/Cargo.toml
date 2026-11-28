@@ -10,5 +10,18 @@ description = "Programs the fabric test suite runs behind plugins. Not shipped."
 name = "fake-mcp-server"
 path = "src/bin/fake-mcp-server.rs"
 
+[[bin]]
+name = "fabric-test-network"
+path = "src/bin/fabric-test-network.rs"
+
 [dependencies]
+anyhow = "1"
+bytes = "1"
+data-encoding = "2"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+iroh-base = "1.0.2"
+iroh-relay = { version = "1.0.2", features = ["server", "test-utils"] }
 serde_json = "1"
+tokio = { version = "1", features = ["full"] }

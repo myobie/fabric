@@ -45,7 +45,7 @@ allow = ["echo", "plugin:smalltalk", "plugin:send-file", "plugin:git/read"]
 [[trust]]
 who = "key:41aa…"            # cloud agent sessions
 name = "cloud"
-allow = ["plugin:smalltalk/smalltalk_send", "plugin:smalltalk/smalltalk_read"]
+allow = ["plugin:smalltalk/agent"]   # may deliver mail to the agent mailbox only
 expires = "2026-12-31T00:00:00Z"
 ephemeral_after = "24h"      # forget members idle this long
 max_members = 20

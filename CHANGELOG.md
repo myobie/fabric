@@ -18,6 +18,11 @@ Deprecated, Fixed or Security.
 
 ### Added
 
+- `fabric-test-network`, a test program (not shipped): the loopback iroh
+  relay and pkarr discovery relay of `tests/support/mesh.rs` as a separate
+  process, so a plugin's own tests can run real daemons hermetically. See
+  tests/README.md. docs/plugins.md describes smalltalk as an example plugin
+  that lives outside this repository.
 - **Provisional:** plugins. A plugin is a separate program, `fabric-<name>`,
   that the daemon hands an authenticated stream and the peer's identity
   (`FABRIC_PEER_ID`, `FABRIC_PEER_NAME`, `FABRIC_SERVICE`, granted parts) or,

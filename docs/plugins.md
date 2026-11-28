@@ -28,6 +28,11 @@ The plugins in this repository:
 | git | `fabric-git`, `git-remote-fabric` | `git clone fabric::PEER/REPO` | `read`, `write`, `read:REPO`, `write:REPO` |
 | mcp | `fabric-mcp` | `fabric mcp connect PEER NAME` | the MCP server's tool names |
 
+Plugins can live anywhere. [smalltalk](https://github.com/myobie/smalltalk),
+an inbox for agent sessions, ships `fabric-smalltalk` so `smalltalk send
+agent@desk "hi"` lands in the `agent` mailbox on `desk`; its parts are
+mailbox names (`plugin:smalltalk/agent`). See [its example](#smalltalk).
+
 ## Setting one up
 
 Every plugin is one command, and the same thing written in `config.toml`.
@@ -258,6 +263,25 @@ of notifications alone gets 202, and GET is 405 since nothing is pushed. Over
 the edge the peer is the edge machine, so its rules decide the tools.
 
 Future work: aggregating several MCP servers under one name.
+
+### smalltalk
+
+An example of a plugin outside this repository, in
+[smalltalk](https://github.com/myobie/smalltalk) (its docs/fabric.md has the
+details). `smalltalk fabric install` runs
+
+```sh
+fabric expose smalltalk --exec --plugin smalltalk -- /path/to/fabric-smalltalk serve --home /path/to/.smalltalk
+```
+
+which writes an ordinary `[[exposes]]` entry with absolute paths, so the
+daemon needs neither `PATH` nor smalltalk's environment. Per stream,
+`fabric-smalltalk serve` reads one JSON frame, checks the part (the mailbox)
+against `FABRIC_GRANTED_PARTS` and `FABRIC_DENIED_PARTS`, stores the message
+with `from` set to `<claimed sender>@<FABRIC_PEER_NAME, else FABRIC_PEER_ID>`,
+answers one JSON line and exits. The sending side is `fabric connect PEER
+smalltalk`, reading 77 as "not granted" and 69 as "try again later" (it
+queues the message).
 
 ## macOS privacy permissions
 

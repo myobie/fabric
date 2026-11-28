@@ -1104,7 +1104,16 @@ version = "0.9.4"
 name = "fabric-testbins"
 version = "0.9.4"
 dependencies = [
+ "anyhow",
+ "bytes",
+ "data-encoding",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "iroh-base",
+ "iroh-relay",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]
